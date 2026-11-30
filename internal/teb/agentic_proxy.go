@@ -33,11 +33,13 @@ type ProxyUsageSink interface {
 
 // ProxyRoute maps a sandbox proxy path prefix onto a single validated upstream provider.
 type ProxyRoute struct {
-	Prefix       string
-	Provider     string
-	Upstream     *url.URL
-	AllowedPaths map[string][]string
-	Transport    http.RoundTripper
+	Prefix        string
+	Provider      string
+	Upstream      *url.URL
+	TokenProvider TokenProvider
+	RequiredBetas []string
+	AllowedPaths  map[string][]string
+	Transport     http.RoundTripper
 }
 
 // AgenticProxyConfig configures a per-Attempt Unix-socket reverse proxy.
@@ -185,21 +187,50 @@ func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var bearer string
+	if route.TokenProvider != nil {
+		tok, tokErr := route.TokenProvider.Token(r.Context())
+		if tokErr != nil || strings.TrimSpace(tok) == "" {
+			_ = p.cfg.UsageSink.SettleRequest(r.Context(), p.cfg.AttemptID, resID, route.Provider, 0, 0, "UNKNOWN")
+			http.Error(w, "upstream credential unavailable", http.StatusBadGateway)
+			return
+		}
+		bearer = tok
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, p.cfg.MaxBodyBytes)
 	capW := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	var transportFailed bool
+	var meter *usageMeter
 
 	rp := &httputil.ReverseProxy{
-		Transport: route.Transport,
+		Transport:     route.Transport,
+		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			sanitizeAllowlistedHeaders(pr.In.Header, pr.Out.Header)
+			if bearer != "" {
+				pr.Out.Header.Set("Authorization", "Bearer "+bearer)
+				pr.Out.Header.Set("Accept-Encoding", "identity")
+			}
+			if len(route.RequiredBetas) > 0 {
+				mergeTokenHeader(pr.Out.Header, "Anthropic-Beta", route.RequiredBetas)
+			}
 			pr.SetURL(route.Upstream)
 			pr.Out.URL.Path = joinURLPath(route.Upstream.Path, subPath)
 			pr.Out.URL.RawPath = ""
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = route.Upstream.Host
 		},
-		ModifyResponse: redactUpstreamAuthErrors,
+		ModifyResponse: func(resp *http.Response) error {
+			if err := redactUpstreamAuthErrors(resp); err != nil {
+				return err
+			}
+			if resp.Body != nil {
+				meter = newUsageMeter(resp.Body, resp.Header.Get("Content-Type"))
+				resp.Body = meter
+			}
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 			transportFailed = true
 			http.Error(rw, "upstream request failed", http.StatusBadGateway)
@@ -207,13 +238,16 @@ func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rp.ServeHTTP(capW, r)
 
+	var inTokens, outTokens int64
 	settleStatus := "OK"
-	if transportFailed {
+	if meter != nil {
+		inTokens, outTokens, settleStatus = meter.result(capW.status, transportFailed)
+	} else if transportFailed {
 		settleStatus = "UNKNOWN"
 	} else if capW.status >= 400 {
 		settleStatus = "UPSTREAM_ERROR"
 	}
-	_ = p.cfg.UsageSink.SettleRequest(r.Context(), p.cfg.AttemptID, resID, route.Provider, 0, 0, settleStatus)
+	_ = p.cfg.UsageSink.SettleRequest(r.Context(), p.cfg.AttemptID, resID, route.Provider, inTokens, outTokens, settleStatus)
 }
 
 func (p *AgenticProxy) deny(ctx context.Context, w http.ResponseWriter, target, reason string, code int) {
@@ -274,6 +308,30 @@ func sanitizeAllowlistedHeaders(in, out http.Header) {
 		if allowedProxyRequestHeaders[http.CanonicalHeaderKey(k)] {
 			out[k] = append([]string(nil), vals...)
 		}
+	}
+}
+
+func mergeTokenHeader(h http.Header, name string, required []string) {
+	seen := make(map[string]bool)
+	var merged []string
+	for _, val := range h.Values(name) {
+		for _, part := range strings.Split(val, ",") {
+			tok := strings.TrimSpace(part)
+			if tok != "" && !seen[tok] {
+				seen[tok] = true
+				merged = append(merged, tok)
+			}
+		}
+	}
+	for _, tok := range required {
+		tok = strings.TrimSpace(tok)
+		if tok != "" && !seen[tok] {
+			seen[tok] = true
+			merged = append(merged, tok)
+		}
+	}
+	if len(merged) > 0 {
+		h.Set(name, strings.Join(merged, ", "))
 	}
 }
 

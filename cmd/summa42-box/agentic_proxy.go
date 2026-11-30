@@ -32,6 +32,8 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 	attemptID := flags.String("attempt-id", "", "active Attempt ID bound to the proxy")
 	upstreamRaw := flags.String("upstream", "", "optional provider base URL to exercise end-to-end forwarding")
 	provider := flags.String("provider", "anthropic", "provider route name")
+	oauthCredFile := flags.String("oauth-cred-file", "", "optional private OAuth credential JSON file for host-side injection and refresh")
+	oauthRefreshURL := flags.String("oauth-refresh-url", "", "optional OAuth refresh endpoint override")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -63,6 +65,25 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 	defer os.RemoveAll(sockDir)
 	sockPath := filepath.Join(sockDir, "proxy.sock")
 
+	var tokenProvider teb.TokenProvider
+	var requiredBetas []string
+	if strings.TrimSpace(*oauthCredFile) != "" {
+		oauthClient := (*http.Client)(nil)
+		if strings.TrimSpace(*oauthRefreshURL) != "" {
+			oauthClient = http.DefaultClient
+		}
+		tp, err := teb.NewFileOAuthTokenProvider(teb.OAuthProviderConfig{
+			CredentialFile: *oauthCredFile,
+			RefreshURL:     *oauthRefreshURL,
+			HTTPClient:     oauthClient,
+		})
+		if err != nil {
+			return err
+		}
+		tokenProvider = tp
+		requiredBetas = []string{"oauth-2025-04-20"}
+	}
+
 	proxy, err := teb.NewAgenticProxy(teb.AgenticProxyConfig{
 		AttemptID:   domain.ID(strings.TrimSpace(*attemptID)),
 		SocketPath:  sockPath,
@@ -70,11 +91,16 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 		UsageSink:   box.ProxyUsageSink(),
 		Routes: []teb.ProxyRoute{
 			{
-				Prefix:       "/provider/" + strings.TrimSpace(*provider),
-				Provider:     strings.TrimSpace(*provider),
-				Upstream:     parsed,
-				AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
-				Transport:    routeTransport,
+				Prefix:        "/provider/" + strings.TrimSpace(*provider),
+				Provider:      strings.TrimSpace(*provider),
+				Upstream:      parsed,
+				TokenProvider: tokenProvider,
+				RequiredBetas: requiredBetas,
+				AllowedPaths: map[string][]string{
+					"/v1/messages":              {http.MethodPost},
+					"/v1/messages/count_tokens": {http.MethodPost},
+				},
+				Transport: routeTransport,
 			},
 		},
 	})

@@ -3,6 +3,7 @@ package teb
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -314,6 +315,144 @@ func TestDialPublicTCPRejectsNonPublicLiteralsAndDNSAnswers(t *testing.T) {
 	for _, target := range []string{"127.0.0.1:443", "169.254.169.254:443", "10.0.0.5:443", "api.anthropic.com:443"} {
 		if _, err := dialPublicTCP(context.Background(), target, lookup, dial); !errors.Is(err, errEgressDenied) {
 			t.Fatalf("target %s err = %v, want errEgressDenied", target, err)
+		}
+	}
+}
+
+type staticTokenProvider string
+
+func (s staticTokenProvider) Token(context.Context) (string, error) { return string(s), nil }
+
+func startOAuthTestProxy(t *testing.T, upstreamURL string, sink ProxyUsageSink, tp TokenProvider) *http.Client {
+	t.Helper()
+	parsed, err := url.Parse(upstreamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockPath := filepath.Join(t.TempDir(), "proxy.sock")
+	proxy, err := NewAgenticProxy(AgenticProxyConfig{
+		AttemptID:   "attempt-1",
+		SocketPath:  sockPath,
+		CostControl: "PREPAID_QUOTA",
+		UsageSink:   sink,
+		Routes: []ProxyRoute{
+			{
+				Prefix:        "/provider/anthropic",
+				Provider:      "anthropic",
+				Upstream:      parsed,
+				TokenProvider: tp,
+				RequiredBetas: []string{"oauth-2025-04-20"},
+				AllowedPaths: map[string][]string{
+					"/v1/messages":              {http.MethodPost},
+					"/v1/messages/count_tokens": {http.MethodPost},
+				},
+				Transport: http.DefaultTransport,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proxy.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	return &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "unix", sockPath)
+			},
+		},
+	}
+}
+
+func TestAgenticProxyInjectsOAuthBearerAndMergesAnthropicBeta(t *testing.T) {
+	var seenAuth, seenBeta, seenEncoding, seenPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		seenBeta = strings.Join(r.Header.Values("Anthropic-Beta"), ",")
+		seenEncoding = r.Header.Get("Accept-Encoding")
+		seenPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"usage":{"input_tokens":11,"output_tokens":7}}`))
+	}))
+	defer upstream.Close()
+
+	sink := &fakeProxyUsageSink{}
+	client := startOAuthTestProxy(t, upstream.URL, sink, staticTokenProvider("real-oauth-token"))
+
+	req, _ := http.NewRequest(http.MethodPost, "http://unix/provider/anthropic/v1/messages/count_tokens?beta=true", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer s42-placeholder")
+	req.Header.Set("Anthropic-Beta", "tools-2024-04-04, oauth-2025-04-20")
+	req.Header.Set("Accept-Encoding", "gzip, br")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if seenPath != "/v1/messages/count_tokens" {
+		t.Fatalf("path = %q", seenPath)
+	}
+	if seenAuth != "Bearer real-oauth-token" {
+		t.Fatalf("Authorization = %q, want Bearer real-oauth-token", seenAuth)
+	}
+	if seenEncoding != "identity" {
+		t.Fatalf("Accept-Encoding = %q, want identity", seenEncoding)
+	}
+	if !strings.Contains(seenBeta, "tools-2024-04-04") || strings.Count(seenBeta, "oauth-2025-04-20") != 1 {
+		t.Fatalf("Anthropic-Beta = %q, want merged deduplicated betas", seenBeta)
+	}
+	if len(sink.settlements) != 1 || sink.settlements[0].inTokens != 11 || sink.settlements[0].outTokens != 7 || sink.settlements[0].status != "OK" {
+		t.Fatalf("settlements = %+v, want in=11 out=7 OK", sink.settlements)
+	}
+}
+
+func TestAgenticProxyMetersSSEAndHandlesIncompleteStreams(t *testing.T) {
+	mode := "anthropic"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		switch mode {
+		case "anthropic":
+			fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":120}}}\n\n")
+			flusher.Flush()
+			fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":45}}\n\n")
+			fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+		case "openai":
+			fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":33,\"output_tokens\":19}}}\n\n")
+		case "incomplete":
+			fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n")
+		}
+	}))
+	defer upstream.Close()
+
+	sink := &fakeProxyUsageSink{}
+	client := startOAuthTestProxy(t, upstream.URL, sink, staticTokenProvider("tok"))
+
+	for _, tc := range []struct {
+		mode   string
+		in     int64
+		out    int64
+		status string
+	}{
+		{mode: "anthropic", in: 120, out: 45, status: "OK"},
+		{mode: "openai", in: 33, out: 19, status: "OK"},
+		{mode: "incomplete", in: 10, out: 0, status: "UNKNOWN"},
+	} {
+		mode = tc.mode
+		resp, err := client.Post("http://unix/provider/anthropic/v1/messages", "application/json", strings.NewReader(`{"stream":true}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		got := sink.settlements[len(sink.settlements)-1]
+		if got.status != tc.status || got.inTokens != tc.in || got.outTokens != tc.out {
+			t.Fatalf("%s: settled %+v, want in=%d out=%d status=%s", tc.mode, got, tc.in, tc.out, tc.status)
 		}
 	}
 }
