@@ -17,7 +17,6 @@ import (
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
-	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
 
 // parseGHImplementFlags is run-gh-implement's flag parsing, without filesystem checks.
@@ -102,7 +101,7 @@ func runGHImplement(ctx context.Context, args []string) error {
 		return err
 	}
 	adapter = adapter.WithLedger(box.Store, "implement", strings.TrimSpace(caseID))
-	impl := ghtriage.NewImplementer(workflowcase.New(box.Store, box.Clock, box.Purpose), box.Execution, box.Verification, box.Evidence, adapter).
+	impl := ghtriage.NewImplementer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).
 		WithModelTimeout(adapter.Timeout()).WithValidator(validator)
 	result, err := impl.Prepare(ctx, domain.ID(strings.TrimSpace(caseID)), source, root)
 	if err != nil {

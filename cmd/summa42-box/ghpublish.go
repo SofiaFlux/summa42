@@ -13,7 +13,6 @@ import (
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/operations"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
-	"github.com/SofiaFlux/summa42/internal/workflowcase"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,7 +77,7 @@ func runGHPublish(ctx context.Context, args []string) error {
 		return err
 	}
 	defer box.Close()
-	cases := workflowcase.New(box.Store, box.Clock, box.Purpose)
+	cases := box.WorkflowCases()
 	c, err := cases.Get(ctx, domain.ID(strings.TrimSpace(id)))
 	if err != nil {
 		return err

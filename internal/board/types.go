@@ -19,6 +19,19 @@ const (
 	ColumnHeld       Column = "HELD"
 )
 
+// AllColumns returns the canonical Kanban board columns in display order.
+func AllColumns() []Column {
+	return []Column{
+		ColumnIntake,
+		ColumnTriage,
+		ColumnReady,
+		ColumnInProgress,
+		ColumnReview,
+		ColumnDone,
+		ColumnHeld,
+	}
+}
+
 func IsValidColumn(c Column) bool {
 	switch c {
 	case ColumnIntake, ColumnTriage, ColumnReady, ColumnInProgress, ColumnReview, ColumnDone, ColumnHeld:
@@ -30,6 +43,7 @@ func IsValidColumn(c Column) bool {
 
 type Item struct {
 	MissionID            domain.ID
+	ProjectID            domain.ID
 	Source               string
 	SourceID             string
 	RevisionID           string
@@ -41,6 +55,7 @@ type Item struct {
 
 type Card struct {
 	ID                   domain.ID
+	ProjectID            domain.ID
 	MissionID            domain.ID
 	Source               string
 	SourceID             string

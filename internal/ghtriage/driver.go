@@ -3,6 +3,7 @@ package ghtriage
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
@@ -253,6 +255,7 @@ func (d *Driver) advanceAccepted(ctx context.Context, cases []workflowcase.Case,
 				return accepted, err
 			}
 		case domain.TaskCreated, domain.TaskEligible, domain.TaskExecuting:
+			_ = moveBoardColumn(ctx, d.cases.Board(), c, board.ColumnTriage, "system:triage", "triage-started", domain.ID(c.ObservationEvidenceID))
 			// A revision whose triage has not finished is still superseded by a
 			// newer one, and it has no decision to carry yet. The evidence that
 			// does exist for it is the snapshot intake stored: that observation is
@@ -497,6 +500,9 @@ func (d *Driver) readDecision(ctx context.Context, refs []runmanifest.EvidenceRe
 func (d *Driver) applyDisposition(ctx context.Context, c workflowcase.Case, taskID domain.ID, decision Decision, evidenceID domain.ID, result *DriverResult) error {
 	disposition := decision.FinalDisposition()
 	if disposition == DispositionReadyToPlan {
+		if err := moveBoardColumn(ctx, d.cases.Board(), c, board.ColumnReady, "system:triage", "triage:ready-to-plan", evidenceID); err != nil {
+			return err
+		}
 		return nil
 	}
 	blocked, err := d.block(ctx, c, taskID, string(disposition), evidenceID)
@@ -507,6 +513,34 @@ func (d *Driver) applyDisposition(ctx context.Context, c workflowcase.Case, task
 		result.Assessed++
 	}
 	return nil
+}
+
+func moveBoardColumn(ctx context.Context, b *board.Service, c workflowcase.Case, to board.Column, actor, reason string, evID domain.ID) error {
+	if b == nil {
+		return nil
+	}
+	card, err := b.GetCardBySource(ctx, c.MissionID, c.Source, c.ObjectID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if card.Column == to {
+		return nil
+	}
+	var evIDs []domain.ID
+	if evID != "" {
+		evIDs = []domain.ID{evID}
+	}
+	if card.Column == board.ColumnIntake && to == board.ColumnReady {
+		card, _, err = b.MoveCard(ctx, board.MoveRequest{CardID: card.ID, ToColumn: board.ColumnTriage, Actor: actor, Reason: reason, EvidenceIDs: evIDs})
+		if err != nil {
+			return err
+		}
+	}
+	_, _, err = b.MoveCard(ctx, board.MoveRequest{CardID: card.ID, ToColumn: to, Actor: actor, Reason: reason, EvidenceIDs: evIDs})
+	return err
 }
 
 // block moves an ACTIVE case to BLOCKED through Assess, which is idempotent by

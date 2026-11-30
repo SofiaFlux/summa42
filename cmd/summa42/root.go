@@ -35,6 +35,7 @@ func newRootCommandWithClient(api control.API) *cobra.Command {
 		newEmergencyCommand(&jsonOutput),
 		newEnvelopeCommand(&jsonOutput),
 		newBackupCommand(&jsonOutput),
+		newBoardCommand(&jsonOutput),
 		newCasesCommand(&jsonOutput),
 		newCaseCommand(&jsonOutput),
 		newStatusCommand(api, &jsonOutput),

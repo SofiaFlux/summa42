@@ -259,7 +259,7 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 			return nil, err
 		}
 		defer box.Close()
-		return implementationCases(ctx, workflowcase.New(box.Store, box.Clock, box.Purpose), box.Evidence, domain.ID(mission))
+		return implementationCases(ctx, box.WorkflowCases(), box.Evidence, domain.ID(mission))
 	}
 	return p, interval, nil
 }

@@ -43,7 +43,6 @@ import (
 	"github.com/SofiaFlux/summa42/internal/scheduler"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 	"github.com/SofiaFlux/summa42/internal/workflow"
-	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
 
 const controlShutdownTimeout = 5 * time.Second
@@ -1380,7 +1379,7 @@ func runObserver(ctx context.Context, args []string) error {
 	if err := assessConfiguredProviders(ctx, box.Capabilities, adoProvider); err != nil {
 		return fmt.Errorf("assess configured ADO capability provider: %w", err)
 	}
-	cases := workflowcase.New(box.Store, box.Clock, box.Purpose)
+	cases := box.WorkflowCases()
 	return adoreview.Run(ctx, adoProvider, cases, box.Execution, box.Evidence, observerCfg, pollInterval)
 }
 
@@ -1628,7 +1627,7 @@ func runGHIntake(ctx context.Context, args []string) error {
 	if err := ghtriage.LinkLegacyAcceptedIndexes(ctx, box.Evidence); err != nil {
 		return fmt.Errorf("link legacy accepted triage indexes: %w", err)
 	}
-	cases := workflowcase.New(box.Store, box.Clock, box.Purpose)
+	cases := box.WorkflowCases()
 	return ghissue.RunReporting(ctx, client, cases, box.Execution, box.Evidence, observerCfg, pollInterval,
 		ghIntakeTickReporter(os.Stderr))
 }
@@ -1720,7 +1719,7 @@ func runDriver(ctx context.Context, args []string) error {
 	if err := assessConfiguredProviders(ctx, box.Capabilities, adoProvider); err != nil {
 		return fmt.Errorf("assess configured ADO capability provider: %w", err)
 	}
-	cases := workflowcase.New(box.Store, box.Clock, box.Purpose)
+	cases := box.WorkflowCases()
 	driver, err := adoreview.NewDriver(cases, box.Execution, box.Evidence, box.RunManifests, adoreview.DriverConfig{
 		MissionID:          driverCfg.MissionID,
 		ResourceEnvelopeID: driverCfg.ResourceEnvelopeID,
@@ -1807,7 +1806,7 @@ func runGHTriageDriver(ctx context.Context, args []string) error {
 		return fmt.Errorf("open Box runtime: %w", err)
 	}
 	defer box.Close()
-	driver := ghtriage.NewDriver(workflowcase.New(box.Store, box.Clock, box.Purpose),
+	driver := ghtriage.NewDriver(box.WorkflowCases(),
 		box.Execution, box.Verification, box.RunManifests, box.Evidence, box.Clock)
 	result, err := driver.Tick(ctx, missionID)
 	if err != nil {
@@ -1930,7 +1929,7 @@ func runGHPlan(ctx context.Context, args []string) error {
 	}
 	defer box.Close()
 	adapter = adapter.WithLedger(box.Store, "plan", "")
-	planner := ghtriage.NewPlanner(workflowcase.New(box.Store, box.Clock, box.Purpose),
+	planner := ghtriage.NewPlanner(box.WorkflowCases(),
 		box.Execution, box.Verification, box.Evidence, adapter)
 	planner.SetConfig(plannerConfig(modelConfig))
 	if grounding != nil {
@@ -2004,7 +2003,7 @@ func runGHTriageReview(ctx context.Context, args []string) error {
 	}
 	defer box.Close()
 	adapter = adapter.WithLedger(box.Store, "triage-review", "")
-	reviewer := ghtriage.NewReviewer(workflowcase.New(box.Store, box.Clock, box.Purpose),
+	reviewer := ghtriage.NewReviewer(box.WorkflowCases(),
 		box.Evidence, ghtriage.NewReviewIndex(box.Store, box.Clock), adapter, box.Clock).
 		WithExecution(box.Execution).WithContainment(box.Containment)
 	result, err := reviewer.Tick(ctx, missionID)
@@ -2135,7 +2134,7 @@ func runFinalVerifier(ctx context.Context, args []string) error {
 	if err := assessConfiguredProviders(ctx, box.Capabilities, adoProvider); err != nil {
 		return fmt.Errorf("assess configured ADO capability provider: %w", err)
 	}
-	cases := workflowcase.New(box.Store, box.Clock, box.Purpose)
+	cases := box.WorkflowCases()
 	verifier, err := adoreview.NewFinalVerifier(cases, box.Execution, box.Evidence, box.Verification, adoreview.FinalVerifierConfig{
 		MissionID:    verifierCfg.MissionID,
 		Project:      verifierCfg.Project,

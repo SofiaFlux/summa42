@@ -264,13 +264,14 @@ On the autonomy ladder in the [Vision](docs/VISION.md#where-this-leads) the impl
 | --- | --- |
 | Task/Attempt leasing and fencing, external-operation boundary, approvals, policy, resource ledger, evidence, verification, audit | Runs |
 | GitHub issue intake, triage, plan, plan review, implementation, validation, code review, draft-PR publication | Runs (supervised) |
+| Collective work queue board (`internal/board`, `summa42 board`) | Runs: synced by GitHub intake, moved by pipeline transitions with assessment evidence (no external effects) |
 | Azure DevOps PR observation, review and reviewer vote | Runs (supervised) |
 | Field feedback collection, sanitization and governed emission | Runs, off by default |
 | Break glass and dead man switch | Run; Owner commands above. Break glass is checked when an Attempt is leased, on every external operation and capability call, and by the model launcher: no model or validation process starts while the Collective is FROZEN, and one that is running is killed within the launcher's 5-second check plus the kill grace. A launcher whose emergency state cannot be read starts nothing |
 | Attempt containment ladder and rogue-signal detection | Run for four signals: ungranted capability, reuse of a revoked session, denied operation, and reviewer-directed instructions (`reviewer_directed_instruction` via `output_hygiene` in review paths). No command clears a contained Attempt |
 | Cube quarantine | Checked on every operation and capability call; no command sets or lifts it |
 | OCI TEB, MCP adapter and capability Session, context projection compiler (`internal/runmanifest`) | Library only: not wired into execution |
-| Company OS: `internal/company`, `obligation`, `invariant`, `attention`, `board` | Library only: constructed or present, never called by a running path. See [Company OS](docs/COMPANY_OS.md) |
+| Company OS: `internal/company`, `obligation`, `invariant`, `attention` | Library only: constructed or present, never called by a running path. See [Company OS](docs/COMPANY_OS.md) |
 | Mission/goal research, decision engine, digital twin, replay, learning, inter-Collective delegation, OpenShell and MAF adapters | Parked, not on `main`. See [parked spikes](docs/superpowers/research/2026-11-10-parked-spikes.md) |
 
 Owner notifications exist as an optional Discord webhook (`summa42-box run-notifier`, or the `--notify` section of `serve`): each event is queued once and delivered at most once, and a message carries identifiers and reason codes from a fixed list, never model text. Sending does not go through the external-operation boundary yet, and it was tested against a local HTTPS server, not against Discord.

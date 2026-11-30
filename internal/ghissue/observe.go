@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/execution"
@@ -314,7 +315,35 @@ func observeIssue(ctx context.Context, cases *workflowcase.Service, execSvc *exe
 	}
 	result.Ensured = append(result.Ensured, created.ID)
 	result.Materialized = append(result.Materialized, task.ID)
+	if err := syncBoardItem(ctx, cases.Board(), cfg, issue, grant); err != nil {
+		return err
+	}
 	return nil
+}
+
+func syncBoardItem(ctx context.Context, b *board.Service, cfg ObserveConfig, issue Issue, grant workflow.Grant) error {
+	if b == nil {
+		return nil
+	}
+	item, err := board.NewGitHubConnector().ToItem(cfg.MissionID, map[string]any{
+		"repo":        issue.Repository,
+		"issue_id":    issue.Number,
+		"revision_id": issue.RevisionID(),
+		"title":       issue.Title,
+		"description": issue.URL,
+	})
+	if err != nil {
+		return err
+	}
+	var projID string
+	if db := b.DB(); db != nil {
+		_ = db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(project_id, ''), 'project_default') FROM resource_envelopes WHERE envelope_id = ?`, cfg.ResourceEnvelopeID).Scan(&projID)
+	}
+	item.ProjectID = domain.ID(projID)
+	item.RequiredCapabilities = cfg.effectiveCapabilities()
+	item.Grant = grant
+	_, _, err = b.SyncItem(ctx, item)
+	return err
 }
 
 // triageWorkKind is the first work of every issue case.
