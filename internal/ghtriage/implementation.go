@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/execution"
@@ -156,12 +157,15 @@ func formatValidationFailures(commands []repoworkspace.CommandResult) string {
 // Prepare produces the implementation record and holds the case when validation did not pass.
 func (i *Implementer) Prepare(ctx context.Context, id domain.ID, sourceRepo, root string) (ImplementationResult, error) {
 	result, err := i.prepare(ctx, id, sourceRepo, root)
-	if err != nil || result.Record == nil || result.Record.AllPassed {
+	if err != nil || result.Record == nil {
 		return result, err
 	}
 	c, err := i.cases.Get(ctx, id)
 	if err != nil {
 		return result, err
+	}
+	if result.Record.AllPassed {
+		return result, moveBoardColumn(ctx, i.cases.Board(), c, board.ColumnReview, "system:implement", "implementation:validated", result.EvidenceID)
 	}
 	return result, moveCase(ctx, i.cases, c, workflow.Unknown, "implementation-failed:validation", result.EvidenceID)
 }

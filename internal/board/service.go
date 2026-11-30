@@ -17,8 +17,10 @@ import (
 )
 
 // cardColumns lists the persistent columns of board_cards in lexical order.
-const cardColumns = `card_id, mission_id, source, source_id, revision_id,
+const cardColumns = `card_id, project_id, mission_id, source, source_id, revision_id,
 	column_name, title, description, required_capabilities_json, grant_json, created_at, updated_at`
+
+const defaultBoardProjectID domain.ID = "project_default"
 
 const moveColumns = `move_id, card_id, from_column, to_column, actor, reason, evidence_ids_json, created_at`
 
@@ -50,6 +52,10 @@ func (s *Service) SyncItem(ctx context.Context, item Item) (Card, bool, error) {
 		return Card{}, false, errors.New("board service is not configured")
 	}
 	item.MissionID = domain.ID(strings.TrimSpace(string(item.MissionID)))
+	item.ProjectID = domain.ID(strings.TrimSpace(string(item.ProjectID)))
+	if item.ProjectID == "" {
+		item.ProjectID = defaultBoardProjectID
+	}
 	item.Source = strings.TrimSpace(item.Source)
 	item.SourceID = strings.TrimSpace(item.SourceID)
 	item.RevisionID = strings.TrimSpace(item.RevisionID)
@@ -116,10 +122,10 @@ func (s *Service) SyncItem(ctx context.Context, item Item) (Card, bool, error) {
 
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO board_cards (
-				card_id, mission_id, source, source_id, revision_id, column_name,
+				card_id, project_id, mission_id, source, source_id, revision_id, column_name,
 				title, description, required_capabilities_json, grant_json, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			cardID, item.MissionID, item.Source, item.SourceID, item.RevisionID, ColumnIntake,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cardID, item.ProjectID, item.MissionID, item.Source, item.SourceID, item.RevisionID, ColumnIntake,
 			item.Title, item.Description, string(capsJSON), string(grantJSON), nowS, nowS)
 		if err != nil {
 			return fmt.Errorf("insert card: %w", err)
@@ -137,6 +143,7 @@ func (s *Service) SyncItem(ctx context.Context, item Item) (Card, bool, error) {
 
 		result = Card{
 			ID:                   cardID,
+			ProjectID:            item.ProjectID,
 			MissionID:            item.MissionID,
 			Source:               item.Source,
 			SourceID:             item.SourceID,
@@ -308,9 +315,17 @@ func (s *Service) GetCardBySource(ctx context.Context, missionID domain.ID, sour
 	if missionID == "" || source == "" || sourceID == "" {
 		return Card{}, errors.New("mission ID, source, and source ID are required")
 	}
-	return scanCard(s.store.DB().QueryRowContext(ctx,
+	card, err := scanCard(s.store.DB().QueryRowContext(ctx,
 		`SELECT `+cardColumns+` FROM board_cards WHERE mission_id = ? AND source = ? AND source_id = ?`,
 		missionID, source, sourceID))
+	if errors.Is(err, sql.ErrNoRows) {
+		if unprefixed, ok := strings.CutPrefix(sourceID, source+":"); ok && unprefixed != "" {
+			return scanCard(s.store.DB().QueryRowContext(ctx,
+				`SELECT `+cardColumns+` FROM board_cards WHERE mission_id = ? AND source = ? AND source_id = ?`,
+				missionID, source, unprefixed))
+		}
+	}
+	return card, err
 }
 
 func (s *Service) ListCards(ctx context.Context, missionID domain.ID, column Column) ([]Card, error) {
@@ -348,6 +363,46 @@ func (s *Service) ListCards(ctx context.Context, missionID domain.ID, column Col
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list cards: %w", err)
+	}
+	return cards, nil
+}
+
+// ListCardsByProject returns board cards optionally filtered by projectID and column.
+func (s *Service) ListCardsByProject(ctx context.Context, projectID domain.ID, column Column) ([]Card, error) {
+	if s == nil || s.store == nil {
+		return nil, errors.New("board service is not configured")
+	}
+	projectID = domain.ID(strings.TrimSpace(string(projectID)))
+	var clauses []string
+	var args []any
+	if projectID != "" {
+		clauses = append(clauses, "project_id = ?")
+		args = append(args, projectID)
+	}
+	if column != "" {
+		clauses = append(clauses, "column_name = ?")
+		args = append(args, column)
+	}
+	query := `SELECT ` + cardColumns + ` FROM board_cards`
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, " AND ")
+	}
+	query += ` ORDER BY created_at, rowid`
+	rows, err := s.store.DB().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list project cards: %w", err)
+	}
+	defer rows.Close()
+	cards := make([]Card, 0)
+	for rows.Next() {
+		c, err := scanCard(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan card: %w", err)
+		}
+		cards = append(cards, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list project cards: %w", err)
 	}
 	return cards, nil
 }
@@ -462,7 +517,7 @@ func parseTime(s string) (time.Time, error) {
 func scanCard(row rowScanner) (Card, error) {
 	var c Card
 	var capsJSON, grantJSON, createdS, updatedS string
-	err := row.Scan(&c.ID, &c.MissionID, &c.Source, &c.SourceID, &c.RevisionID,
+	err := row.Scan(&c.ID, &c.ProjectID, &c.MissionID, &c.Source, &c.SourceID, &c.RevisionID,
 		&c.Column, &c.Title, &c.Description, &capsJSON, &grantJSON, &createdS, &updatedS)
 	if err != nil {
 		return Card{}, err

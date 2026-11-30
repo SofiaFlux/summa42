@@ -1,8 +1,6 @@
 # Company OS profile
 
-> **Status:** direction. No part of this profile runs today. The packages named
-> below have schemas and tests, and nothing in a running Box calls them. The
-> README's "What runs today" table is the source of truth for what does.
+> **Status:** direction (except `internal/board`, which now runs in the kernel as `box.Board` and `summa42 board`). Most packages named below have schemas and tests, and nothing in a running Box calls them yet. The README's "What runs today" table is the source of truth for what does.
 
 Company OS is an optional profile on top of the Summa42 kernel. It adds the
 model of an organization: what the company is, what it owes, what must stay
@@ -47,9 +45,8 @@ is parked; see
 | Obligations | `internal/obligation` | Duties with a due time, a lead time and a cost of delay; they synthesize Tasks before they are due |
 | Business invariants | `internal/invariant` | Deterministic conditions over Company State; a breach raises a Task, a containment signal or an Owner decision |
 | Owner attention | `internal/attention` | A budget for Owner decisions; related decisions are grouped into one packet |
-| Board | `internal/board` | One work queue across sources; a card move never causes an external effect |
 
-All five are libraries in the sense of the status note above.
+All four stay libraries in the sense of the status note above; the Kanban work queue (`internal/board`) is now a kernel service (`summa42 board`).
 
 ## Rules the profile keeps
 

@@ -14,7 +14,6 @@ import (
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
-	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
 
 // KindCaseBlock is the evidence an Owner's manual block cites.
@@ -61,7 +60,7 @@ func runBlockCases(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	cases := workflowcase.New(box.Store, box.Clock, box.Purpose)
+	cases := box.WorkflowCases()
 	out := json.NewEncoder(os.Stdout)
 	failed := 0
 	for _, id := range ids {

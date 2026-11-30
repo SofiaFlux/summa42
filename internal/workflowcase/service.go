@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/purpose"
@@ -107,10 +108,27 @@ type Service struct {
 	store    *state.Store
 	clock    clock.Clock
 	purposes *purpose.Service
+	board    *board.Service
 }
 
 func New(store *state.Store, clk clock.Clock, purposes *purpose.Service) *Service {
 	return &Service{store: store, clock: clk, purposes: purposes}
+}
+
+// WithBoard attaches the kernel Kanban board service so stage assessments move cards.
+func (s *Service) WithBoard(b *board.Service) *Service {
+	if s != nil {
+		s.board = b
+	}
+	return s
+}
+
+// Board returns the attached board service, or nil if unconfigured.
+func (s *Service) Board() *board.Service {
+	if s == nil {
+		return nil
+	}
+	return s.board
 }
 
 func (s *Service) Get(ctx context.Context, caseID domain.ID) (Case, error) {

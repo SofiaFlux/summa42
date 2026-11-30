@@ -12,6 +12,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/approvals"
 	"github.com/SofiaFlux/summa42/internal/attention"
 	"github.com/SofiaFlux/summa42/internal/audit"
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/capabilities"
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/company"
@@ -39,6 +40,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/teb"
 	"github.com/SofiaFlux/summa42/internal/verification"
 	"github.com/SofiaFlux/summa42/internal/wake"
+	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
 
 // DefaultLeaseDuration is the default Attempt lease duration when callers do
@@ -73,6 +75,7 @@ type Box struct {
 	Store         *state.Store
 	Clock         clock.Clock
 	Projects      *project.Service
+	Board         *board.Service
 	Purpose       *purpose.Service
 	Execution     *execution.Service
 	Evidence      *evidence.Store
@@ -174,6 +177,7 @@ func Open(ctx context.Context, cfg Config) (*Box, error) {
 		return nil, err
 	}
 	verificationSvc := verification.New(store, cfg.Clock, executionSvc)
+	boardSvc := board.NewService(store, cfg.Clock, purposes, evidenceStore)
 	resourceSvc := resources.New(store, cfg.Clock)
 	approvalSvc := approvals.New(store, cfg.Clock)
 	feedbackSvc := fieldfeedback.NewFeedback(store, cfg.Clock)
@@ -303,6 +307,7 @@ func Open(ctx context.Context, cfg Config) (*Box, error) {
 		Store:         store,
 		Clock:         cfg.Clock,
 		Projects:      projectSvc,
+		Board:         boardSvc,
 		Purpose:       purposes,
 		Execution:     executionSvc,
 		Evidence:      evidenceStore,
@@ -339,6 +344,15 @@ func Open(ctx context.Context, cfg Config) (*Box, error) {
 	}
 	closeStore = false
 	return box, nil
+}
+
+// WorkflowCases returns a workflowcase.Service wired to this Box's store,
+// clock, purpose service, and kernel Kanban board.
+func (b *Box) WorkflowCases() *workflowcase.Service {
+	if b == nil {
+		return nil
+	}
+	return workflowcase.New(b.Store, b.Clock, b.Purpose).WithBoard(b.Board)
 }
 
 // RecoveryReport counts what one Recover pass repaired.

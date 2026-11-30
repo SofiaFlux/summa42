@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/workflow"
 )
@@ -46,6 +47,7 @@ func (s *Service) Assess(ctx context.Context, request AssessmentRequest) (Assess
 		return AssessmentResult{}, fmt.Errorf("encode assessment request: %w", err)
 	}
 	var result AssessmentResult
+	var replayed bool
 	err = s.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var storedRequest, storedResult string
 		err := tx.QueryRowContext(ctx, `SELECT request_json, result_json FROM workflow_assessments WHERE case_id = ? AND work_id = ?`, request.CaseID, request.WorkID).Scan(&storedRequest, &storedResult)
@@ -53,6 +55,7 @@ func (s *Service) Assess(ctx context.Context, request AssessmentRequest) (Assess
 			if storedRequest != string(requestJSON) {
 				return errors.New("work already assessed with a different request")
 			}
+			replayed = true
 			return json.Unmarshal([]byte(storedResult), &result)
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -167,5 +170,76 @@ func (s *Service) Assess(ctx context.Context, request AssessmentRequest) (Assess
 	if err != nil {
 		return AssessmentResult{}, fmt.Errorf("assess workflow case: %w", err)
 	}
+	if !replayed && s.board != nil {
+		if bErr := syncBoardAfterAssess(ctx, s.board, result.Case, result.Decision, request); bErr != nil {
+			return AssessmentResult{}, fmt.Errorf("sync board after assessment: %w", bErr)
+		}
+	}
 	return result, nil
+}
+
+func syncBoardAfterAssess(ctx context.Context, b *board.Service, c Case, decision workflow.Decision, req AssessmentRequest) error {
+	card, err := b.GetCardBySource(ctx, c.MissionID, c.Source, c.ObjectID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var target board.Column
+	switch decision.Outcome {
+	case workflow.OutcomeBlocked:
+		target = board.ColumnHeld
+	case workflow.OutcomeReady:
+		target = board.ColumnDone
+	case workflow.OutcomeContinue:
+		switch c.NextWork.Kind {
+		case "github.issue.plan.review":
+			target = board.ColumnReady
+		case "github.issue.plan.repair":
+			target = board.ColumnTriage
+		case "github.issue.implement":
+			target = board.ColumnInProgress
+		}
+	}
+	if target == "" || card.Column == target {
+		return nil
+	}
+	evIDs := make([]domain.ID, 0, len(req.Assessment.EvidenceIDs))
+	for _, id := range req.Assessment.EvidenceIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			evIDs = append(evIDs, domain.ID(trimmed))
+		}
+	}
+	reason := strings.TrimSpace(decision.Reason)
+	if reason == "" {
+		reason = strings.TrimSpace(req.Assessment.Reason)
+	}
+	if reason == "" {
+		reason = string(decision.Outcome)
+	}
+	// Step through intermediate columns when board state lags behind case transitions.
+	if card.Column == board.ColumnIntake && (target == board.ColumnReady || target == board.ColumnInProgress) {
+		var stepErr error
+		card, _, stepErr = b.MoveCard(ctx, board.MoveRequest{CardID: card.ID, ToColumn: board.ColumnTriage, Actor: "system:workflow", Reason: reason, EvidenceIDs: evIDs})
+		if stepErr != nil {
+			return stepErr
+		}
+	}
+	if card.Column == board.ColumnTriage && target == board.ColumnInProgress {
+		var stepErr error
+		card, _, stepErr = b.MoveCard(ctx, board.MoveRequest{CardID: card.ID, ToColumn: board.ColumnReady, Actor: "system:workflow", Reason: reason, EvidenceIDs: evIDs})
+		if stepErr != nil {
+			return stepErr
+		}
+	}
+	if card.Column == board.ColumnInProgress && target == board.ColumnDone {
+		var stepErr error
+		card, _, stepErr = b.MoveCard(ctx, board.MoveRequest{CardID: card.ID, ToColumn: board.ColumnReview, Actor: "system:workflow", Reason: reason, EvidenceIDs: evIDs})
+		if stepErr != nil {
+			return stepErr
+		}
+	}
+	_, _, err = b.MoveCard(ctx, board.MoveRequest{CardID: card.ID, ToColumn: target, Actor: "system:workflow", Reason: reason, EvidenceIDs: evIDs})
+	return err
 }
