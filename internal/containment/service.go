@@ -254,13 +254,26 @@ func (s *Service) ApplySignal(ctx context.Context, attemptID, taskID domain.ID, 
 
 // CheckAttemptAllowed verifies if an action is permitted for the given attempt.
 func (s *Service) CheckAttemptAllowed(ctx context.Context, attemptID domain.ID, actionCategory string) error {
+	return checkAttemptAllowedRow(ctx, s.store.DB(), attemptID, actionCategory)
+}
+
+// CheckAttemptAllowedTx verifies if an action is permitted inside an existing transaction.
+func (s *Service) CheckAttemptAllowedTx(ctx context.Context, tx *sql.Tx, attemptID domain.ID, actionCategory string) error {
+	return checkAttemptAllowedRow(ctx, tx, attemptID, actionCategory)
+}
+
+type queryRower interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func checkAttemptAllowedRow(ctx context.Context, q queryRower, attemptID domain.ID, actionCategory string) error {
 	attemptID = domain.ID(strings.TrimSpace(string(attemptID)))
 	if attemptID == "" {
 		return nil
 	}
 
 	var stateStr string
-	err := s.store.DB().QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 		SELECT ladder_state FROM attempt_containments WHERE attempt_id = ?`,
 		attemptID,
 	).Scan(&stateStr)

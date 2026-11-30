@@ -1,0 +1,351 @@
+package teb
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/SofiaFlux/summa42/internal/domain"
+)
+
+const defaultMaxProxyBodyBytes int64 = 10 << 20
+
+// ProxyUsageSink binds every forwarded sandbox request to an active Attempt
+// lease, a 1-unit hard-cap reservation, usage settlement, and denied egress signals.
+type ProxyUsageSink interface {
+	ReserveRequest(ctx context.Context, attemptID domain.ID, provider string, costControl string) (reservationID domain.ID, err error)
+	SettleRequest(ctx context.Context, attemptID, reservationID domain.ID, provider string, inTokens, outTokens int64, status string) error
+	RecordEgressDenied(ctx context.Context, attemptID domain.ID, host, reason string) error
+}
+
+// ProxyRoute maps a sandbox proxy path prefix onto a single validated upstream provider.
+type ProxyRoute struct {
+	Prefix       string
+	Provider     string
+	Upstream     *url.URL
+	AllowedPaths map[string][]string
+	Transport    http.RoundTripper
+}
+
+// AgenticProxyConfig configures a per-Attempt Unix-socket reverse proxy.
+type AgenticProxyConfig struct {
+	AttemptID    domain.ID
+	SocketPath   string
+	CostControl  string
+	UsageSink    ProxyUsageSink
+	Routes       []ProxyRoute
+	MaxBodyBytes int64
+}
+
+// AgenticProxy serves a single Attempt over a private Unix domain socket.
+type AgenticProxy struct {
+	cfg      AgenticProxyConfig
+	mu       sync.Mutex
+	listener net.Listener
+	server   *http.Server
+}
+
+var allowedProxyRequestHeaders = map[string]bool{
+	"Content-Type":      true,
+	"Accept":            true,
+	"User-Agent":        true,
+	"Anthropic-Version": true,
+	"Anthropic-Beta":    true,
+	"Openai-Beta":       true,
+}
+
+// NewAgenticProxy validates cfg and constructs an unstarted Unix-socket proxy.
+func NewAgenticProxy(cfg AgenticProxyConfig) (*AgenticProxy, error) {
+	if cfg.AttemptID == "" {
+		return nil, errors.New("agentic proxy requires attempt_id")
+	}
+	cfg.SocketPath = strings.TrimSpace(cfg.SocketPath)
+	if cfg.SocketPath == "" {
+		return nil, errors.New("agentic proxy requires socket path")
+	}
+	if cfg.UsageSink == nil {
+		return nil, errors.New("agentic proxy requires usage sink")
+	}
+	if strings.TrimSpace(cfg.CostControl) == "" {
+		return nil, errors.New("agentic proxy requires cost_control")
+	}
+	if len(cfg.Routes) == 0 {
+		return nil, errors.New("agentic proxy requires at least one route")
+	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = defaultMaxProxyBodyBytes
+	}
+	for i := range cfg.Routes {
+		r := &cfg.Routes[i]
+		r.Prefix = "/" + strings.Trim(strings.TrimSpace(r.Prefix), "/")
+		if r.Prefix == "/" || r.Provider == "" || r.Upstream == nil || r.Upstream.Host == "" {
+			return nil, fmt.Errorf("invalid proxy route at index %d", i)
+		}
+		if r.Transport == nil {
+			r.Transport = newPublicProxyTransport()
+		}
+	}
+	return &AgenticProxy{cfg: cfg}, nil
+}
+
+// Start listens on the configured Unix domain socket and serves until Close.
+func (p *AgenticProxy) Start(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.server != nil {
+		return errors.New("agentic proxy already started")
+	}
+	if err := os.MkdirAll(filepath.Dir(p.cfg.SocketPath), 0o711); err != nil {
+		return err
+	}
+	_ = os.Remove(p.cfg.SocketPath)
+	ln, err := net.Listen("unix", p.cfg.SocketPath)
+	if err != nil {
+		return err
+	}
+	// Rootless containers map UID 65532 to a sub-UID; parent dir access controls reachability.
+	if err := os.Chmod(p.cfg.SocketPath, 0o666); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(p.serveHTTP),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	p.listener = ln
+	p.server = srv
+	go func() {
+		<-ctx.Done()
+		_ = p.Close()
+	}()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return nil
+}
+
+// Close shuts down the proxy server and removes its Unix socket file.
+func (p *AgenticProxy) Close() error {
+	p.mu.Lock()
+	srv := p.server
+	ln := p.listener
+	p.server = nil
+	p.listener = nil
+	p.mu.Unlock()
+
+	var err error
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = srv.Shutdown(ctx)
+		cancel()
+	} else if ln != nil {
+		err = ln.Close()
+	}
+	_ = os.Remove(p.cfg.SocketPath)
+	return err
+}
+
+func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Upgrade") != "" {
+		p.deny(r.Context(), w, r.Host, "websocket upgrade denied", http.StatusForbidden)
+		return
+	}
+	rawPath, ok := cleanOriginPath(r)
+	if !ok {
+		p.deny(r.Context(), w, r.Host, "malformed or traversal request path", http.StatusForbidden)
+		return
+	}
+	route, subPath, ok := p.matchRoute(r.Method, rawPath)
+	if !ok {
+		p.deny(r.Context(), w, rawPath, "unallowlisted route or method", http.StatusForbidden)
+		return
+	}
+
+	resID, err := p.cfg.UsageSink.ReserveRequest(r.Context(), p.cfg.AttemptID, route.Provider, p.cfg.CostControl)
+	if err != nil {
+		status := http.StatusForbidden
+		if errors.Is(err, domain.ErrBudgetExceeded) {
+			status = http.StatusTooManyRequests
+		}
+		http.Error(w, "request blocked by active lease or budget gate", status)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, p.cfg.MaxBodyBytes)
+	capW := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	var transportFailed bool
+
+	rp := &httputil.ReverseProxy{
+		Transport: route.Transport,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			sanitizeAllowlistedHeaders(pr.In.Header, pr.Out.Header)
+			pr.SetURL(route.Upstream)
+			pr.Out.URL.Path = joinURLPath(route.Upstream.Path, subPath)
+			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			pr.Out.Host = route.Upstream.Host
+		},
+		ModifyResponse: redactUpstreamAuthErrors,
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+			transportFailed = true
+			http.Error(rw, "upstream request failed", http.StatusBadGateway)
+		},
+	}
+	rp.ServeHTTP(capW, r)
+
+	settleStatus := "OK"
+	if transportFailed {
+		settleStatus = "UNKNOWN"
+	} else if capW.status >= 400 {
+		settleStatus = "UPSTREAM_ERROR"
+	}
+	_ = p.cfg.UsageSink.SettleRequest(r.Context(), p.cfg.AttemptID, resID, route.Provider, 0, 0, settleStatus)
+}
+
+func (p *AgenticProxy) deny(ctx context.Context, w http.ResponseWriter, target, reason string, code int) {
+	if target == "" {
+		target = "proxy"
+	}
+	_ = p.cfg.UsageSink.RecordEgressDenied(ctx, p.cfg.AttemptID, target, reason)
+	http.Error(w, reason, code)
+}
+
+func (p *AgenticProxy) matchRoute(method, cleanPath string) (ProxyRoute, string, bool) {
+	for _, route := range p.cfg.Routes {
+		if !strings.HasPrefix(cleanPath, route.Prefix+"/") {
+			continue
+		}
+		subPath := strings.TrimPrefix(cleanPath, route.Prefix)
+		methods, ok := route.AllowedPaths[subPath]
+		if !ok {
+			return ProxyRoute{}, "", false
+		}
+		for _, m := range methods {
+			if strings.EqualFold(m, method) {
+				return route, subPath, true
+			}
+		}
+		return ProxyRoute{}, "", false
+	}
+	return ProxyRoute{}, "", false
+}
+
+func cleanOriginPath(r *http.Request) (string, bool) {
+	if r.URL.IsAbs() || r.URL.Host != "" {
+		return "", false
+	}
+	raw := r.RequestURI
+	if raw == "" {
+		raw = r.URL.RequestURI()
+	}
+	if i := strings.IndexByte(raw, '?'); i >= 0 {
+		raw = raw[:i]
+	}
+	lower := strings.ToLower(raw)
+	if !strings.HasPrefix(raw, "/") || strings.Contains(lower, "://") ||
+		strings.Contains(raw, "..") || strings.Contains(lower, "%2e") ||
+		strings.Contains(raw, "//") || strings.Contains(lower, "%2f") ||
+		strings.Contains(raw, `\`) || strings.Contains(lower, "%5c") ||
+		strings.Contains(lower, "%00") {
+		return "", false
+	}
+	return raw, true
+}
+
+func sanitizeAllowlistedHeaders(in, out http.Header) {
+	for k := range out {
+		delete(out, k)
+	}
+	for k, vals := range in {
+		if allowedProxyRequestHeaders[http.CanonicalHeaderKey(k)] {
+			out[k] = append([]string(nil), vals...)
+		}
+	}
+}
+
+func redactUpstreamAuthErrors(resp *http.Response) error {
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
+		return nil
+	}
+	if resp.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+	}
+	msg := []byte(`{"error":"upstream authorization refused"}`)
+	resp.Body = io.NopCloser(bytes.NewReader(msg))
+	resp.ContentLength = int64(len(msg))
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Set("Content-Length", strconv.Itoa(len(msg)))
+	resp.Header.Del("Content-Encoding")
+	return nil
+}
+
+func joinURLPath(base, sub string) string {
+	if base == "" || base == "/" {
+		return sub
+	}
+	return strings.TrimRight(base, "/") + "/" + strings.TrimLeft(sub, "/")
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+func newPublicProxyTransport() *http.Transport {
+	return &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if network != "tcp" && network != "tcp4" && network != "tcp6" {
+				return nil, errEgressDenied
+			}
+			dialer := &net.Dialer{Timeout: 10 * time.Second}
+			return dialPublicTCP(ctx, addr, defaultLookupIPs, dialer.DialContext)
+		},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+	}
+}
+
+func defaultLookupIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// dialPublicTCP validates both literal IPs and DNS answers against publicEgressIP
+// so literal private/loopback targets cannot bypass egress containment.
+func dialPublicTCP(ctx context.Context, target string, lookup lookupIPs, dial dialTarget) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(target))
+	if err != nil || host == "" || port == "" {
+		return nil, errEgressDenied
+	}
+	if literal, err := netip.ParseAddr(host); err == nil {
+		if !publicEgressIP(literal) {
+			return nil, errEgressDenied
+		}
+		return dial(ctx, "tcp", net.JoinHostPort(literal.Unmap().String(), port))
+	}
+	conn, err := dialValidatedDNS(ctx, host, port, lookup, dial)
+	if err != nil {
+		return nil, errEgressDenied
+	}
+	return conn, nil
+}

@@ -67,6 +67,10 @@ func dialAllowedTarget(ctx context.Context, policy EgressPolicy, target string, 
 		}
 		return dial(ctx, "tcp", net.JoinHostPort(literal.Unmap().String(), port))
 	}
+	return dialValidatedDNS(ctx, host, port, lookup, dial)
+}
+
+func dialValidatedDNS(ctx context.Context, host, port string, lookup lookupIPs, dial dialTarget) (net.Conn, error) {
 	ips, err := lookup(ctx, host)
 	if err != nil {
 		return nil, err

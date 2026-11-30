@@ -298,6 +298,22 @@ func (s *Service) StartAttempt(ctx context.Context, taskID domain.ID, executorKi
 	return attempt, nil
 }
 
+// CheckLeaseGateTx enforces the configured break-glass and Project-scoped
+// lease gate inside an existing transaction.
+func (s *Service) CheckLeaseGateTx(ctx context.Context, tx *sql.Tx, taskID domain.ID) error {
+	if s.leaseGate == nil {
+		return nil
+	}
+	if pg, ok := s.leaseGate.(ProjectLeaseGate); ok {
+		projectID, err := ResolveTaskProjectTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		return pg.CheckProjectLeaseAllowedTx(ctx, tx, projectID)
+	}
+	return s.leaseGate.CheckLeaseAllowedTx(ctx, tx)
+}
+
 func (s *Service) RenewLease(ctx context.Context, attemptID domain.ID, leaseDuration time.Duration) error {
 	if err := s.configured(); err != nil {
 		return err
@@ -306,18 +322,8 @@ func (s *Service) RenewLease(ctx context.Context, attemptID domain.ID, leaseDura
 		return errors.New("positive lease duration is required")
 	}
 	return s.WithGuardedAttempt(ctx, attemptID, []domain.TaskState{domain.TaskExecuting}, func(tx *sql.Tx, guarded GuardedAttempt) error {
-		if s.leaseGate != nil {
-			if pg, ok := s.leaseGate.(ProjectLeaseGate); ok {
-				projectID, err := ResolveTaskProjectTx(ctx, tx, guarded.TaskID)
-				if err != nil {
-					return err
-				}
-				if err := pg.CheckProjectLeaseAllowedTx(ctx, tx, projectID); err != nil {
-					return err
-				}
-			} else if err := s.leaseGate.CheckLeaseAllowedTx(ctx, tx); err != nil {
-				return err
-			}
+		if err := s.CheckLeaseGateTx(ctx, tx, guarded.TaskID); err != nil {
+			return err
 		}
 		if s.envelopeChecker != nil {
 			var envelopeID domain.ID
