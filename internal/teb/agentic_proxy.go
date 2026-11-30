@@ -49,12 +49,16 @@ type AgenticProxyConfig struct {
 	CostControl  string
 	UsageSink    ProxyUsageSink
 	Routes       []ProxyRoute
+	Fetch        *MediatedFetchConfig
+	Registry     *RegistryConfig
 	MaxBodyBytes int64
 }
 
 // AgenticProxy serves a single Attempt over a private Unix domain socket.
 type AgenticProxy struct {
 	cfg      AgenticProxyConfig
+	fetcher  *mediatedFetcher
+	registry *registryProxy
 	mu       sync.Mutex
 	listener net.Listener
 	server   *http.Server
@@ -100,7 +104,22 @@ func NewAgenticProxy(cfg AgenticProxyConfig) (*AgenticProxy, error) {
 			r.Transport = newPublicProxyTransport()
 		}
 	}
-	return &AgenticProxy{cfg: cfg}, nil
+	p := &AgenticProxy{cfg: cfg}
+	if cfg.Fetch != nil {
+		f, err := newMediatedFetcher(cfg.AttemptID, cfg.CostControl, cfg.UsageSink, *cfg.Fetch)
+		if err != nil {
+			return nil, err
+		}
+		p.fetcher = f
+	}
+	if cfg.Registry != nil {
+		rp, err := newRegistryProxy(cfg.AttemptID, cfg.CostControl, cfg.UsageSink, *cfg.Registry)
+		if err != nil {
+			return nil, err
+		}
+		p.registry = rp
+	}
+	return p, nil
 }
 
 // Start listens on the configured Unix domain socket and serves until Close.
@@ -169,6 +188,14 @@ func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rawPath, ok := cleanOriginPath(r)
 	if !ok {
 		p.deny(r.Context(), w, r.Host, "malformed or traversal request path", http.StatusForbidden)
+		return
+	}
+	if rawPath == "/s42/fetch" && p.fetcher != nil {
+		p.fetcher.serveHTTP(w, r)
+		return
+	}
+	if strings.HasPrefix(rawPath, "/registry/") && p.registry != nil {
+		p.registry.serveHTTP(w, r, rawPath)
 		return
 	}
 	route, subPath, ok := p.matchRoute(r.Method, rawPath)

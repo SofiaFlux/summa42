@@ -16,6 +16,7 @@ import (
 
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/resources"
+	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 	"github.com/SofiaFlux/summa42/internal/teb"
 )
 
@@ -34,6 +35,13 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 	provider := flags.String("provider", "anthropic", "provider route name")
 	oauthCredFile := flags.String("oauth-cred-file", "", "optional private OAuth credential JSON file for host-side injection and refresh")
 	oauthRefreshURL := flags.String("oauth-refresh-url", "", "optional OAuth refresh endpoint override")
+	dataClass := flags.String("data-class", "public", "project data class (public|private)")
+	fetchAllowlist := flags.String("fetch-allowlist", "", "comma-separated fetch host allowlist")
+	registryMode := flags.String("registry-mode", "none", "registry allowlist mode (none|lockfile|prefixes)")
+	registryPrefix := flags.String("registry-prefix", "", "comma-separated registry prefixes for prefixes mode")
+	registryGoUpstream := flags.String("registry-go-upstream", "", "optional Go module proxy upstream URL")
+	sourceRepo := flags.String("source-repo", "", "source repository path for lockfile mode")
+	baseSHA := flags.String("base-sha", "", "pinned BaseSHA for lockfile mode")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -84,11 +92,47 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 		requiredBetas = []string{"oauth-2025-04-20"}
 	}
 
+	sink := box.ProxyUsageSink()
+	var evRec teb.FetchEvidenceRecorder
+	if rec, ok := sink.(teb.FetchEvidenceRecorder); ok {
+		evRec = rec
+	}
+	var regCfg *teb.RegistryConfig
+	if strings.TrimSpace(*registryMode) != "" {
+		reg := &teb.RegistryConfig{
+			DataClass: *dataClass,
+			Mode:      *registryMode,
+			Prefixes:  splitCSV(*registryPrefix),
+		}
+		if reg.Mode == "lockfile" && strings.TrimSpace(*sourceRepo) != "" && strings.TrimSpace(*baseSHA) != "" {
+			mods, err := summa42runtime.LoadBaseRegistryAllowlist(ctx, strings.TrimSpace(*sourceRepo), strings.TrimSpace(*baseSHA))
+			if err != nil {
+				return err
+			}
+			reg.Modules = mods
+		}
+		if strings.TrimSpace(*registryGoUpstream) != "" {
+			u, err := url.Parse(strings.TrimSpace(*registryGoUpstream))
+			if err != nil {
+				return err
+			}
+			reg.GoUpstream = u
+			reg.Transport = http.DefaultTransport
+		}
+		regCfg = reg
+	}
+
 	proxy, err := teb.NewAgenticProxy(teb.AgenticProxyConfig{
 		AttemptID:   domain.ID(strings.TrimSpace(*attemptID)),
 		SocketPath:  sockPath,
 		CostControl: string(resources.CostPrepaidQuota),
-		UsageSink:   box.ProxyUsageSink(),
+		UsageSink:   sink,
+		Fetch: &teb.MediatedFetchConfig{
+			DataClass:        *dataClass,
+			Allowlist:        splitCSV(*fetchAllowlist),
+			EvidenceRecorder: evRec,
+		},
+		Registry: regCfg,
 		Routes: []teb.ProxyRoute{
 			{
 				Prefix:        "/provider/" + strings.TrimSpace(*provider),
@@ -138,9 +182,20 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 		forwardStatus = fwdResp.StatusCode
 	}
 
+	registryStatus := 0
+	if strings.TrimSpace(*registryGoUpstream) != "" && len(splitCSV(*registryPrefix)) > 0 {
+		regResp, err := client.Get("http://unix/registry/go/" + splitCSV(*registryPrefix)[0] + "/bar/@v/list")
+		if err != nil {
+			return err
+		}
+		_ = regResp.Body.Close()
+		registryStatus = regResp.StatusCode
+	}
+
 	return json.NewEncoder(out).Encode(map[string]any{
-		"attempt_id":     strings.TrimSpace(*attemptID),
-		"hygiene_status": hygieneResp.StatusCode,
-		"forward_status": forwardStatus,
+		"attempt_id":      strings.TrimSpace(*attemptID),
+		"hygiene_status":  hygieneResp.StatusCode,
+		"forward_status":  forwardStatus,
+		"registry_status": registryStatus,
 	})
 }

@@ -165,3 +165,27 @@ func TestProxyUsageSinkRecordEgressDeniedEscalatesAndDedups(t *testing.T) {
 		t.Fatalf("expected deduplicated single containment event for repeated identical host/reason, got %d", len(events))
 	}
 }
+
+func TestProxyFetchEvidenceStoresImmutableAgentFetchV1(t *testing.T) {
+	box, _, attempt, _ := openProxyUsageBox(t)
+	sink := box.ProxyUsageSink().(teb.FetchEvidenceRecorder)
+	ctx := context.Background()
+
+	if err := sink.RecordFetchEvidence(ctx, attempt.ID, teb.FetchEvidence{
+		URL:       "https://docs.example.com/guide",
+		Status:    200,
+		SHA256:    "abc123",
+		Bytes:     12,
+		Untrusted: true,
+		Excerpt:   "hello world!",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	obj, raw, found, err := box.Evidence.FindBySubject(ctx, "agent.fetch.v1", string(attempt.ID))
+	if err != nil || !found {
+		t.Fatalf("FindBySubject = found=%v err=%v", found, err)
+	}
+	if obj.Kind != "agent.fetch.v1" || len(raw) == 0 {
+		t.Fatalf("unexpected evidence object: %+v", obj)
+	}
+}
