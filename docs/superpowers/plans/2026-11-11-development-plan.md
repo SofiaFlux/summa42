@@ -274,13 +274,17 @@ get green. `internal/ghtriage` tests refuse to run as root; run them as an
 unprivileged user.
 
 **R10. Stop conditions.** Stop and report instead of improvising when: a card's
-"Depends" is not merged; a card needs an unanswered Owner question; the code
-does not match what the card describes; a test outside the card's packages
-fails; the change would touch a protected path.
+"Depends" is not merged (for split cards such as `M1A-T8` and `M1A-T3`, per-slice
+`Depends` lists in the approved spec govern intermediate slice ordering while the
+card-level `Depends` governs final integration); a card needs an unanswered Owner
+question; the code does not match what the card describes; a test outside the
+card's packages fails; the change would touch a protected path.
 
 **R11. Issues and discussions are the record.** Every card has one GitHub
 issue (M0-T7). The pull request body says `Closes #<card issue>` and, where
-section 9 names one, `Part of #<epic>`. Never write `Closes` or `Fixes` for an
+section 9 names one, `Part of #<epic>` (for split cards, intermediate slice PRs
+cite `Part of #<card issue>`, and only the final slice writes `Closes #<card issue>`).
+Never write `Closes` or `Fixes` for an
 epic: the Owner closes an epic when its closing criterion in section 9 is met.
 The agent does not open, close, relabel or edit issues and does not post in
 discussions. If a card conflicts with an issue's closing criterion or with an
@@ -533,18 +537,23 @@ Tests: `TestHeartbeatKeepsLeaseForHours` (fake clock), `TestMissedHeartbeatExpir
 `TestExpiredAttemptCannotRecordResult`.
 
 **M1A-T3 `BUILD` `agent`: the agentic implement stage.** Depends: M1A-T1
-approved, M1A-T2, M1A-T8, M2-T3, M9-T6. Split into several pull requests if it
-passes the limit of R8. It changes protected paths
-(`internal/ghtriage/climodel/profile.go`, the CI workflow for the OCI gate);
+approved, M1A-T2, M1A-T8, M2-T3, M9-T6. Split into slices `M1A-T3-a` through
+`M1A-T3-f` per M1A-T1 §4 (`2026-11-26-agentic-workspace-executor-design.md`) to
+respect R8. It changes protected paths
+(`internal/ghtriage/climodel/profile.go`, `scripts/check_protected_paths.py`,
+`.github/CODEOWNERS`, the CI workflow for the OCI gate);
 Owner review. A new executor runs a harness profile in agent mode
 inside the sandbox on a pinned checkout, with the accepted plan as its task.
 The profile validator accepts write and auto-approve options only for a
 sandboxed call with a proven enforcement level. Trusted code collects the
-commits, checks them against the Project's rules (protected paths, secrets,
-size limits from the manifest, not the fixed 64 files) and records the
+commits via offline Step 2 bundle export + `fsck` (`M1A-T1` §2.5), checks them
+against the Project's rules (protected paths, secrets, size limits from the
+manifest; until `M1A-T5` replaces per-file publication with Git push, candidates
+exceeding `Export.Validate` `64` files / `256 KiB` or `repoworkspace/review.go`
+`64` paths are **held** rather than reviewed or published) and records the
 candidate exactly as the current implement stage does. Validation, code review
 and publication are unchanged. The complete-file edit stage stays as the
-fallback where no sandbox exists.
+fallback where no sandbox exists (`agentic == preferred`).
 Tests: `TestAgentCanBuildAndRunTestsInside`, `TestNoCredentialReachableInside`,
 `TestOnlyAllowlistedHostsReachable`, `TestResultIsReadFromGitNotFromAgentClaim`,
 `TestAutoApproveRefusedOutsideSandbox`, `TestHostileGitConfigIsNotExecuted`,
@@ -552,9 +561,12 @@ Tests: `TestAgentCanBuildAndRunTestsInside`, `TestNoCredentialReachableInside`,
 OCI gate in CI.
 
 **M1A-T4 `BUILD` `agent`: checkpoints and resume.** Every commit the agent
-makes is captured as checkpoint evidence while it works. After a crash, a lost
-lease or a restart, a new Attempt continues from the last checkpoint commit
-and its commit messages, instead of starting again. No harness session file
+makes is captured periodically via offline Step 2 bundle export against
+`/workspace` (`ro`) + tree inspection and `M9-T8` hygiene (`M1A-T1` §2.5,
+replacing live extraction from a killed container's `.git`). After a crash, a lost
+lease or a restart, a new Attempt continues solely from the last verified
+checkpoint commit and its commit messages, instead of starting again (never
+touching tainted workspace `.git` state after a kill). No harness session file
 or other model-written state is carried over outside that evidence. Old checkpoints
 are never accepted as the new Attempt's result.
 Tests: `TestResumeStartsFromLastCheckpoint`, `TestCheckpointOfOldAttemptIsNotAResult`.
@@ -582,12 +594,20 @@ completes and Summa42 does not is listed with its cause. A gap is closed by
 improving the executor, never by relaxing a control.
 
 **M1A-T8 `BUILD` `agent`: egress proxy for sandboxes and the mediated fetch.**
-Depends: M1A-T1 approved. The sandbox's only network is the existing CONNECT
-proxy. It allows the provider host of the Attempt's profile and injects that
-credential; it serves the mediated fetch under the rules of M1A-T1; it records
-usage and every refused request (a refusal is a rogue signal).
+Depends: M1A-T1 approved (split into slices `M1A-T8-a`, `M1A-T8-b`, `M1A-T8-c`
+per `M1A-T1` §4). Per `M1A-T1` §2.3, sandboxes run with `--network=none` plus a
+per-Attempt Unix-socket HTTP reverse proxy (`/run/s42-proxy/proxy.sock`, replacing
+the CONNECT tunnel so credential injection, `GET`/`HEAD` registry restriction, and
+SSE token metering work without TLS MITM or rootless firewall incompatibility). It
+allows only the Attempt's provider routes and injects that credential; enforces
+lockfile/prefix `GET`/`HEAD` package registry rules (`cache-only` for `private`);
+serves the mediated fetch (`/s42/fetch`) under the rules of M1A-T1; checks the
+active lease and envelope on every request; and records usage and every refused
+request (a refusal is a rogue signal).
 Tests: `TestSandboxHasNoRouteButProxy`, `TestCredentialInjectedOutsideSandbox`,
-`TestFetchRefusedForPrivateDataClass`, `TestFetchOutsideAllowlistRefused`.
+`TestFetchRefusedForPrivateDataClass`, `TestFetchOutsideAllowlistRefused`,
+`TestRegistryPathCannotReachArbitraryModuleHost`,
+`TestRegistryLockfileDerivedFromBaseSHANotWorkspace`.
 
 **M1A-T7 `BUILD` `agent`: new dependency gate.** Depends: M1A-T3, M1A-T8. An agent with full tools will
 add libraries. When the collected commits change a dependency manifest or lock
@@ -639,7 +659,13 @@ flags hold today, per repository (a Project may list several, on GitHub and
 on Azure DevOps): source repository and identity, base branch, allowed
 prefixes, context files, validation commands, data class, producer and reviewer model
 profiles, case grants (capabilities and actions), intake maintainers and bot
-login, limits (`max_steps`, repair cycles). Unknown fields are rejected.
+login, limits (`max_steps`, repair cycles), and sandbox/agentic fields added for
+`M1A` (`agentic`: `required | preferred | off` defaulting to `"off"`,
+`sandbox_image` `@sha256:`, `sandbox_limits`: `pids`, `memory_bytes`, `cpus`,
+`tmpfs_bytes`, `workspace_quota_bytes`, `max_attempt_wall_time`,
+`registry_allowlist` `{"mode": "none" | "lockfile" | "prefixes", "prefixes": [...]}`
+defaulting to `"none"` for `private` and `"lockfile"` otherwise,
+`fetch_allowlist`, `pipeline_paths`, and `allow_executable_edits`). Unknown fields are rejected.
 `summa42 project apply <slug>` shows the manifest, asks the Owner to confirm,
 signs its SHA-256 with the Owner key and records the hash. `serve` and the
 `run-*` commands accept `--project <slug>` and refuse a manifest whose hash is
@@ -836,7 +862,8 @@ calls a provider API (OpenAI-compatible first; then Anthropic, Azure AI
 Foundry, Vertex, Bedrock as data, not code, where the wire format allows). The
 caller is a small binary run as the model user through `internal/modelrun`, so
 the isolation and the launcher stay the same; the API key is injected by the
-egress proxy (M1A-T8) and is never readable by the model process (R12). Reported token usage settles the money ledger;
+egress proxy (`M9-T7` for native OS-user calls; `M1A-T8` covers OCI sandboxes —
+`M3-T6` itself is unaffected by `M1A-T1`) and is never readable by the model process (R12). Reported token usage settles the money ledger;
 a provider without zero data retention is refused for private data classes.
 New harnesses (for example Pi) remain profile data through the existing
 `model-profile-draft`, `model-probe`, `model-profile-adopt` path.
@@ -1248,7 +1275,9 @@ Tests: `TestReviewerCannotReadProducerHome`, `TestProducerCannotReadReviewerHome
 `TestSameUserForBothRolesRefused`, `TestNothingSurvivesAModelCall`, and a
 `realhost` test like the existing ones in `internal/repoworkspace`.
 
-**M9-T7 `DESIGN` then `BUILD`: model egress allowlist.** Section 2.5. A model
+**M9-T7 `DESIGN` then `BUILD`: model egress allowlist.** Section 2.5 (governs
+native OS-user `summa42-model` / `summa42-review` calls; unaffected by `M1A-T1`,
+which governs OCI-sandboxed agentic runs). A model
 process may reach only the endpoints of its own provider. Use the existing
 CONNECT egress proxy (exact allowlisted hosts, validated IPs) and a per-user
 firewall rule on the host so that a model user has no route except the proxy.
