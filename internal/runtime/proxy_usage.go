@@ -1,15 +1,19 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/execution"
+	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	"github.com/SofiaFlux/summa42/internal/resources"
 	"github.com/SofiaFlux/summa42/internal/teb"
 )
@@ -138,4 +142,32 @@ func (s *proxyUsageStore) RecordEgressDenied(ctx context.Context, attemptID doma
 		return err
 	}
 	return s.box.Detector.ReportSandboxBoundaryViolation(ctx, attemptID, taskID, host, reason)
+}
+
+func (s *proxyUsageStore) RecordFetchEvidence(ctx context.Context, attemptID domain.ID, ev teb.FetchEvidence) error {
+	if s == nil || s.box == nil || s.box.Evidence == nil {
+		return nil
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return err
+	}
+	_, err = s.box.Evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
+		Subject:   string(attemptID),
+		MediaType: "application/json",
+		Kind:      "agent.fetch.v1",
+	})
+	return err
+}
+
+// LoadBaseRegistryAllowlist derives lockfile-mode package allowlists strictly
+// from the pinned BaseSHA commit in sourceRepo (never from an agent workspace).
+func LoadBaseRegistryAllowlist(ctx context.Context, sourceRepo, baseSHA string) (map[string]bool, error) {
+	return teb.LoadLockfileAllowlist(ctx, func(fCtx context.Context, relPath string) ([]byte, error) {
+		f, err := repoworkspace.ReadFile(fCtx, sourceRepo, baseSHA, relPath, repoworkspace.MaxContextBytes)
+		if err != nil {
+			return nil, err
+		}
+		return []byte(f.Content), nil
+	})
 }
