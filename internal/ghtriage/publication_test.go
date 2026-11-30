@@ -324,7 +324,7 @@ func TestPublicationApprovalSurvivesLeaseExpiry(t *testing.T) {
 		t.Fatalf("branch approval %+v %v, want CONSUMED", record, err)
 	}
 	// One approval carried by three operations is one Owner intervention.
-	report, err := casereport.Build(f.ctx, f.store, f.cases, id)
+	report, err := casereport.Build(f.ctx, f.store, f.cases, id, f.clock.Now())
 	if err != nil || report.Interventions.Approvals != 1 {
 		t.Fatalf("case report interventions %+v %v, want 1 approval", report.Interventions, err)
 	}
