@@ -90,7 +90,11 @@ func runGHPublish(ctx context.Context, args []string) error {
 	if err != nil || caseRepo != repo {
 		return errors.New("explicit publication repository differs from Case")
 	}
-	got, err := ghtriage.NewPublisher(cases, box.Execution, box.Verification, box.Evidence, box.Operations).Publish(ctx, c.ID, source, base)
+	pub := ghtriage.NewPublisher(cases, box.Execution, box.Verification, box.Evidence, box.Operations)
+	if agCfg, err := projectRepoAgenticConfig(ctx, box, home, source); err == nil && agCfg != nil {
+		pub.WithAgentic(*agCfg)
+	}
+	got, err := pub.Publish(ctx, c.ID, source, base)
 	if err != nil {
 		return err
 	}

@@ -229,7 +229,8 @@ func (p *DockerProvider) WatchAndRun(ctx context.Context, req ExecutionRequest, 
 				return
 			case <-ticker.C:
 				if watchCfg.CheckAlive != nil {
-					checkCtx, cancelCheck := context.WithTimeout(context.WithoutCancel(ctx), pollInterval)
+					checkTimeout := max(pollInterval, 2*time.Second)
+					checkCtx, cancelCheck := context.WithTimeout(ctx, checkTimeout)
 					cErr := watchCfg.CheckAlive(checkCtx)
 					cancelCheck()
 					if cErr != nil {

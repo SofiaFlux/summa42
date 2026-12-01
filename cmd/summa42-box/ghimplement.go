@@ -121,6 +121,10 @@ func runGHImplement(ctx context.Context, args []string) error {
 	return implementOutcome(result)
 }
 
+func projectRepoAgenticConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string) (*ghtriage.AgenticConfig, error) {
+	return projectAgenticImplementConfig(ctx, box, home, sourceRepo, climodel.Config{})
+}
+
 func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string, mc climodel.Config) (*ghtriage.AgenticConfig, error) {
 	projects, err := project.New(box.Store, clock.System{}).List(ctx)
 	if err != nil {

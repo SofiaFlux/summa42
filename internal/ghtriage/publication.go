@@ -18,6 +18,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/verification"
 	"github.com/SofiaFlux/summa42/internal/workflow"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
+	"strings"
 	"time"
 )
 
@@ -65,15 +66,30 @@ type PublicationResult struct {
 	Record      *PublicationRecord `json:"record,omitempty"`
 }
 type Publisher struct {
-	cases      *workflowcase.Service
-	exec       *execution.Service
-	verify     *verification.Service
-	evidence   *evidence.Store
-	operations *operations.Service
+	cases         *workflowcase.Service
+	exec          *execution.Service
+	verify        *verification.Service
+	evidence      *evidence.Store
+	operations    *operations.Service
+	agentic       *AgenticConfig
+	pushRemoteURL string
 }
 
 func NewPublisher(c *workflowcase.Service, x *execution.Service, v *verification.Service, e *evidence.Store, o *operations.Service) *Publisher {
-	return &Publisher{c, x, v, e, o}
+	return &Publisher{cases: c, exec: x, verify: v, evidence: e, operations: o}
+}
+
+// WithAgentic supplies Owner-manifest sandbox scope/limits for replaying agentic implementations.
+func (p *Publisher) WithAgentic(cfg AgenticConfig) *Publisher {
+	c := cfg
+	p.agentic = &c
+	return p
+}
+
+// WithPushRemoteURL overrides the remote URL used by PushBranchProvider (primarily for tests).
+func (p *Publisher) WithPushRemoteURL(remoteURL string) *Publisher {
+	p.pushRemoteURL = strings.TrimSpace(remoteURL)
+	return p
 }
 func publicationAuthorized(c workflowcase.Case) bool {
 	for _, cap := range publicationCapabilities {
@@ -100,6 +116,9 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 		return PublicationResult{}, errors.New("current Case lacks explicit publication capabilities/actions")
 	}
 	loader := NewImplementer(p.cases, p.exec, p.verify, p.evidence, nil)
+	if p.agentic != nil {
+		loader = loader.WithAgentic(*p.agentic)
+	}
 	input, planID, planReviewID, planReviewTask, err := loader.loadInput(ctx, c)
 	if err != nil {
 		return PublicationResult{}, err
@@ -216,22 +235,27 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 	var branchDesc operations.IntentDescriptor
 	var branchRaw any
 	exported, expErr := repoworkspace.ExportCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate)
-	if expErr == nil {
+	usePush := p.agentic != nil && (p.agentic.PublishMode == "git_push" || p.agentic.Greenfield)
+	if expErr == nil && !usePush {
 		branch := ghpublish.BranchIntent{Repository: input.Plan.Repository, BaseBranch: baseBranch, HeadBranch: head, Export: exported}
 		branchProvider = ghpublish.BranchProviderName
 		branchDesc = branch
 		branchRaw = branch
 	} else {
-		// Candidate exceeds 64 files / 256 KiB per-file API limits: verify git integrity
-		// and publish via Box-trusted git push instead (M1A-T5-a).
+		// Candidate exceeds 64 files / 256 KiB per-file API limits or Project configured git_push/greenfield:
+		// verify git integrity and publish via Box-trusted git push instead (M1A-T5-a/b).
 		if vErr := repoworkspace.VerifyCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate); vErr != nil {
-			return PublicationResult{}, errors.Join(expErr, vErr)
+			if expErr != nil {
+				return PublicationResult{}, errors.Join(expErr, vErr)
+			}
+			return PublicationResult{}, vErr
 		}
 		pushIntent := ghpublish.PushIntent{
 			Repository:       input.Plan.Repository,
 			BaseBranch:       baseBranch,
 			HeadBranch:       head,
 			WorkRepoDir:      impl.Record.Workspace,
+			RemoteURL:        p.pushRemoteURL,
 			Candidate:        impl.Record.Candidate,
 			ChangedPathCount: len(impl.Record.ChangedPaths),
 		}

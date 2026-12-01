@@ -84,6 +84,20 @@ type CodeReviewer struct {
 	containment ContainmentSignal
 	maxPaths    int
 	maxBytes    int
+	agentic     *AgenticConfig
+}
+
+// WithAgentic supplies Owner-manifest sandbox scope/limits for replaying agentic implementations.
+func (r *CodeReviewer) WithAgentic(cfg AgenticConfig) *CodeReviewer {
+	c := cfg
+	r.agentic = &c
+	if r.maxPaths == 0 && cfg.MaxChangedPaths > 0 {
+		r.maxPaths = cfg.MaxChangedPaths
+	}
+	if r.maxBytes == 0 && cfg.MaxDiffBytes > 0 {
+		r.maxBytes = cfg.MaxDiffBytes
+	}
+	return r
 }
 
 // WithReviewLimits raises review path/byte ceilings from Project manifest bounds (M1A-T5).
@@ -136,6 +150,9 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 		return CodeReviewResult{}, err
 	}
 	loader := NewImplementer(r.cases, r.exec, r.verify, r.evidence, nil)
+	if r.agentic != nil {
+		loader = loader.WithAgentic(*r.agentic)
+	}
 	input, planID, planReviewID, planReviewTask, err := loader.loadInput(ctx, c)
 	if err != nil {
 		return CodeReviewResult{}, err
