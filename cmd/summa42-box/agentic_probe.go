@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/SofiaFlux/summa42/internal/clock"
+	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/localconfig"
+	"github.com/SofiaFlux/summa42/internal/project"
+	"github.com/SofiaFlux/summa42/internal/resources"
+	"github.com/SofiaFlux/summa42/internal/teb"
+)
+
+func init() {
+	subcommands["agentic-probe"] = runAgenticProbe
+}
+
+func runAgenticProbe(ctx context.Context, args []string) error {
+	return executeAgenticProbe(ctx, args, os.Stdout)
+}
+
+func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) error {
+	flags := flag.NewFlagSet("agentic-probe", flag.ContinueOnError)
+	projectSlug := flags.String("project", "", "Project slug whose manifest supplies sandbox_image and sandbox_limits")
+	imageFlag := flags.String("image", "", "explicit OCI image@sha256:... (overrides manifest)")
+	workspaceFlag := flags.String("workspace", "", "workspace directory to bind at /workspace (defaults to fresh temp dir)")
+	dockerBinary := flags.String("docker-binary", "docker", "Docker CLI binary path")
+	entrypoint := flags.String("entrypoint", "/usr/local/bin/s42-entrypoint", "audited container entrypoint")
+	attemptID := flags.String("attempt-id", "", "optional Attempt ID (defaults to ephemeral probe ID)")
+	pidsFlag := flags.Int("pids", 0, "override PID limit")
+	memFlag := flags.Int64("memory-bytes", 0, "override memory limit in bytes")
+	cpusFlag := flags.Float64("cpus", 0, "override CPU limit")
+	tmpfsFlag := flags.Int64("tmpfs-bytes", 0, "override /tmp tmpfs size in bytes")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+
+	image := strings.TrimSpace(*imageFlag)
+	limits := teb.ResourceLimits{
+		PIDs:         128,
+		MemoryBytes:  1024 << 20,
+		CPUs:         1.0,
+		TmpfsBytes:   256 << 20,
+		ShmSizeBytes: 64 << 20,
+	}
+
+	box, err := openOwnerBox(ctx)
+	if err != nil {
+		return fmt.Errorf("open Box runtime: %w", err)
+	}
+	defer box.Close()
+
+	slug := strings.TrimSpace(*projectSlug)
+	if slug != "" {
+		home, err := localconfig.ResolveHome("")
+		if err != nil {
+			return err
+		}
+		eng, _, err := project.LoadActivePolicyEngine(ctx, box.Store)
+		if err != nil {
+			return err
+		}
+		_, m, _, err := project.New(box.Store, clock.System{}).VerifyActiveManifest(ctx, home, slug, eng)
+		if err != nil {
+			return err
+		}
+		if image == "" {
+			image = strings.TrimSpace(m.SandboxImage)
+		}
+		eff := m.EffectiveSandboxLimits()
+		limits.PIDs = eff.PIDs
+		limits.MemoryBytes = eff.MemoryBytes
+		limits.CPUs = eff.CPUs
+		limits.TmpfsBytes = eff.TmpfsBytes
+	}
+	if *pidsFlag > 0 {
+		limits.PIDs = *pidsFlag
+	}
+	if *memFlag > 0 {
+		limits.MemoryBytes = *memFlag
+	}
+	if *cpusFlag > 0 {
+		limits.CPUs = *cpusFlag
+	}
+	if *tmpfsFlag > 0 {
+		limits.TmpfsBytes = *tmpfsFlag
+	}
+	if image == "" {
+		return errors.New("agentic-probe requires --image or a Project manifest with sandbox_image")
+	}
+
+	ws := strings.TrimSpace(*workspaceFlag)
+	if ws == "" {
+		tmpWs, err := os.MkdirTemp("", "s42-probe-ws-")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(tmpWs)
+		ws = tmpWs
+	}
+
+	probeBase, err := os.MkdirTemp("", "s42-probe-run-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(probeBase)
+	proxyDir := filepath.Join(probeBase, "proxy")
+	if err := os.MkdirAll(proxyDir, 0o711); err != nil {
+		return err
+	}
+
+	attID := domain.ID(strings.TrimSpace(*attemptID))
+	if attID == "" {
+		attID = domain.NewID("probe")
+	}
+	upstream, _ := url.Parse("https://api.anthropic.com")
+	proxy, err := teb.NewAgenticProxy(teb.AgenticProxyConfig{
+		AttemptID:   attID,
+		SocketPath:  filepath.Join(proxyDir, "proxy.sock"),
+		CostControl: string(resources.CostPrepaidQuota),
+		UsageSink:   box.ProxyUsageSink(),
+		Routes: []teb.ProxyRoute{{
+			Prefix:       "/provider/anthropic",
+			Provider:     "anthropic",
+			Upstream:     upstream,
+			AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
+		}},
+	})
+	if err != nil {
+		return err
+	}
+	if err := proxy.Start(ctx); err != nil {
+		return err
+	}
+	defer proxy.Close()
+	_ = os.Chmod(filepath.Join(proxyDir, "proxy.sock"), 0o666)
+
+	prov := teb.NewDockerProvider(*dockerBinary)
+	if !prov.Available(ctx) {
+		return teb.ErrProviderUnavailable
+	}
+	cmdArgs := flags.Args()
+	if len(cmdArgs) == 0 {
+		cmdArgs = []string{"true"}
+	}
+	res, err := prov.Execute(ctx, teb.ExecutionRequest{
+		AttemptID:     attID,
+		ContainerName: "s42-attempt-" + string(attID),
+		CIDFile:       filepath.Join(probeBase, "probe.cid"),
+		Role:          "probe",
+		Image:         image,
+		Workspace:     ws,
+		ProxyDir:      proxyDir,
+		Entrypoint:    strings.TrimSpace(*entrypoint),
+		Command:       cmdArgs,
+		Profile:       teb.EnforcedProxyProfile(),
+		Limits:        limits,
+		Environment: map[string]string{
+			"ANTHROPIC_AUTH_TOKEN": teb.PlaceholderCredential,
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	return json.NewEncoder(out).Encode(map[string]any{
+		"project":           slug,
+		"attempt_id":        attID,
+		"image":             image,
+		"inspect_verified":  res.InspectVerified,
+		"enforcement_level": res.EnforcementLevel,
+		"exit_code":         res.ExitCode,
+		"evidence":          res.Evidence,
+	})
+}

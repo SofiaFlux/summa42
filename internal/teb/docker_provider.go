@@ -40,15 +40,7 @@ func (p *DockerProvider) Assess(req ExecutionRequest) (Profile, error) {
 	if err := req.Profile.Validate(); err != nil {
 		return Profile{}, err
 	}
-	ociReq := OCIRequest{
-		Image:       req.Image,
-		Workspace:   req.Workspace,
-		Command:     req.Command,
-		Profile:     req.Profile,
-		NetworkName: req.NetworkName,
-		Limits:      req.Limits,
-	}
-	if _, err := DockerArgs(ociReq); err != nil {
+	if _, err := DockerArgs(executionToOCIRequest(req)); err != nil {
 		return Profile{}, err
 	}
 	return req.Profile, nil
@@ -60,19 +52,14 @@ func (p *DockerProvider) Execute(ctx context.Context, req ExecutionRequest) (Exe
 		return ExecutionResult{}, ErrProviderUnavailable
 	}
 
-	ociReq := OCIRequest{
-		Image:       req.Image,
-		Workspace:   req.Workspace,
-		Command:     req.Command,
-		Profile:     req.Profile,
-		NetworkName: req.NetworkName,
-		Limits:      req.Limits,
-	}
-
+	ociReq := executionToOCIRequest(req)
 	result, err := p.backend.Run(ctx, ociReq)
 
 	var evidence []string
 	evidence = append(evidence, fmt.Sprintf("docker_exit_code:%d", result.ExitCode))
+	if result.InspectVerified {
+		evidence = append(evidence, "inspect:verified")
+	}
 	if req.Profile.Guarantees[GuaranteeReadOnlyRoot] {
 		evidence = append(evidence, "flag:--read-only")
 	}
@@ -95,12 +82,15 @@ func (p *DockerProvider) Execute(ctx context.Context, req ExecutionRequest) (Exe
 	if req.Profile.Guarantees[GuaranteeWorkspaceOnlyWrite] {
 		evidence = append(evidence, "mount:type=bind,dst=/workspace")
 	}
+	if req.ProxyDir != "" {
+		evidence = append(evidence, "mount:type=bind,dst=/run/s42-proxy,readonly")
+	}
 
 	evidenceHash := ComputeEvidenceHash(p.Name(), req.Profile.Level, req.Profile.Guarantees, evidence)
 
 	level := req.Profile.Level
-	if err != nil && result.ExitCode == -1 {
-		// Complete invocation failure degrades to unenforced
+	if err != nil && !result.InspectVerified {
+		// Unverified or invocation failure degrades to unenforced
 		level = domain.EnforcementUnenforced
 	}
 
@@ -113,5 +103,24 @@ func (p *DockerProvider) Execute(ctx context.Context, req ExecutionRequest) (Exe
 		Evidence:         evidence,
 		ProviderName:     p.Name(),
 		EvidenceHash:     evidenceHash,
+		InspectVerified:  result.InspectVerified,
 	}, err
+}
+
+func executionToOCIRequest(req ExecutionRequest) OCIRequest {
+	return OCIRequest{
+		AttemptID:     req.AttemptID,
+		ContainerName: req.ContainerName,
+		CIDFile:       req.CIDFile,
+		Role:          req.Role,
+		Image:         req.Image,
+		Workspace:     req.Workspace,
+		ProxyDir:      req.ProxyDir,
+		Entrypoint:    req.Entrypoint,
+		Command:       req.Command,
+		Profile:       req.Profile,
+		NetworkName:   req.NetworkName,
+		Limits:        req.Limits,
+		Environment:   req.Environment,
+	}
 }
