@@ -82,6 +82,15 @@ type CodeReviewer struct {
 	// reviewer is recorded with every verdict; nil when the caller set none.
 	reviewer    *ReviewerIdentity
 	containment ContainmentSignal
+	maxPaths    int
+	maxBytes    int
+}
+
+// WithReviewLimits raises review path/byte ceilings from Project manifest bounds (M1A-T5).
+func (r *CodeReviewer) WithReviewLimits(maxPaths, maxBytes int) *CodeReviewer {
+	r.maxPaths = maxPaths
+	r.maxBytes = maxBytes
+	return r
 }
 
 // WithContainment attaches a containment signal sink for output-hygiene tripwires.
@@ -169,7 +178,7 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 	if err := observe(); err != nil {
 		return CodeReviewResult{}, err
 	}
-	changes, err := repoworkspace.ReviewCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate)
+	changes, err := repoworkspace.ReviewCandidateBounded(ctx, impl.Record.Workspace, impl.Record.Candidate, r.maxPaths, r.maxBytes)
 	if err != nil {
 		return CodeReviewResult{}, err
 	}

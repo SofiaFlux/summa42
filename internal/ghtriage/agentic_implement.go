@@ -44,6 +44,9 @@ type AgenticConfig struct {
 	WatchRegistry        *teb.WatcherRegistry
 	WatchInterval        time.Duration
 	CheckpointInterval   time.Duration
+	PublishMode          string
+	MaxChangedPaths      int
+	MaxDiffBytes         int
 	ResolveWriteArgs     func(model string, inspectVerified, egressVerified bool) ([]string, error)
 }
 
@@ -306,7 +309,22 @@ func (i *Implementer) runAgenticAttempt(
 		return fail(err)
 	}
 	if collected.Oversized {
-		return fail(errors.New("candidate exceeds M1A-T3 limits (64 files / 256 KiB); held until M1A-T5"))
+		pubMode := strings.TrimSpace(i.agentic.PublishMode)
+		allowLarge := pubMode == "git_push" || pubMode == "auto" || i.agentic.MaxChangedPaths > 64 || i.agentic.MaxDiffBytes > repoworkspace.MaxContextBytes
+		if !allowLarge {
+			return fail(errors.New("candidate exceeds M1A-T3 limits (64 files / 256 KiB); enable git_push publish_mode or raise manifest limits"))
+		}
+		maxPaths := i.agentic.MaxChangedPaths
+		if maxPaths <= 0 {
+			maxPaths = 512
+		}
+		maxBytes := i.agentic.MaxDiffBytes
+		if maxBytes <= 0 {
+			maxBytes = 16 << 20
+		}
+		if len(collected.ChangedPaths) > maxPaths || collected.TotalDiffBytes > maxBytes {
+			return fail(fmt.Errorf("candidate (%d paths, %d bytes) exceeds project manifest caps (%d paths, %d bytes)", len(collected.ChangedPaths), collected.TotalDiffBytes, maxPaths, maxBytes))
+		}
 	}
 	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, boxRepo, cfg.Commit, collected); depErr != nil {
 		return fail(depErr)

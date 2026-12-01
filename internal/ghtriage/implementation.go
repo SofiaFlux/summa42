@@ -392,9 +392,27 @@ func (i *Implementer) replay(ctx context.Context, task domain.Task, expected Imp
 	if err != nil {
 		return ImplementationResult{}, err
 	}
-	return validateImplementationRecord(object, raw, task, expected, plan)
+	return validateImplementationRecord(object, raw, task, expected, plan, i.pathInOwnerScope)
 }
-func validateImplementationRecord(object evidence.EvidenceObject, raw []byte, task domain.Task, expected ImplementationRecord, plan Plan) (ImplementationResult, error) {
+func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
+	if contains(plan.Source.AllowedPaths, p) {
+		return true
+	}
+	if i == nil || i.agentic == nil {
+		return false
+	}
+	if i.agentic.Greenfield {
+		return !repoworkspace.IsProtectedPipelinePath(p, i.agentic.PipelinePaths)
+	}
+	for _, pref := range i.agentic.AllowedPrefixes {
+		clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
+		if clean != "" && (p == clean || strings.HasPrefix(p, clean+"/")) {
+			return true
+		}
+	}
+	return false
+}
+func validateImplementationRecord(object evidence.EvidenceObject, raw []byte, task domain.Task, expected ImplementationRecord, plan Plan, inScope ...func(Plan, string) bool) (ImplementationResult, error) {
 	var record ImplementationRecord
 	if err := decodeExactlyOne(raw, &record); err != nil {
 		return ImplementationResult{}, err
@@ -402,8 +420,13 @@ func validateImplementationRecord(object evidence.EvidenceObject, raw []byte, ta
 	if object.Kind != KindImplementation || record.Schema != expected.Schema || record.CaseID != expected.CaseID || record.WorkID != expected.WorkID || record.PlanEvidenceID != expected.PlanEvidenceID || record.ContextEvidenceID != expected.ContextEvidenceID || record.ReviewEvidenceID != expected.ReviewEvidenceID || record.TaskID != task.ID || record.AttemptID != task.CurrentAttemptID || record.Fence != task.CurrentFence || record.BaseSHA != plan.Source.BaseSHA || len(record.SourceStateHash) != 64 || !repoworkspace.FullCommit(record.CandidateSHA) || !repoworkspace.FullCommit(record.TreeSHA) || len(record.DiffHash) != 64 || len(record.ChangedPaths) < 1 || len(record.Commands) != len(plan.Source.ValidationCommands) {
 		return ImplementationResult{}, errors.New("implementation record binding differs from current work")
 	}
+	checkScope := func(p string) bool { return contains(plan.Source.AllowedPaths, p) }
+	if len(inScope) > 0 && inScope[0] != nil {
+		fn := inScope[0]
+		checkScope = func(p string) bool { return fn(plan, p) }
+	}
 	for _, path := range record.ChangedPaths {
-		if !contains(plan.Source.AllowedPaths, path) {
+		if !checkScope(path) {
 			return ImplementationResult{}, errors.New("record exceeds owner scope")
 		}
 	}
@@ -438,7 +461,7 @@ func (i *Implementer) resumeStaged(ctx context.Context, task domain.Task, expect
 	if err != nil || !found {
 		return ImplementationResult{}, found, err
 	}
-	result, err := validateImplementationRecord(object, raw, task, expected, plan)
+	result, err := validateImplementationRecord(object, raw, task, expected, plan, i.pathInOwnerScope)
 	if err != nil {
 		return ImplementationResult{}, true, err
 	}

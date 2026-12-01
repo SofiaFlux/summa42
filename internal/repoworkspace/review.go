@@ -19,22 +19,33 @@ type FileChange struct {
 	After  *ReviewFile `json:"after"`
 }
 
-// ReviewCandidate projects complete immutable blobs, never a truncated diff.
+// ReviewCandidate projects complete immutable blobs up to 64 files and 512 KiB.
 func ReviewCandidate(ctx context.Context, dir string, c Candidate) ([]FileChange, error) {
+	return ReviewCandidateBounded(ctx, dir, c, 64, MaxReviewBytes)
+}
+
+// ReviewCandidateBounded projects complete immutable blobs within manifest/operator path and byte limits.
+func ReviewCandidateBounded(ctx context.Context, dir string, c Candidate, maxPaths, maxBytes int) ([]FileChange, error) {
+	if maxPaths <= 0 {
+		maxPaths = 64
+	}
+	if maxBytes <= 0 {
+		maxBytes = MaxReviewBytes
+	}
 	if err := VerifyCandidate(ctx, dir, c); err != nil {
 		return nil, err
 	}
-	if len(c.ChangedPaths) < 1 || len(c.ChangedPaths) > 64 {
+	if len(c.ChangedPaths) < 1 || len(c.ChangedPaths) > maxPaths {
 		return nil, errors.New("review path limit exceeded")
 	}
 	total := 0
 	changes := make([]FileChange, 0, len(c.ChangedPaths))
 	for _, p := range c.ChangedPaths {
-		before, err := reviewBlob(ctx, dir, c.BaseSHA, p, &total)
+		before, err := reviewBlobBounded(ctx, dir, c.BaseSHA, p, &total, maxBytes)
 		if err != nil {
 			return nil, err
 		}
-		after, err := reviewBlob(ctx, dir, c.CandidateSHA, p, &total)
+		after, err := reviewBlobBounded(ctx, dir, c.CandidateSHA, p, &total, maxBytes)
 		if err != nil {
 			return nil, err
 		}
@@ -49,6 +60,9 @@ func ReviewCandidate(ctx context.Context, dir string, c Candidate) ([]FileChange
 	return changes, nil
 }
 func reviewBlob(ctx context.Context, dir, commit, p string, total *int) (*ReviewFile, error) {
+	return reviewBlobBounded(ctx, dir, commit, p, total, MaxReviewBytes)
+}
+func reviewBlobBounded(ctx context.Context, dir, commit, p string, total *int, maxBytes int) (*ReviewFile, error) {
 	if !candidatePath(p) || !FullCommit(commit) {
 		return nil, errors.New("invalid review blob identity")
 	}
@@ -64,12 +78,12 @@ func reviewBlob(ctx context.Context, dir, commit, p string, total *int) (*Review
 	if !ok || name != p || len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
 		return nil, errors.New("review supports regular file blobs only")
 	}
-	out := &boundedBuffer{limit: MaxReviewBytes - *total}
+	out := &boundedBuffer{limit: maxBytes - *total}
 	if err := gitStream(ctx, dir, out, "cat-file", "blob", fields[2]); err != nil {
 		return nil, err
 	}
 	if out.overflow {
-		return nil, errors.New("complete review projection exceeds 512 KiB; narrow the work")
+		return nil, errors.New("complete review projection exceeds byte cap; narrow the work")
 	}
 	if !utf8.Valid(out.Bytes()) || strings.ContainsRune(out.String(), 0) {
 		return nil, errors.New("review requires complete UTF-8 text")
