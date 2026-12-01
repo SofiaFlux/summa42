@@ -50,6 +50,7 @@ type CollectBundleResult struct {
 	Candidate      Candidate `json:"candidate"`
 	TipSHA         string    `json:"tip_sha"`
 	ChangedPaths   []string  `json:"changed_paths"`
+	CommitMessages []string  `json:"commit_messages,omitempty"`
 	TotalDiffBytes int       `json:"total_diff_bytes"`
 	Oversized      bool      `json:"oversized"`
 }
@@ -215,6 +216,10 @@ func CollectBundleCandidate(ctx context.Context, opts CollectBundleOptions) (Col
 	if err := CheckTreeHygiene(ctx, opts.WorkRepoDir, opts.BaseSHA, tipSHA); err != nil {
 		return CollectBundleResult{}, err
 	}
+	commitMessages, err := extractSanitizedCommitMessages(ctx, opts.CommandTimeout, opts.WorkRepoDir, opts.BaseSHA, tipSHA)
+	if err != nil {
+		return CollectBundleResult{}, err
+	}
 
 	tipTreeRaw, err := runSafeGit(ctx, opts.CommandTimeout, opts.WorkRepoDir, "rev-parse", tipSHA+"^{tree}")
 	if err != nil {
@@ -245,6 +250,7 @@ func CollectBundleCandidate(ctx context.Context, opts CollectBundleOptions) (Col
 		Candidate:      cand,
 		TipSHA:         tipSHA,
 		ChangedPaths:   changedPaths,
+		CommitMessages: commitMessages,
 		TotalDiffBytes: totalDiffBytes,
 		Oversized:      len(changedPaths) > 64 || totalDiffBytes > MaxContextBytes,
 	}, nil

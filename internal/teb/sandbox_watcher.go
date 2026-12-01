@@ -82,9 +82,11 @@ func (r *WatcherRegistry) ActiveAttempts() []domain.ID {
 
 // WatchConfig controls the active kill watcher wrapping WatchAndRun.
 type WatchConfig struct {
-	Registry     *WatcherRegistry
-	PollInterval time.Duration
-	CheckAlive   func(ctx context.Context) error
+	Registry           *WatcherRegistry
+	PollInterval       time.Duration
+	CheckAlive         func(ctx context.Context) error
+	CheckpointInterval time.Duration
+	OnCheckpoint       func(ctx context.Context) error
 }
 
 // WatchAndRun creates, verifies via inspect, starts, and actively supervises one
@@ -201,6 +203,17 @@ func (p *DockerProvider) WatchAndRun(ctx context.Context, req ExecutionRequest, 
 		defer wg.Done()
 		ticker := time.NewTicker(pollInterval)
 		defer ticker.Stop()
+		var cpTicker *time.Ticker
+		var cpChan <-chan time.Time
+		if watchCfg.OnCheckpoint != nil {
+			cpInterval := watchCfg.CheckpointInterval
+			if cpInterval <= 0 {
+				cpInterval = 30 * time.Second
+			}
+			cpTicker = time.NewTicker(cpInterval)
+			defer cpTicker.Stop()
+			cpChan = cpTicker.C
+		}
 		triggerKill := func(cause error) {
 			killedByWatch.Store(true)
 			setWatchErr(cause)
@@ -223,6 +236,15 @@ func (p *DockerProvider) WatchAndRun(ctx context.Context, req ExecutionRequest, 
 						triggerKill(cErr)
 						return
 					}
+				}
+			case <-cpChan:
+				if watchCfg.OnCheckpoint != nil && !killedByWatch.Load() && ctx.Err() == nil {
+					cpTimeout := max(watchCfg.CheckpointInterval, 30*time.Second)
+					cpCtx, cancelCP := context.WithTimeout(ctx, cpTimeout)
+					// Checkpoint inspection/hygiene errors discard only the dirty snapshot
+					// and keep the sandbox alive on its last valid checkpoint.
+					_ = watchCfg.OnCheckpoint(cpCtx)
+					cancelCP()
 				}
 			}
 		}
