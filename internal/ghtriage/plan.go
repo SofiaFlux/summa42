@@ -51,11 +51,20 @@ type PlanStep struct {
 	DoneWhen  string `json:"done_when"`
 }
 
+// PlanSubTask declares one bounded work unit eligible for single-host parallel sandbox fan-out (M1A-T5-c).
+type PlanSubTask struct {
+	Objective       string   `json:"objective"`
+	DoneWhen        string   `json:"done_when"`
+	AllowedPaths    []string `json:"allowed_paths,omitempty"`
+	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
+}
+
 type PlanOutput struct {
-	Summary      string     `json:"summary,omitempty"`
-	Steps        []PlanStep `json:"steps,omitempty"`
-	AllowedPaths []string   `json:"allowed_paths,omitempty"`
-	ReadRepoFile []string   `json:"read_repo_file,omitempty"`
+	Summary      string        `json:"summary,omitempty"`
+	Steps        []PlanStep    `json:"steps,omitempty"`
+	AllowedPaths []string      `json:"allowed_paths,omitempty"`
+	SubTasks     []PlanSubTask `json:"sub_tasks,omitempty"`
+	ReadRepoFile []string      `json:"read_repo_file,omitempty"`
 }
 
 func (p PlanOutput) IsReadRequest() bool {
@@ -118,6 +127,28 @@ func (p PlanOutput) Validate() error {
 	for _, ap := range p.AllowedPaths {
 		if !repoworkspace.SafePath(ap) {
 			return fmt.Errorf("invalid allowed_path %q", ap)
+		}
+	}
+	if len(p.SubTasks) > 8 {
+		return errors.New("plan sub_tasks exceeds limit of 8")
+	}
+	for i, st := range p.SubTasks {
+		if textLength(st.Objective, 1, 300) != nil || textLength(st.DoneWhen, 1, 1000) != nil {
+			return fmt.Errorf("plan sub_task %d needs a bounded objective and done_when", i+1)
+		}
+		if err := texthygiene.Check(fmt.Sprintf("plan sub_task %d", i+1), st.Objective+"\n"+st.DoneWhen); err != nil {
+			return err
+		}
+		for _, ap := range st.AllowedPaths {
+			if !repoworkspace.SafePath(ap) {
+				return fmt.Errorf("sub_task %d invalid allowed_path %q", i+1, ap)
+			}
+		}
+		for _, pref := range st.AllowedPrefixes {
+			dir, ok := strings.CutSuffix(pref, "/")
+			if !ok || !repoworkspace.SafePath(dir) {
+				return fmt.Errorf("sub_task %d invalid allowed_prefix %q", i+1, pref)
+			}
 		}
 	}
 	return nil

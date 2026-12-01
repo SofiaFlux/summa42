@@ -157,13 +157,14 @@ type ValidationSpec struct {
 }
 
 type SandboxSpec struct {
-	Toolchains        []string              `json:"toolchains,omitempty"`
-	FetchAllowlist    []string              `json:"fetch_allowlist,omitempty"`
-	RegistryAllowlist RegistryAllowlistSpec `json:"registry_allowlist,omitempty"`
-	Greenfield        bool                  `json:"greenfield,omitempty"`
-	PublishMode       string                `json:"publish_mode,omitempty"`
-	MaxChangedPaths   int                   `json:"max_changed_paths,omitempty"`
-	MaxDiffBytes      int                   `json:"max_diff_bytes,omitempty"`
+	Toolchains           []string              `json:"toolchains,omitempty"`
+	FetchAllowlist       []string              `json:"fetch_allowlist,omitempty"`
+	RegistryAllowlist    RegistryAllowlistSpec `json:"registry_allowlist,omitempty"`
+	Greenfield           bool                  `json:"greenfield,omitempty"`
+	PublishMode          string                `json:"publish_mode,omitempty"`
+	MaxChangedPaths      int                   `json:"max_changed_paths,omitempty"`
+	MaxDiffBytes         int                   `json:"max_diff_bytes,omitempty"`
+	MaxParallelSandboxes int                   `json:"max_parallel_sandboxes,omitempty"`
 }
 
 type RegistryAllowlistSpec struct {
@@ -356,8 +357,8 @@ func (r *RepositorySpec) validate(projectClass string) error {
 	if mode := strings.TrimSpace(r.Sandbox.PublishMode); mode != "" && mode != "api" && mode != "git_push" && mode != "auto" {
 		return fmt.Errorf("%w: repository %q invalid sandbox.publish_mode %q", ErrManifestInvalid, r.ID, mode)
 	}
-	if r.Sandbox.MaxChangedPaths < 0 || r.Sandbox.MaxDiffBytes < 0 {
-		return fmt.Errorf("%w: repository %q sandbox max_changed_paths and max_diff_bytes must be non-negative", ErrManifestInvalid, r.ID)
+	if r.Sandbox.MaxChangedPaths < 0 || r.Sandbox.MaxDiffBytes < 0 || r.Sandbox.MaxParallelSandboxes < 0 {
+		return fmt.Errorf("%w: repository %q sandbox limits must be non-negative", ErrManifestInvalid, r.ID)
 	}
 	if projectClass == DataClassPrivate && cls == DataClassPublic {
 		return fmt.Errorf("%w: repository %q cannot downgrade private project data_class to public", ErrManifestInvalid, r.ID)
