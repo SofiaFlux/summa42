@@ -99,6 +99,9 @@ func candidatePath(p string) bool {
 	if !SafePath(p) {
 		return false
 	}
+	if IsProtectedPipelinePath(p, nil) {
+		return false
+	}
 	for _, part := range strings.Split(p, "/") {
 		if strings.EqualFold(part, ".git") {
 			return false

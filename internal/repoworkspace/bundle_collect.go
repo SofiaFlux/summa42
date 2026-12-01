@@ -36,6 +36,7 @@ type CollectBundleOptions struct {
 	WorkRepoDir          string
 	AllowedPaths         []string
 	AllowedPrefixes      []string
+	ExtraPipelinePaths   []string
 	AllowExecutableEdits bool
 	Greenfield           bool
 	MaxBundleSize        int64
@@ -320,6 +321,9 @@ func inspectCollectedDiffTree(ctx context.Context, opts CollectBundleOptions, ti
 		p := string(tokens[i+1])
 		i += 2
 
+		if IsProtectedPipelinePath(p, opts.ExtraPipelinePaths) {
+			return nil, 0, fmt.Errorf("protected pipeline path %q rejected", p)
+		}
 		if !candidatePath(p) || isSuspiciousRepoControlPath(p) {
 			return nil, 0, fmt.Errorf("forbidden candidate path %q", p)
 		}

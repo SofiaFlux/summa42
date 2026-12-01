@@ -126,25 +126,27 @@ func (m Manifest) EffectiveSandboxLimits() EffectiveSandboxLimits {
 }
 
 type RepositorySpec struct {
-	ID              string         `json:"id"`
-	Host            string         `json:"host"`
-	Organization    string         `json:"organization,omitempty"`
-	ADOProject      string         `json:"ado_project,omitempty"`
-	Repository      string         `json:"repository"`
-	ReviewerID      string         `json:"reviewer_id,omitempty"`
-	LocalPath       string         `json:"local_path"`
-	BaseBranch      string         `json:"base_branch"`
-	CredentialFile  string         `json:"credential_file"`
-	DataClass       string         `json:"data_class,omitempty"`
-	AllowedPrefixes []string       `json:"allowed_prefixes,omitempty"`
-	AllowedPaths    []string       `json:"allowed_paths,omitempty"`
-	ContextFiles    []string       `json:"context_files,omitempty"`
-	ContextMaxBytes int            `json:"context_max_bytes,omitempty"`
-	PlanReadMode    bool           `json:"plan_read_mode,omitempty"`
-	Validation      ValidationSpec `json:"validation"`
-	Sandbox         SandboxSpec    `json:"sandbox,omitempty"`
-	Intake          IntakeSpec     `json:"intake,omitempty"`
-	CaseGrants      CaseGrantsSpec `json:"case_grants,omitempty"`
+	ID                   string         `json:"id"`
+	Host                 string         `json:"host"`
+	Organization         string         `json:"organization,omitempty"`
+	ADOProject           string         `json:"ado_project,omitempty"`
+	Repository           string         `json:"repository"`
+	ReviewerID           string         `json:"reviewer_id,omitempty"`
+	LocalPath            string         `json:"local_path"`
+	BaseBranch           string         `json:"base_branch"`
+	CredentialFile       string         `json:"credential_file"`
+	DataClass            string         `json:"data_class,omitempty"`
+	AllowedPrefixes      []string       `json:"allowed_prefixes,omitempty"`
+	AllowedPaths         []string       `json:"allowed_paths,omitempty"`
+	PipelinePaths        []string       `json:"pipeline_paths,omitempty"`
+	AllowExecutableEdits bool           `json:"allow_executable_edits,omitempty"`
+	ContextFiles         []string       `json:"context_files,omitempty"`
+	ContextMaxBytes      int            `json:"context_max_bytes,omitempty"`
+	PlanReadMode         bool           `json:"plan_read_mode,omitempty"`
+	Validation           ValidationSpec `json:"validation"`
+	Sandbox              SandboxSpec    `json:"sandbox,omitempty"`
+	Intake               IntakeSpec     `json:"intake,omitempty"`
+	CaseGrants           CaseGrantsSpec `json:"case_grants,omitempty"`
 }
 
 type ValidationSpec struct {
