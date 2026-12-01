@@ -43,6 +43,7 @@ type AgenticConfig struct {
 	UsageSink            teb.ProxyUsageSink
 	WatchRegistry        *teb.WatcherRegistry
 	WatchInterval        time.Duration
+	CheckpointInterval   time.Duration
 	ResolveWriteArgs     func(model string, inspectVerified, egressVerified bool) ([]string, error)
 }
 
@@ -147,8 +148,18 @@ func (i *Implementer) runAgenticAttempt(
 	defer cancel()
 
 	destination := filepath.Join(root, string(attempt.ID))
-	if _, err := repoworkspace.PrepareAgentCheckout(runCtx, cfg, destination); err != nil {
-		return fail(err)
+	var resumedFrom *AgenticCheckpointRecord
+	if cpRec, cpBundle, hasCP, cpErr := i.latestCheckpoint(runCtx, c.ID, task.ID, cfg.Commit, sourceState); cpErr != nil {
+		return fail(cpErr)
+	} else if hasCP {
+		if _, _, err := repoworkspace.PrepareAgentCheckoutFromCheckpoint(runCtx, cfg, destination, cpBundle, cpRec.CommitMessages); err != nil {
+			return fail(err)
+		}
+		resumedFrom = cpRec
+	} else {
+		if _, err := repoworkspace.PrepareAgentCheckout(runCtx, cfg, destination); err != nil {
+			return fail(err)
+		}
 	}
 
 	entrypoint := strings.TrimSpace(i.agentic.Entrypoint)
@@ -202,6 +213,30 @@ func (i *Implementer) runAgenticAttempt(
 		return fail(err)
 	}
 
+	envVars := map[string]string{
+		"ANTHROPIC_AUTH_TOKEN":                     teb.PlaceholderCredential,
+		"ANTHROPIC_BASE_URL":                       "http://127.0.0.1/provider/anthropic",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		"DISABLE_TELEMETRY":                        "1",
+		"DISABLE_AUTOUPDATER":                      "1",
+		"DISABLE_ERROR_REPORTING":                  "1",
+	}
+	if resumedFrom != nil {
+		envVars["SUMMA42_CHECKPOINT_COMMIT"] = resumedFrom.CheckpointSHA
+		if msgRaw, mErr := json.Marshal(resumedFrom.CommitMessages); mErr == nil {
+			envVars["SUMMA42_CHECKPOINT_MESSAGES"] = string(msgRaw)
+		}
+	}
+
+	cpState := &checkpointCaptureState{}
+	if resumedFrom != nil {
+		cpState.lastTipSHA = resumedFrom.TipSHA
+	}
+	cpInterval := i.agentic.CheckpointInterval
+	if cpInterval <= 0 {
+		cpInterval = 2 * time.Minute
+	}
+
 	execRes, execErr := prov.WatchAndRun(runCtx, teb.ExecutionRequest{
 		AttemptID:     attempt.ID,
 		ContainerName: "s42-attempt-" + string(attempt.ID),
@@ -213,19 +248,16 @@ func (i *Implementer) runAgenticAttempt(
 		Command:       cmdArgv,
 		Profile:       teb.EnforcedProxyProfile(),
 		Limits:        i.agentic.Limits,
-		Environment: map[string]string{
-			"ANTHROPIC_AUTH_TOKEN":                     teb.PlaceholderCredential,
-			"ANTHROPIC_BASE_URL":                       "http://127.0.0.1/provider/anthropic",
-			"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-			"DISABLE_TELEMETRY":                        "1",
-			"DISABLE_AUTOUPDATER":                      "1",
-			"DISABLE_ERROR_REPORTING":                  "1",
-		},
+		Environment:   envVars,
 	}, teb.WatchConfig{
-		Registry:     i.agentic.WatchRegistry,
-		PollInterval: i.agentic.WatchInterval,
+		Registry:           i.agentic.WatchRegistry,
+		PollInterval:       i.agentic.WatchInterval,
+		CheckpointInterval: cpInterval,
 		CheckAlive: func(wCtx context.Context) error {
 			return i.exec.RenewLease(wCtx, attempt.ID, lease)
+		},
+		OnCheckpoint: func(cpCtx context.Context) error {
+			return i.capturePeriodicCheckpoint(cpCtx, prov, c, attempt, cfg, sourceRepo, destination, root, sourceState, cpState)
 		},
 	})
 	if execRes.KilledByWatch {
@@ -245,7 +277,7 @@ func (i *Implementer) runAgenticAttempt(
 	defer os.RemoveAll(exportDir)
 	expRes, err := prov.ExportWorkspaceBundle(runCtx, teb.BundleExportRequest{
 		AttemptID: attempt.ID,
-		Sequence:  1,
+		Sequence:  int(cpState.seq.Add(1)),
 		Image:     i.agentic.Image,
 		Workspace: destination,
 		ExportDir: exportDir,

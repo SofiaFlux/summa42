@@ -158,9 +158,10 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 						CPUs:        lim.CPUs,
 						TmpfsBytes:  lim.TmpfsBytes,
 					},
-					WallTime:      lim.WallDuration,
-					UsageSink:     box.ProxyUsageSink(),
-					WatchRegistry: sharedSandboxWatcherRegistry,
+					WallTime:           lim.WallDuration,
+					CheckpointInterval: 2 * time.Minute,
+					UsageSink:          box.ProxyUsageSink(),
+					WatchRegistry:      sharedSandboxWatcherRegistry,
 				}
 				if profName := strings.TrimSpace(mc.Profile); profName != "" {
 					prof, pErr := climodel.FindProfile(profName, mc.ProfileDir)
