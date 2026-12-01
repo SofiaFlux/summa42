@@ -47,6 +47,7 @@ type AgenticConfig struct {
 	PublishMode          string
 	MaxChangedPaths      int
 	MaxDiffBytes         int
+	MaxParallelSandboxes int
 	ResolveWriteArgs     func(model string, inspectVerified, egressVerified bool) ([]string, error)
 }
 
@@ -150,183 +151,46 @@ func (i *Implementer) runAgenticAttempt(
 	runCtx, cancel := context.WithTimeout(ctx, wallTime)
 	defer cancel()
 
-	destination := filepath.Join(root, string(attempt.ID))
-	var resumedFrom *AgenticCheckpointRecord
-	if cpRec, cpBundle, hasCP, cpErr := i.latestCheckpoint(runCtx, c.ID, task.ID, cfg.Commit, sourceState); cpErr != nil {
-		return fail(cpErr)
-	} else if hasCP {
-		if _, _, err := repoworkspace.PrepareAgentCheckoutFromCheckpoint(runCtx, cfg, destination, cpBundle, cpRec.CommitMessages); err != nil {
-			return fail(err)
-		}
-		resumedFrom = cpRec
-	} else {
-		if _, err := repoworkspace.PrepareAgentCheckout(runCtx, cfg, destination); err != nil {
-			return fail(err)
-		}
+	if len(input.Plan.SubTasks) > 0 {
+		return i.runFanOutAttempt(runCtx, ctx, prov, c, task, attempt, lease, input, sourceRepo, root, expected, cfg, sourceState, fail)
 	}
 
-	entrypoint := strings.TrimSpace(i.agentic.Entrypoint)
-	if entrypoint == "" {
-		entrypoint = "/usr/local/bin/s42-entrypoint"
-	}
-	if _, err := prov.AuditImage(runCtx, i.agentic.Image, destination, entrypoint); err != nil {
-		return fail(err)
-	}
-
-	proxyRunDir, err := os.MkdirTemp("", "s42-agent-proxy-")
+	boxRepo, collected, err := i.executeSandboxBundleAttempt(runCtx, sandboxBundleParams{
+		c:                 c,
+		task:              task,
+		attempt:           attempt,
+		lease:             lease,
+		cfg:               cfg,
+		sourceRepo:        sourceRepo,
+		root:              root,
+		sourceState:       sourceState,
+		allowedPaths:      i.agentic.AllowedPaths,
+		allowedPrefixes:   i.agentic.AllowedPrefixes,
+		greenfield:        i.agentic.Greenfield,
+		enableCheckpoints: true,
+	}, prov)
 	if err != nil {
 		return fail(err)
 	}
-	defer os.RemoveAll(proxyRunDir)
-	proxyDir := filepath.Join(proxyRunDir, "proxy")
-	if err := os.MkdirAll(proxyDir, 0o711); err != nil {
+	return i.finalizeAgenticCandidate(runCtx, c, task, attempt, input, sourceRepo, boxRepo, sourceState, cfg.Commit, expected, collected, nil, fail)
+}
+
+func (i *Implementer) finalizeAgenticCandidate(
+	runCtx context.Context,
+	c workflowcase.Case,
+	task domain.Task,
+	attempt domain.Attempt,
+	input ImplementationInput,
+	sourceRepo, boxRepo, sourceState, baseSHA string,
+	expected ImplementationRecord,
+	collected repoworkspace.CollectBundleResult,
+	childTaskIDs []domain.ID,
+	fail func(error) (ImplementationResult, error),
+) (ImplementationResult, error) {
+	if err := i.checkCollectedSize(collected); err != nil {
 		return fail(err)
 	}
-
-	routes := i.agentic.ProviderRoutes
-	if len(routes) == 0 {
-		upstream, _ := url.Parse("https://api.anthropic.com")
-		routes = []teb.ProxyRoute{{
-			Prefix:       "/provider/anthropic",
-			Provider:     "anthropic",
-			Upstream:     upstream,
-			AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
-		}}
-	}
-	proxy, err := teb.NewAgenticProxy(teb.AgenticProxyConfig{
-		AttemptID:   attempt.ID,
-		SocketPath:  filepath.Join(proxyDir, "proxy.sock"),
-		CostControl: i.agentic.CostControl,
-		UsageSink:   i.agentic.UsageSink,
-		Fetch:       i.agentic.Fetch,
-		Registry:    i.agentic.Registry,
-		Routes:      routes,
-	})
-	if err != nil {
-		return fail(err)
-	}
-	if err := proxy.Start(runCtx); err != nil {
-		return fail(err)
-	}
-	defer proxy.Close()
-	_ = os.Chmod(filepath.Join(proxyDir, "proxy.sock"), 0o666)
-
-	cmdArgv, err := i.agentic.ResolveWriteArgs(i.agentic.Model, true, true)
-	if err != nil {
-		return fail(err)
-	}
-
-	envVars := map[string]string{
-		"ANTHROPIC_AUTH_TOKEN":                     teb.PlaceholderCredential,
-		"ANTHROPIC_BASE_URL":                       "http://127.0.0.1/provider/anthropic",
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-		"DISABLE_TELEMETRY":                        "1",
-		"DISABLE_AUTOUPDATER":                      "1",
-		"DISABLE_ERROR_REPORTING":                  "1",
-	}
-	if resumedFrom != nil {
-		envVars["SUMMA42_CHECKPOINT_COMMIT"] = resumedFrom.CheckpointSHA
-		if msgRaw, mErr := json.Marshal(resumedFrom.CommitMessages); mErr == nil {
-			envVars["SUMMA42_CHECKPOINT_MESSAGES"] = string(msgRaw)
-		}
-	}
-
-	cpState := &checkpointCaptureState{}
-	if resumedFrom != nil {
-		cpState.lastTipSHA = resumedFrom.TipSHA
-	}
-	cpInterval := i.agentic.CheckpointInterval
-	if cpInterval <= 0 {
-		cpInterval = 2 * time.Minute
-	}
-
-	execRes, execErr := prov.WatchAndRun(runCtx, teb.ExecutionRequest{
-		AttemptID:     attempt.ID,
-		ContainerName: "s42-attempt-" + string(attempt.ID),
-		Role:          "agent",
-		Image:         i.agentic.Image,
-		Workspace:     destination,
-		ProxyDir:      proxyDir,
-		Entrypoint:    entrypoint,
-		Command:       cmdArgv,
-		Profile:       teb.EnforcedProxyProfile(),
-		Limits:        i.agentic.Limits,
-		Environment:   envVars,
-	}, teb.WatchConfig{
-		Registry:           i.agentic.WatchRegistry,
-		PollInterval:       i.agentic.WatchInterval,
-		CheckpointInterval: cpInterval,
-		CheckAlive: func(wCtx context.Context) error {
-			return i.exec.RenewLease(wCtx, attempt.ID, lease)
-		},
-		OnCheckpoint: func(cpCtx context.Context) error {
-			return i.capturePeriodicCheckpoint(cpCtx, prov, c, attempt, cfg, sourceRepo, destination, root, sourceState, cpState)
-		},
-	})
-	if execRes.KilledByWatch {
-		return fail(execErr)
-	}
-	if execErr != nil {
-		return fail(execErr)
-	}
-	if !execRes.InspectVerified {
-		return fail(teb.ErrEnforcementMismatch)
-	}
-
-	exportDir, err := os.MkdirTemp("", "s42-export-")
-	if err != nil {
-		return fail(err)
-	}
-	defer os.RemoveAll(exportDir)
-	expRes, err := prov.ExportWorkspaceBundle(runCtx, teb.BundleExportRequest{
-		AttemptID: attempt.ID,
-		Sequence:  int(cpState.seq.Add(1)),
-		Image:     i.agentic.Image,
-		Workspace: destination,
-		ExportDir: exportDir,
-		BaseSHA:   cfg.Commit,
-	})
-	if err != nil {
-		return fail(err)
-	}
-	if !expRes.Created {
-		return fail(errors.New("agentic run produced no workspace commits"))
-	}
-
-	boxRepo := filepath.Join(root, "box-"+string(attempt.ID))
-	collected, err := repoworkspace.CollectBundleCandidate(runCtx, repoworkspace.CollectBundleOptions{
-		SourceRepo:           sourceRepo,
-		BaseSHA:              cfg.Commit,
-		ExportDir:            exportDir,
-		WorkRepoDir:          boxRepo,
-		AllowedPaths:         i.agentic.AllowedPaths,
-		AllowedPrefixes:      i.agentic.AllowedPrefixes,
-		ExtraPipelinePaths:   i.agentic.PipelinePaths,
-		AllowExecutableEdits: i.agentic.AllowExecutableEdits,
-		Greenfield:           i.agentic.Greenfield,
-	})
-	if err != nil {
-		return fail(err)
-	}
-	if collected.Oversized {
-		pubMode := strings.TrimSpace(i.agentic.PublishMode)
-		allowLarge := pubMode == "git_push" || pubMode == "auto" || i.agentic.MaxChangedPaths > 64 || i.agentic.MaxDiffBytes > repoworkspace.MaxContextBytes
-		if !allowLarge {
-			return fail(errors.New("candidate exceeds M1A-T3 limits (64 files / 256 KiB); enable git_push publish_mode or raise manifest limits"))
-		}
-		maxPaths := i.agentic.MaxChangedPaths
-		if maxPaths <= 0 {
-			maxPaths = 512
-		}
-		maxBytes := i.agentic.MaxDiffBytes
-		if maxBytes <= 0 {
-			maxBytes = 16 << 20
-		}
-		if len(collected.ChangedPaths) > maxPaths || collected.TotalDiffBytes > maxBytes {
-			return fail(fmt.Errorf("candidate (%d paths, %d bytes) exceeds project manifest caps (%d paths, %d bytes)", len(collected.ChangedPaths), collected.TotalDiffBytes, maxPaths, maxBytes))
-		}
-	}
-	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, boxRepo, cfg.Commit, collected); depErr != nil {
+	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, boxRepo, baseSHA, collected); depErr != nil {
 		return fail(depErr)
 	} else if held {
 		return depRes, nil
@@ -372,5 +236,215 @@ func (i *Implementer) runAgenticAttempt(
 	if err := i.completeRecord(runCtx, c, attempt.ID, object.ID); err != nil {
 		return ImplementationResult{}, err
 	}
-	return ImplementationResult{EvidenceID: object.ID, Record: &expected}, nil
+	return ImplementationResult{EvidenceID: object.ID, ChildTaskIDs: childTaskIDs, Record: &expected}, nil
+}
+
+func (i *Implementer) checkCollectedSize(collected repoworkspace.CollectBundleResult) error {
+	if !collected.Oversized {
+		return nil
+	}
+	pubMode := strings.TrimSpace(i.agentic.PublishMode)
+	allowLarge := pubMode == "git_push" || pubMode == "auto" || i.agentic.MaxChangedPaths > 64 || i.agentic.MaxDiffBytes > repoworkspace.MaxContextBytes
+	if !allowLarge {
+		return errors.New("candidate exceeds M1A-T3 limits (64 files / 256 KiB); enable git_push publish_mode or raise manifest limits")
+	}
+	maxPaths := i.agentic.MaxChangedPaths
+	if maxPaths <= 0 {
+		maxPaths = 512
+	}
+	maxBytes := i.agentic.MaxDiffBytes
+	if maxBytes <= 0 {
+		maxBytes = 16 << 20
+	}
+	if len(collected.ChangedPaths) > maxPaths || collected.TotalDiffBytes > maxBytes {
+		return fmt.Errorf("candidate (%d paths, %d bytes) exceeds project manifest caps (%d paths, %d bytes)", len(collected.ChangedPaths), collected.TotalDiffBytes, maxPaths, maxBytes)
+	}
+	return nil
+}
+
+type sandboxBundleParams struct {
+	c                 workflowcase.Case
+	task              domain.Task
+	attempt           domain.Attempt
+	lease             time.Duration
+	cfg               repoworkspace.Config
+	sourceRepo        string
+	root              string
+	sourceState       string
+	allowedPaths      []string
+	allowedPrefixes   []string
+	greenfield        bool
+	extraEnv          map[string]string
+	enableCheckpoints bool
+}
+
+func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sandboxBundleParams, prov *teb.DockerProvider) (string, repoworkspace.CollectBundleResult, error) {
+	destination := filepath.Join(p.root, string(p.attempt.ID))
+	var resumedFrom *AgenticCheckpointRecord
+	if p.enableCheckpoints {
+		if cpRec, cpBundle, hasCP, cpErr := i.latestCheckpoint(runCtx, p.c.ID, p.task.ID, p.cfg.Commit, p.sourceState); cpErr != nil {
+			return "", repoworkspace.CollectBundleResult{}, cpErr
+		} else if hasCP {
+			if _, _, err := repoworkspace.PrepareAgentCheckoutFromCheckpoint(runCtx, p.cfg, destination, cpBundle, cpRec.CommitMessages); err != nil {
+				return "", repoworkspace.CollectBundleResult{}, err
+			}
+			resumedFrom = cpRec
+		}
+	}
+	if resumedFrom == nil {
+		if _, err := repoworkspace.PrepareAgentCheckout(runCtx, p.cfg, destination); err != nil {
+			return "", repoworkspace.CollectBundleResult{}, err
+		}
+	}
+
+	entrypoint := strings.TrimSpace(i.agentic.Entrypoint)
+	if entrypoint == "" {
+		entrypoint = "/usr/local/bin/s42-entrypoint"
+	}
+	if _, err := prov.AuditImage(runCtx, i.agentic.Image, destination, entrypoint); err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+
+	proxyRunDir, err := os.MkdirTemp("", "s42-agent-proxy-")
+	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	defer os.RemoveAll(proxyRunDir)
+	proxyDir := filepath.Join(proxyRunDir, "proxy")
+	if err := os.MkdirAll(proxyDir, 0o711); err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+
+	routes := i.agentic.ProviderRoutes
+	if len(routes) == 0 {
+		upstream, _ := url.Parse("https://api.anthropic.com")
+		routes = []teb.ProxyRoute{{
+			Prefix:       "/provider/anthropic",
+			Provider:     "anthropic",
+			Upstream:     upstream,
+			AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
+		}}
+	}
+	proxy, err := teb.NewAgenticProxy(teb.AgenticProxyConfig{
+		AttemptID:   p.attempt.ID,
+		SocketPath:  filepath.Join(proxyDir, "proxy.sock"),
+		CostControl: i.agentic.CostControl,
+		UsageSink:   i.agentic.UsageSink,
+		Fetch:       i.agentic.Fetch,
+		Registry:    i.agentic.Registry,
+		Routes:      routes,
+	})
+	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	if err := proxy.Start(runCtx); err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	defer proxy.Close()
+	_ = os.Chmod(filepath.Join(proxyDir, "proxy.sock"), 0o666)
+
+	cmdArgv, err := i.agentic.ResolveWriteArgs(i.agentic.Model, true, true)
+	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+
+	envVars := map[string]string{
+		"ANTHROPIC_AUTH_TOKEN":                     teb.PlaceholderCredential,
+		"ANTHROPIC_BASE_URL":                       "http://127.0.0.1/provider/anthropic",
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		"DISABLE_TELEMETRY":                        "1",
+		"DISABLE_AUTOUPDATER":                      "1",
+		"DISABLE_ERROR_REPORTING":                  "1",
+	}
+	for k, v := range p.extraEnv {
+		envVars[k] = v
+	}
+	if resumedFrom != nil {
+		envVars["SUMMA42_CHECKPOINT_COMMIT"] = resumedFrom.CheckpointSHA
+		if msgRaw, mErr := json.Marshal(resumedFrom.CommitMessages); mErr == nil {
+			envVars["SUMMA42_CHECKPOINT_MESSAGES"] = string(msgRaw)
+		}
+	}
+
+	cpState := &checkpointCaptureState{}
+	if resumedFrom != nil {
+		cpState.lastTipSHA = resumedFrom.TipSHA
+	}
+	watchCfg := teb.WatchConfig{
+		Registry:     i.agentic.WatchRegistry,
+		PollInterval: i.agentic.WatchInterval,
+		CheckAlive: func(wCtx context.Context) error {
+			return i.exec.RenewLease(wCtx, p.attempt.ID, p.lease)
+		},
+	}
+	if p.enableCheckpoints {
+		cpInterval := i.agentic.CheckpointInterval
+		if cpInterval <= 0 {
+			cpInterval = 2 * time.Minute
+		}
+		watchCfg.CheckpointInterval = cpInterval
+		watchCfg.OnCheckpoint = func(cpCtx context.Context) error {
+			return i.capturePeriodicCheckpoint(cpCtx, prov, p.c, p.attempt, p.cfg, p.sourceRepo, destination, p.root, p.sourceState, cpState)
+		}
+	}
+
+	execRes, execErr := prov.WatchAndRun(runCtx, teb.ExecutionRequest{
+		AttemptID:     p.attempt.ID,
+		ContainerName: "s42-attempt-" + string(p.attempt.ID),
+		Role:          "agent",
+		Image:         i.agentic.Image,
+		Workspace:     destination,
+		ProxyDir:      proxyDir,
+		Entrypoint:    entrypoint,
+		Command:       cmdArgv,
+		Profile:       teb.EnforcedProxyProfile(),
+		Limits:        i.agentic.Limits,
+		Environment:   envVars,
+	}, watchCfg)
+	if execRes.KilledByWatch {
+		return "", repoworkspace.CollectBundleResult{}, execErr
+	}
+	if execErr != nil {
+		return "", repoworkspace.CollectBundleResult{}, execErr
+	}
+	if !execRes.InspectVerified {
+		return "", repoworkspace.CollectBundleResult{}, teb.ErrEnforcementMismatch
+	}
+
+	exportDir, err := os.MkdirTemp("", "s42-export-")
+	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	defer os.RemoveAll(exportDir)
+	expRes, err := prov.ExportWorkspaceBundle(runCtx, teb.BundleExportRequest{
+		AttemptID: p.attempt.ID,
+		Sequence:  int(cpState.seq.Add(1)),
+		Image:     i.agentic.Image,
+		Workspace: destination,
+		ExportDir: exportDir,
+		BaseSHA:   p.cfg.Commit,
+	})
+	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	if !expRes.Created {
+		return "", repoworkspace.CollectBundleResult{}, errors.New("agentic run produced no workspace commits")
+	}
+
+	boxRepo := filepath.Join(p.root, "box-"+string(p.attempt.ID))
+	collected, err := repoworkspace.CollectBundleCandidate(runCtx, repoworkspace.CollectBundleOptions{
+		SourceRepo:           p.sourceRepo,
+		BaseSHA:              p.cfg.Commit,
+		ExportDir:            exportDir,
+		WorkRepoDir:          boxRepo,
+		AllowedPaths:         p.allowedPaths,
+		AllowedPrefixes:      p.allowedPrefixes,
+		ExtraPipelinePaths:   i.agentic.PipelinePaths,
+		AllowExecutableEdits: i.agentic.AllowExecutableEdits,
+		Greenfield:           p.greenfield,
+	})
+	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	return boxRepo, collected, nil
 }

@@ -41,8 +41,9 @@ EOF
     for arg in "$@"; do
       case "$arg" in --cidfile=*) cidfile="${arg#--cidfile=}" ;; esac
     done
-    seq=$(ls -1 "$STATE"/*.args 2>/dev/null | wc -l | tr -d ' ')
-    cid="cid-cp-$((seq + 1))"
+    argsfile=$(mktemp "$STATE/cid-XXXXXX")
+    cid=$(basename "$argsfile")
+    mv "$argsfile" "$STATE/$cid.args"
     printf '%s\n' "$@" > "$STATE/$cid.args"
     printf '%s\n' "$cid" > "$cidfile"
     echo "$cid"

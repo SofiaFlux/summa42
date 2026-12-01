@@ -102,6 +102,7 @@ type ImplementationResult struct {
 	Held              bool                  `json:"held,omitempty"`
 	EvidenceID        domain.ID             `json:"evidence_id,omitempty"`
 	DependencyPackets []domain.ID           `json:"dependency_packets,omitempty"`
+	ChildTaskIDs      []domain.ID           `json:"child_task_ids,omitempty"`
 	Record            *ImplementationRecord `json:"record,omitempty"`
 }
 type Implementer struct {
@@ -397,6 +398,17 @@ func (i *Implementer) replay(ctx context.Context, task domain.Task, expected Imp
 func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
 	if contains(plan.Source.AllowedPaths, p) {
 		return true
+	}
+	for _, st := range plan.SubTasks {
+		if contains(st.AllowedPaths, p) {
+			return true
+		}
+		for _, pref := range st.AllowedPrefixes {
+			clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
+			if clean != "" && (p == clean || strings.HasPrefix(p, clean+"/")) {
+				return true
+			}
+		}
 	}
 	if i == nil || i.agentic == nil {
 		return false
