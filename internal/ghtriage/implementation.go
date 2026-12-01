@@ -114,6 +114,8 @@ type Implementer struct {
 	modelTimeout time.Duration
 	// maxRepairTurns limits multi-turn repair attempts after validation failure (default 3).
 	maxRepairTurns int
+	// agentic optionally runs implementation inside an ENFORCED OCI sandbox.
+	agentic *AgenticConfig
 }
 
 // WithMaxRepairTurns configures the number of repair attempts after validation failures.
@@ -229,6 +231,9 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 	}
 	if task.State != domain.TaskEligible {
 		return ImplementationResult{}, fmt.Errorf("implementation task %s requires operator attention", task.State)
+	}
+	if agRes, handled, agErr := i.tryPrepareAgentic(ctx, c, task, input, sourceRepo, root, expected, cfg, sourceState); handled || agErr != nil {
+		return agRes, agErr
 	}
 	// Workspaces of failed, cancelled or expired attempts are never read again.
 	if err := repoworkspace.GC(root, func(dir string) bool {

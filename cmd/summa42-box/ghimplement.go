@@ -11,12 +11,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
 	"github.com/SofiaFlux/summa42/internal/ghtriage/climodel"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
+	"github.com/SofiaFlux/summa42/internal/project"
 	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
+	"github.com/SofiaFlux/summa42/internal/teb"
 )
 
 // parseGHImplementFlags is run-gh-implement's flag parsing, without filesystem checks.
@@ -103,6 +106,11 @@ func runGHImplement(ctx context.Context, args []string) error {
 	adapter = adapter.WithLedger(box.Store, "implement", strings.TrimSpace(caseID))
 	impl := ghtriage.NewImplementer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).
 		WithModelTimeout(adapter.Timeout()).WithValidator(validator)
+	if agCfg, err := projectAgenticImplementConfig(ctx, box, home, source, modelConfig); err != nil {
+		return err
+	} else if agCfg != nil {
+		impl = impl.WithAgentic(*agCfg)
+	}
 	result, err := impl.Prepare(ctx, domain.ID(strings.TrimSpace(caseID)), source, root)
 	if err != nil {
 		return err
@@ -111,6 +119,62 @@ func runGHImplement(ctx context.Context, args []string) error {
 		return err
 	}
 	return implementOutcome(result)
+}
+
+func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string, mc climodel.Config) (*ghtriage.AgenticConfig, error) {
+	projects, err := project.New(box.Store, clock.System{}).List(ctx)
+	if err != nil {
+		return nil, nil
+	}
+	eng, _, err := project.LoadActivePolicyEngine(ctx, box.Store)
+	if err != nil {
+		return nil, nil
+	}
+	srcAbs, _ := filepath.Abs(sourceRepo)
+	for _, p := range projects {
+		if p.State != project.StateActive || strings.TrimSpace(p.ManifestSHA256) == "" {
+			continue
+		}
+		_, m, _, err := project.New(box.Store, clock.System{}).VerifyActiveManifest(ctx, home, p.Slug, eng)
+		if err != nil {
+			continue
+		}
+		for _, r := range m.Repositories {
+			if abs, _ := filepath.Abs(r.LocalPath); abs == srcAbs && m.EffectiveAgenticMode() != project.AgenticOff {
+				lim := m.EffectiveSandboxLimits()
+				cfg := &ghtriage.AgenticConfig{
+					Mode:                 m.EffectiveAgenticMode(),
+					DockerBinary:         "docker",
+					Image:                m.SandboxImage,
+					Model:                mc.ProfileModel,
+					AllowedPaths:         append([]string(nil), r.AllowedPaths...),
+					AllowedPrefixes:      append([]string(nil), r.AllowedPrefixes...),
+					PipelinePaths:        append([]string(nil), r.PipelinePaths...),
+					AllowExecutableEdits: r.AllowExecutableEdits,
+					Greenfield:           r.Sandbox.Greenfield,
+					Limits: teb.ResourceLimits{
+						PIDs:        lim.PIDs,
+						MemoryBytes: lim.MemoryBytes,
+						CPUs:        lim.CPUs,
+						TmpfsBytes:  lim.TmpfsBytes,
+					},
+					WallTime:      lim.WallDuration,
+					UsageSink:     box.ProxyUsageSink(),
+					WatchRegistry: sharedSandboxWatcherRegistry,
+				}
+				if profName := strings.TrimSpace(mc.Profile); profName != "" {
+					prof, pErr := climodel.FindProfile(profName, mc.ProfileDir)
+					if pErr != nil {
+						return nil, pErr
+					}
+					cfg.CostControl = prof.CostControl
+					cfg.ResolveWriteArgs = prof.AgenticWriteArgs
+				}
+				return cfg, nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 // validationToolchainEnv names the colon-separated, absolute directories put in

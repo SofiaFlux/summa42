@@ -51,6 +51,7 @@ type ExecutionResult struct {
 	ProviderName     string
 	EvidenceHash     string
 	InspectVerified  bool
+	KilledByWatch    bool
 }
 
 // TEBProvider defines the provider-neutral execution boundary contract.

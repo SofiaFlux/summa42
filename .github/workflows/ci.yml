@@ -65,7 +65,7 @@ jobs:
         with:
           go-version: '1.27.1'
       - run: docker version
-      - run: go test -tags=oci ./internal/teb ./tests/acceptance -run 'TestOCIBypass|TestReviewedFailureSemantics/[Cc]apability' -count=1 -v
+      - run: go test -tags=oci ./internal/teb ./internal/ghtriage ./tests/acceptance -run 'TestOCIBypass|TestOCIEnforcedProxyTopology|TestReviewedFailureSemantics/[Cc]apability|TestFreezeKillsSandbox|TestContainmentOrBudgetExhaustionKillsSandbox|TestBoxCrashLeavesNoRunningSandbox|TestAgentCanBuildAndRunTestsInside|TestPaidProfileRefusedWithoutMoneyLedger' -count=1 -v
 
   # Rule R5 of the development plan: a pull request that changes a protected
   # path needs the Owner. The script and its list of paths come from the base

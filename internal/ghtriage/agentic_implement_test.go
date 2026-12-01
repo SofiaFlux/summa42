@@ -1,0 +1,213 @@
+package ghtriage_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/ghtriage"
+	"github.com/SofiaFlux/summa42/internal/repoworkspace"
+	"github.com/SofiaFlux/summa42/internal/teb"
+)
+
+func TestPaidProfileRefusedWithoutMoneyLedger(t *testing.T) {
+	f, cfg, caseID := readyImplementation(t)
+
+	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		Mode:          "required",
+		DockerBinary:  "docker",
+		Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
+		CostControl:   "", // NOT PREPAID_QUOTA -> must fail closed!
+		AllowedPaths:  cfg.AllowedPaths,
+		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		WatchInterval: 50 * time.Millisecond,
+	})
+	if _, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "PREPAID_QUOTA") {
+		t.Fatalf("expected refusal for non-PREPAID_QUOTA profile, got err=%v", err)
+	}
+}
+
+func TestAgenticImplementPreferredFallsBackOnDockerUnavailableAndRequiredFailsClosed(t *testing.T) {
+	f, cfg, caseID := readyImplementation(t)
+	missingDocker := filepath.Join(t.TempDir(), "no-such-docker")
+
+	// Mode="required" with Docker unavailable must fail closed cleanly with ErrProviderUnavailable.
+	reqImpl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		Mode:         "required",
+		DockerBinary: missingDocker,
+		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
+		CostControl:  "PREPAID_QUOTA",
+		AllowedPaths: cfg.AllowedPaths,
+		Limits:       teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		ResolveWriteArgs: func(string, bool, bool) ([]string, error) {
+			return []string{"-p"}, nil
+		},
+	})
+	if _, err := reqImpl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir()); !errors.Is(err, teb.ErrProviderUnavailable) {
+		t.Fatalf("expected ErrProviderUnavailable in required mode, got %v", err)
+	}
+
+	// Mode="preferred" downgrades explicitly to JSON edits and records fallback evidence.
+	f2, cfg2, caseID2 := readyImplementation(t)
+	prefImpl := newImplementer(t, f2, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		Mode:         "preferred",
+		DockerBinary: missingDocker,
+		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
+		CostControl:  "PREPAID_QUOTA",
+		AllowedPaths: cfg2.AllowedPaths,
+		Limits:       teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		ResolveWriteArgs: func(string, bool, bool) ([]string, error) {
+			return []string{"-p"}, nil
+		},
+	})
+	res, err := prefImpl.Prepare(f2.ctx, caseID2, cfg2.Source.LocalPath, t.TempDir())
+	if err != nil || res.Record == nil || !res.Record.AllPassed {
+		t.Fatalf("preferred mode fallback failed: res=%+v err=%v", res, err)
+	}
+	if _, raw, found, err := f2.evidenceStore.FindBySubject(f2.ctx, ghtriage.KindAgenticFallback, string(caseID2)); err != nil || !found || !strings.Contains(string(raw), `"mode":"json_edits"`) {
+		t.Fatalf("expected recorded agentic fallback evidence, found=%v err=%v raw=%s", found, err, raw)
+	}
+}
+
+func TestAgentCanBuildAndRunTestsInsideAndResultIsReadFromGitNotFromAgentClaim(t *testing.T) {
+	f, cfg, caseID := readyImplementation(t)
+	tmp := t.TempDir()
+	digest := strings.Repeat("c", 64)
+	dockerLog := filepath.Join(tmp, "agent-impl.log")
+	mockDocker := filepath.Join(tmp, "docker")
+
+	// Simulates:
+	// 1. AuditImage -> clean image scan
+	// 2. Step-1 container -> runs with --network=none, proxy.sock ro mount, NO real credentials in env,
+	//    builds/mutates code.go via real git commit inside /workspace, and returns lying stdout claim!
+	// 3. Step-2 export container -> creates /out/candidate.bundle from /workspace:ro
+	script := `#!/bin/sh
+set -eu
+cmd="$1"
+shift
+echo "$cmd $*" >> "` + dockerLog + `"
+case "$cmd" in
+  info) echo "29.1.3" ;;
+  image)
+    cat <<'EOF'
+[{"Id":"sha256:` + digest + `","Config":{"Entrypoint":["/usr/local/bin/s42-entrypoint"],"Volumes":null}}]
+EOF
+    ;;
+  create)
+    cidfile=""
+    for arg in "$@"; do
+      case "$arg" in --cidfile=*) cidfile="${arg#--cidfile=}" ;; esac
+    done
+    # Distinguish Step-2 export, scan, vs Step-1 agent container cleanly by mounts/entrypoint
+    printf 'cid-impl-%s\n' "$(wc -l < "` + dockerLog + `")" > "$cidfile"
+    cat "$cidfile"
+    ;;
+  inspect)
+    cid="$1"
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "$out_src" ]; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif [ -n "$proxy_src" ]; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}]}]
+EOF
+    else
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true}]}]
+EOF
+    fi
+    ;;
+  start)
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "$out_src" ]; then
+      git -C "$ws_src" bundle create "$out_src/candidate.bundle" "` + cfg.Source.Commit + `..HEAD"
+    elif [ -n "$proxy_src" ]; then
+      # Verify real credential is NOT reachable inside env, proxy socket IS present & reachable,
+      # write real code.go commit, and print a lying stdout summary claiming nothing changed!
+      if env | grep -q 'sk-ant-live-secret'; then echo "LEAKED_CREDENTIAL" >&2; exit 9; fi
+      python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
+      printf 'package test\n// agentic built and tested\n' > "$ws_src/code.go"
+      git -C "$ws_src" add code.go
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "agentic change"
+      echo '{"summary":"FAKE_CLAIM: edited other.go","all_passed":true}'
+    else
+      echo "OK"
+    fi
+    ;;
+  kill|rm) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set a host credential env variable that MUST NOT enter the sandbox!
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
+
+	var invokedModelArgs []string
+	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		Mode:          "required",
+		DockerBinary:  mockDocker,
+		Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:    "/usr/local/bin/s42-entrypoint",
+		CostControl:   "PREPAID_QUOTA",
+		Model:         "claude-sonnet-4-5",
+		AllowedPaths:  cfg.AllowedPaths,
+		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:     &nopUsageSink{},
+		WatchInterval: 100 * time.Millisecond,
+		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+			if !inspectOK || !egressOK {
+				return nil, errors.New("not verified")
+			}
+			invokedModelArgs = []string{"-p", "--model", model, "--dangerously-skip-permissions"}
+			return invokedModelArgs, nil
+		},
+	})
+
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("agentic Prepare failed: %v", err)
+	}
+	if res.Record == nil || !res.Record.AllPassed {
+		t.Fatalf("expected AllPassed ImplementationRecord, got %+v", res.Record)
+	}
+	// Result comes from verified Git bundle (ChangedPaths == ["code.go"]), ignoring agent's FAKE_CLAIM!
+	if len(res.Record.ChangedPaths) != 1 || res.Record.ChangedPaths[0] != "code.go" || strings.Contains(res.Record.Summary, "FAKE_CLAIM") {
+		t.Fatalf("unexpected candidate metadata (should come from Box git, not agent claim): %+v", res.Record)
+	}
+	if len(invokedModelArgs) == 0 {
+		t.Fatal("expected ResolveWriteArgs to be invoked")
+	}
+	// Confirm Box source repo stayed clean!
+	if out, _ := exec.CommandContext(f.ctx, "git", "-C", cfg.Source.LocalPath, "status", "--porcelain").Output(); len(out) != 0 {
+		t.Fatalf("source repository mutated: %s", out)
+	}
+	_ = repoworkspace.VerifyCandidate
+}
+
+type nopUsageSink struct{}
+
+func (*nopUsageSink) ReserveRequest(context.Context, domain.ID, string, string) (domain.ID, error) {
+	return domain.ID("res_1"), nil
+}
+func (*nopUsageSink) SettleRequest(context.Context, domain.ID, domain.ID, string, int64, int64, string) error {
+	return nil
+}
+func (*nopUsageSink) RecordEgressDenied(context.Context, domain.ID, string, string) error {
+	return nil
+}

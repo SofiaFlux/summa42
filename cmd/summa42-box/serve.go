@@ -18,6 +18,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/notify"
 	"github.com/SofiaFlux/summa42/internal/project"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
+	"github.com/SofiaFlux/summa42/internal/teb"
 )
 
 // summa42-box serve runs the control daemon, intake, the pipeline and the worker in one process
@@ -329,8 +330,19 @@ func runServe(ctx context.Context, args []string) error {
 	for _, loop := range loops {
 		fmt.Fprintf(os.Stderr, "serve: starting %s\n", loop.name)
 	}
+	reapOrphanSandboxesBestEffort(ctx)
 	supervise(ctx, loops, restartMin, restartMax, os.Stderr)
 	return nil
+}
+
+var sharedSandboxWatcherRegistry = teb.NewWatcherRegistry()
+
+func reapOrphanSandboxesBestEffort(ctx context.Context) {
+	prov := teb.NewDockerProvider("docker")
+	if !prov.Available(ctx) {
+		return
+	}
+	_, _ = teb.ReapOrphanSandboxes(ctx, "docker", sharedSandboxWatcherRegistry, nil)
 }
 
 const defaultProjectPassTimeout = 10 * time.Minute
@@ -374,6 +386,7 @@ func (c *multiProjectCoordinator) run(ctx context.Context) error {
 }
 
 func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
+	reapOrphanSandboxesBestEffort(ctx)
 	runnable, err := c.listRunnableProjects(ctx)
 	if err != nil {
 		return err
