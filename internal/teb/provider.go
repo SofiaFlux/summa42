@@ -25,13 +25,19 @@ var (
 
 // ExecutionRequest specifies container and sandbox execution parameters.
 type ExecutionRequest struct {
-	Image       string
-	Workspace   string
-	Command     []string
-	Profile     Profile
-	NetworkName string
-	Limits      ResourceLimits
-	Environment map[string]string
+	AttemptID     domain.ID
+	ContainerName string
+	CIDFile       string
+	Role          string
+	Image         string
+	Workspace     string
+	ProxyDir      string
+	Entrypoint    string
+	Command       []string
+	Profile       Profile
+	NetworkName   string
+	Limits        ResourceLimits
+	Environment   map[string]string
 }
 
 // ExecutionResult records the outcome, verified guarantees, and evidence of execution.
@@ -44,6 +50,7 @@ type ExecutionResult struct {
 	Evidence         []string
 	ProviderName     string
 	EvidenceHash     string
+	InspectVerified  bool
 }
 
 // TEBProvider defines the provider-neutral execution boundary contract.

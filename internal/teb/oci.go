@@ -1,36 +1,63 @@
 package teb
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+
+	"github.com/SofiaFlux/summa42/internal/domain"
+)
+
+const (
+	// PlaceholderCredential is the only allowed value for allowlisted credential
+	// environment variable names passed into an OCI agentic sandbox.
+	PlaceholderCredential = "s42-placeholder"
+
+	streamRingBufferBytes = 256 * 1024
+	defaultShmBytes       = 64 << 20
 )
 
 type ResourceLimits struct {
-	PIDs        int
-	MemoryBytes int64
-	CPUs        float64
+	PIDs          int
+	MemoryBytes   int64
+	CPUs          float64
+	TmpfsBytes    int64
+	ShmSizeBytes  int64
+	FileSizeBytes int64
+	NoFile        int64
 }
 
 type OCIRequest struct {
-	Image       string
-	Workspace   string
-	Command     []string
-	Profile     Profile
-	NetworkName string
-	Limits      ResourceLimits
+	AttemptID     domain.ID
+	ContainerName string
+	CIDFile       string
+	Role          string
+	Image         string
+	Workspace     string
+	ProxyDir      string
+	Entrypoint    string
+	Command       []string
+	Profile       Profile
+	NetworkName   string
+	Limits        ResourceLimits
+	Environment   map[string]string
 }
 
 type OCIResult struct {
-	ExitCode int
-	Stdout   string
-	Stderr   string
+	ContainerID     string
+	InspectVerified bool
+	ExitCode        int
+	Stdout          string
+	Stderr          string
 }
 
 type DockerBackend struct {
@@ -41,10 +68,34 @@ func NewDockerBackend(binary string) *DockerBackend {
 	return &DockerBackend{binary: strings.TrimSpace(binary)}
 }
 
+// DockerArgs builds hardened `docker run --rm` arguments for legacy callers.
 func DockerArgs(request OCIRequest) ([]string, error) {
+	flags, err := buildContainerFlags(request, false)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{"run", "--rm"}, flags...), nil
+}
+
+// DockerCreateArgs builds hardened `docker create` arguments (omitting `--rm` so
+// inspect runs before start and explicit `docker rm -f` cleans up afterwards).
+func DockerCreateArgs(request OCIRequest) ([]string, error) {
+	flags, err := buildContainerFlags(request, true)
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{"create"}, flags...), nil
+}
+
+func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) {
 	request.Image = strings.TrimSpace(request.Image)
 	request.Workspace = strings.TrimSpace(request.Workspace)
+	request.ProxyDir = strings.TrimSpace(request.ProxyDir)
 	request.NetworkName = strings.TrimSpace(request.NetworkName)
+	request.ContainerName = strings.TrimSpace(request.ContainerName)
+	request.CIDFile = strings.TrimSpace(request.CIDFile)
+	request.Entrypoint = strings.TrimSpace(request.Entrypoint)
+	request.Role = strings.TrimSpace(request.Role)
 	if request.Image == "" {
 		return nil, errors.New("OCI image is required")
 	}
@@ -57,21 +108,46 @@ func DockerArgs(request OCIRequest) ([]string, error) {
 	if request.Limits.PIDs <= 0 || request.Limits.MemoryBytes <= 0 || request.Limits.CPUs <= 0 {
 		return nil, errors.New("positive PID, memory, and CPU limits are required")
 	}
-	if request.Profile.Guarantees[GuaranteeModelEgressMediated] && request.NetworkName == "" {
-		return nil, errors.New("model-egress-mediated OCI profile requires an isolated network name")
+	if request.Profile.Guarantees[GuaranteeModelEgressMediated] {
+		if request.NetworkName == "" && request.ProxyDir == "" {
+			return nil, errors.New("model-egress-mediated OCI profile requires a proxy socket directory or isolated network name")
+		}
+		if request.ProxyDir != "" && request.NetworkName != "" {
+			return nil, errors.New("OCI proxy socket directory requires --network=none, not an external network name")
+		}
 	}
 	if request.NetworkName != "" && !request.Profile.Guarantees[GuaranteeModelEgressMediated] {
 		return nil, errors.New("OCI network attachment requires a model-egress-mediated profile")
 	}
+	if request.ProxyDir != "" && !request.Profile.Guarantees[GuaranteeNetworkIsolated] {
+		return nil, errors.New("OCI proxy socket mount requires an isolated network profile")
+	}
+	if err := validateEnvironment(request.Environment); err != nil {
+		return nil, err
+	}
+
 	workspace, err := filepath.Abs(request.Workspace)
 	if err != nil {
 		return nil, fmt.Errorf("resolve OCI workspace: %w", err)
 	}
-	if err := validateWorkspace(workspace); err != nil {
+	if err := validateMountSource(workspace, false); err != nil {
 		return nil, err
 	}
+	var proxyDir string
+	if request.ProxyDir != "" {
+		proxyDir, err = filepath.Abs(request.ProxyDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve OCI proxy dir: %w", err)
+		}
+		if err := validateMountSource(proxyDir, true); err != nil {
+			return nil, err
+		}
+	}
 
-	args := []string{"run", "--rm"}
+	var args []string
+	if createMode {
+		args = append(args, "--init", "--pull=never", "--log-driver=none")
+	}
 	if request.Profile.Guarantees[GuaranteeReadOnlyRoot] {
 		args = append(args, "--read-only")
 	}
@@ -88,13 +164,30 @@ func DockerArgs(request OCIRequest) ([]string, error) {
 		args = append(args, "--pids-limit="+strconv.Itoa(request.Limits.PIDs))
 	}
 	if request.Profile.Guarantees[GuaranteeMemoryLimit] {
-		args = append(args, "--memory="+strconv.FormatInt(request.Limits.MemoryBytes, 10))
+		mem := strconv.FormatInt(request.Limits.MemoryBytes, 10)
+		args = append(args, "--memory="+mem, "--memory-swap="+mem)
 	}
 	if request.Profile.Guarantees[GuaranteeCPULimit] {
 		args = append(args, "--cpus="+strconv.FormatFloat(request.Limits.CPUs, 'f', -1, 64))
 	}
+	shmBytes := request.Limits.ShmSizeBytes
+	if shmBytes <= 0 && (createMode || request.Limits.TmpfsBytes > 0) {
+		shmBytes = defaultShmBytes
+	}
+	if shmBytes > 0 {
+		args = append(args, "--shm-size="+strconv.FormatInt(shmBytes, 10))
+	}
+	if request.Limits.FileSizeBytes > 0 {
+		args = append(args, "--ulimit", "fsize="+strconv.FormatInt(request.Limits.FileSizeBytes, 10))
+	}
+	if request.Limits.NoFile > 0 {
+		args = append(args, "--ulimit", "nofile="+strconv.FormatInt(request.Limits.NoFile, 10))
+	}
+	if request.Limits.TmpfsBytes > 0 {
+		args = append(args, "--tmpfs=/tmp:rw,exec,nosuid,nodev,size="+strconv.FormatInt(request.Limits.TmpfsBytes, 10)+",uid=65532,gid=65532")
+	}
 	if request.Profile.Guarantees[GuaranteeNetworkIsolated] {
-		if request.Profile.Guarantees[GuaranteeModelEgressMediated] {
+		if request.NetworkName != "" {
 			args = append(args, "--network="+request.NetworkName)
 		} else {
 			args = append(args, "--network=none")
@@ -106,26 +199,120 @@ func DockerArgs(request OCIRequest) ([]string, error) {
 			"--workdir=/workspace",
 		)
 	}
+	if proxyDir != "" {
+		args = append(args, "--mount=type=bind,src="+proxyDir+",dst=/run/s42-proxy,readonly")
+	}
+	if request.ContainerName != "" {
+		args = append(args, "--name="+request.ContainerName)
+	}
+	if request.CIDFile != "" {
+		args = append(args, "--cidfile="+request.CIDFile)
+	}
+	if request.AttemptID != "" {
+		role := request.Role
+		if role == "" {
+			role = "agent"
+		}
+		args = append(args,
+			"--label=summa42.attempt="+string(request.AttemptID),
+			"--label=summa42.role="+role,
+			"--label=summa42.pid="+strconv.Itoa(os.Getpid()),
+		)
+	}
+	if len(request.Environment) > 0 {
+		keys := make([]string, 0, len(request.Environment))
+		for k := range request.Environment {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			args = append(args, "-e", k+"="+request.Environment[k])
+		}
+	}
+	if request.Entrypoint != "" {
+		args = append(args, "--entrypoint="+request.Entrypoint)
+	}
 	args = append(args, request.Image)
 	args = append(args, request.Command...)
 	return args, nil
 }
 
+// Run executes an OCI container with `create -> inspect -> start -> rm -f`, verifying
+// container configuration before starting and draining stdout/stderr via 256 KiB ring buffers.
 func (b *DockerBackend) Run(ctx context.Context, request OCIRequest) (OCIResult, error) {
 	if b == nil || b.binary == "" {
 		return OCIResult{}, errors.New("Docker backend is not configured")
 	}
-	args, err := DockerArgs(request)
+	if ctx == nil {
+		return OCIResult{}, errors.New("execution context is required")
+	}
+
+	cidFile := strings.TrimSpace(request.CIDFile)
+	if cidFile != "" {
+		if _, err := os.Lstat(cidFile); err == nil {
+			return OCIResult{}, fmt.Errorf("cidfile already exists: %s", cidFile)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return OCIResult{}, fmt.Errorf("stat cidfile: %w", err)
+		}
+	} else {
+		tmpDir, err := os.MkdirTemp("", "s42-cid-")
+		if err != nil {
+			return OCIResult{}, fmt.Errorf("create cid temp dir: %w", err)
+		}
+		defer os.RemoveAll(tmpDir)
+		cidFile = filepath.Join(tmpDir, "container.cid")
+	}
+
+	createReq := request
+	createReq.CIDFile = cidFile
+	args, err := DockerCreateArgs(createReq)
 	if err != nil {
 		return OCIResult{}, err
 	}
-	cmd := exec.CommandContext(ctx, b.binary, args...)
-	cmd.Env = []string{}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err = cmd.Run()
-	result := OCIResult{ExitCode: dockerExitCode(err), Stdout: stdout.String(), Stderr: stderr.String()}
+
+	createCmd := exec.CommandContext(ctx, b.binary, args...)
+	createCmd.Env = minimalDockerEnv()
+	if out, err := createCmd.CombinedOutput(); err != nil {
+		return OCIResult{ExitCode: dockerExitCode(err), Stderr: strings.TrimSpace(string(out))},
+			fmt.Errorf("Docker create failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+
+	rawCID, err := os.ReadFile(cidFile)
+	if err != nil {
+		return OCIResult{}, fmt.Errorf("read cidfile: %w", err)
+	}
+	cid := strings.TrimSpace(string(rawCID))
+	if cid == "" {
+		return OCIResult{}, errors.New("docker create produced empty cidfile")
+	}
+	defer removeContainer(ctx, b.binary, cid)
+
+	inspectCmd := exec.CommandContext(ctx, b.binary, "inspect", cid)
+	inspectCmd.Env = minimalDockerEnv()
+	inspectOut, err := inspectCmd.CombinedOutput()
+	if err != nil {
+		return OCIResult{ContainerID: cid, ExitCode: dockerExitCode(err), Stderr: strings.TrimSpace(string(inspectOut))},
+			fmt.Errorf("Docker inspect failed: %w", err)
+	}
+	if err := verifyContainerInspect(createReq, inspectOut); err != nil {
+		return OCIResult{ContainerID: cid, ExitCode: -1}, err
+	}
+
+	stdoutBuf := newRingBuffer(streamRingBufferBytes)
+	stderrBuf := newRingBuffer(streamRingBufferBytes)
+	startCmd := exec.CommandContext(ctx, b.binary, "start", "-a", cid)
+	startCmd.Env = minimalDockerEnv()
+	startCmd.Stdout = stdoutBuf
+	startCmd.Stderr = stderrBuf
+	err = startCmd.Run()
+
+	result := OCIResult{
+		ContainerID:     cid,
+		InspectVerified: true,
+		ExitCode:        dockerExitCode(err),
+		Stdout:          stdoutBuf.String(),
+		Stderr:          stderrBuf.String(),
+	}
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
@@ -133,6 +320,93 @@ func (b *DockerBackend) Run(ctx context.Context, request OCIRequest) (OCIResult,
 		return result, fmt.Errorf("Docker OCI execution failed: %w", err)
 	}
 	return result, nil
+}
+
+func removeContainer(ctx context.Context, binary, cid string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	rmCmd := exec.CommandContext(cleanupCtx, binary, "rm", "-f", cid)
+	rmCmd.Env = minimalDockerEnv()
+	_ = rmCmd.Run()
+}
+
+func minimalDockerEnv() []string {
+	var env []string
+	for _, key := range []string{"PATH", "HOME", "DOCKER_HOST", "XDG_RUNTIME_DIR"} {
+		if v := os.Getenv(key); v != "" {
+			env = append(env, key+"="+v)
+		}
+	}
+	return env
+}
+
+func validateEnvironment(env map[string]string) error {
+	secretMarkers := []string{"TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL", "COOKIE", "PRIVATE"}
+	for k, v := range env {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+			return fmt.Errorf("invalid container environment key %q", k)
+		}
+		upper := strings.ToUpper(k)
+		isSecretKey := false
+		for _, m := range secretMarkers {
+			if strings.Contains(upper, m) {
+				isSecretKey = true
+				break
+			}
+		}
+		if !isSecretKey {
+			continue
+		}
+		if (k == "ANTHROPIC_AUTH_TOKEN" || k == "OPENAI_API_KEY") && v == PlaceholderCredential {
+			continue
+		}
+		return fmt.Errorf("container environment key %q is forbidden (credentials must stay in the Box proxy)", k)
+	}
+	return nil
+}
+
+// validateMountSource refuses symlinks, container-runtime sockets, and root directories.
+func validateMountSource(mountPath string, allowProxySocket bool) error {
+	if filepath.Dir(mountPath) == mountPath {
+		return errors.New("OCI mount source must not be the filesystem root")
+	}
+	rootInfo, err := os.Lstat(mountPath)
+	if err != nil {
+		return fmt.Errorf("stat OCI mount source %s: %w", mountPath, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("OCI mount source must not be a symlink: %s", mountPath)
+	}
+	var bad string
+	walkErr := filepath.WalkDir(mountPath, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			bad = "symlink: " + path
+			return filepath.SkipAll
+		}
+		name := strings.ToLower(d.Name())
+		if name == "docker.sock" || name == "podman.sock" {
+			bad = "container socket: " + path
+			return filepath.SkipAll
+		}
+		if d.Type()&fs.ModeSocket != 0 || strings.HasSuffix(name, ".sock") {
+			if allowProxySocket && path == filepath.Join(mountPath, "proxy.sock") {
+				return nil
+			}
+			bad = "unexpected socket: " + path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if walkErr != nil && bad == "" {
+		return fmt.Errorf("walk OCI mount source %s: %w", mountPath, walkErr)
+	}
+	if bad != "" {
+		return fmt.Errorf("OCI mount source contains forbidden %s", bad)
+	}
+	return nil
 }
 
 func dockerExitCode(err error) int {
@@ -146,28 +420,38 @@ func dockerExitCode(err error) int {
 	return -1
 }
 
-// validateWorkspace refuses a bind-mount source that would hand the container
-// the host root or a container-runtime socket.
-func validateWorkspace(workspace string) error {
-	if filepath.Dir(workspace) == workspace {
-		return errors.New("OCI workspace must not be the filesystem root")
+type ringBuffer struct {
+	mu   sync.Mutex
+	data []byte
+	cap  int
+}
+
+func newRingBuffer(capacity int) *ringBuffer {
+	return &ringBuffer{cap: capacity}
+}
+
+func (r *ringBuffer) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cap <= 0 || len(p) == 0 {
+		return len(p), nil
 	}
-	var found string
-	_ = filepath.WalkDir(workspace, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
-		}
-		if d.Name() == "docker.sock" {
-			found = path
-			return filepath.SkipAll
-		}
-		return nil
-	})
-	if found != "" {
-		return fmt.Errorf("OCI workspace contains a container socket: %s", found)
+	if len(p) >= r.cap {
+		r.data = append(r.data[:0], p[len(p)-r.cap:]...)
+		return len(p), nil
 	}
-	return nil
+	if len(r.data)+len(p) <= r.cap {
+		r.data = append(r.data, p...)
+		return len(p), nil
+	}
+	overflow := len(r.data) + len(p) - r.cap
+	copy(r.data, r.data[overflow:])
+	r.data = append(r.data[:len(r.data)-overflow], p...)
+	return len(p), nil
+}
+
+func (r *ringBuffer) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return string(r.data)
 }

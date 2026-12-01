@@ -29,6 +29,10 @@ const (
 	HostGitHub       = "github"
 	HostADO          = "ado"
 
+	AgenticOff       = "off"
+	AgenticPreferred = "preferred"
+	AgenticRequired  = "required"
+
 	applyDomain = "summa42.project.apply.v1"
 )
 
@@ -37,19 +41,88 @@ var (
 	ErrManifestMismatch = errors.New("project manifest does not match signed hash on record")
 	ErrManifestInvalid  = errors.New("project manifest is invalid")
 
-	sha256HexPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	sha256HexPattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	imageDigestSuffix = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
 )
+
+// SandboxLimitsSpec declares optional per-Attempt OCI container resource bounds.
+type SandboxLimitsSpec struct {
+	PIDs                int     `json:"pids,omitempty"`
+	MemoryBytes         int64   `json:"memory_bytes,omitempty"`
+	CPUs                float64 `json:"cpus,omitempty"`
+	TmpfsBytes          int64   `json:"tmpfs_bytes,omitempty"`
+	WorkspaceQuotaBytes int64   `json:"workspace_quota_bytes,omitempty"`
+	MaxAttemptWallTime  string  `json:"max_attempt_wall_time,omitempty"`
+}
+
+// EffectiveSandboxLimits holds resolved OCI limits after applying defaults.
+type EffectiveSandboxLimits struct {
+	PIDs                int
+	MemoryBytes         int64
+	CPUs                float64
+	TmpfsBytes          int64
+	WorkspaceQuotaBytes int64
+	WallDuration        time.Duration
+}
 
 // Manifest is the signed declaration in $SUMMA42_HOME/projects/<slug>/project.json.
 type Manifest struct {
-	SchemaVersion    int              `json:"schema_version"`
-	Project          string           `json:"project"`
-	MissionStatement string           `json:"mission_statement,omitempty"`
-	DataClass        string           `json:"data_class"`
-	WorkspaceRoot    string           `json:"workspace_root"`
-	Repositories     []RepositorySpec `json:"repositories"`
-	Models           ModelSetSpec     `json:"models"`
-	Limits           LimitsSpec       `json:"limits"`
+	SchemaVersion    int                `json:"schema_version"`
+	Project          string             `json:"project"`
+	MissionStatement string             `json:"mission_statement,omitempty"`
+	Agentic          string             `json:"agentic,omitempty"`
+	SandboxImage     string             `json:"sandbox_image,omitempty"`
+	SandboxLimits    *SandboxLimitsSpec `json:"sandbox_limits,omitempty"`
+	DataClass        string             `json:"data_class"`
+	WorkspaceRoot    string             `json:"workspace_root"`
+	Repositories     []RepositorySpec   `json:"repositories"`
+	Models           ModelSetSpec       `json:"models"`
+	Limits           LimitsSpec         `json:"limits"`
+}
+
+// EffectiveAgenticMode returns the manifest's agentic policy, defaulting to "off".
+func (m Manifest) EffectiveAgenticMode() string {
+	switch strings.TrimSpace(m.Agentic) {
+	case "":
+		return AgenticOff
+	default:
+		return strings.TrimSpace(m.Agentic)
+	}
+}
+
+// EffectiveSandboxLimits resolves sandbox_limits with safe bounded defaults.
+func (m Manifest) EffectiveSandboxLimits() EffectiveSandboxLimits {
+	out := EffectiveSandboxLimits{
+		PIDs:                256,
+		MemoryBytes:         4 << 30,
+		CPUs:                2.0,
+		TmpfsBytes:          1 << 30,
+		WorkspaceQuotaBytes: 2 << 30,
+		WallDuration:        2 * time.Hour,
+	}
+	if m.SandboxLimits == nil {
+		return out
+	}
+	s := m.SandboxLimits
+	if s.PIDs > 0 {
+		out.PIDs = s.PIDs
+	}
+	if s.MemoryBytes > 0 {
+		out.MemoryBytes = s.MemoryBytes
+	}
+	if s.CPUs > 0 {
+		out.CPUs = s.CPUs
+	}
+	if s.TmpfsBytes > 0 {
+		out.TmpfsBytes = s.TmpfsBytes
+	}
+	if s.WorkspaceQuotaBytes > 0 {
+		out.WorkspaceQuotaBytes = s.WorkspaceQuotaBytes
+	}
+	if d, err := time.ParseDuration(strings.TrimSpace(s.MaxAttemptWallTime)); err == nil && d > 0 {
+		out.WallDuration = d
+	}
+	return out
 }
 
 type RepositorySpec struct {
@@ -190,6 +263,33 @@ func (m *Manifest) validate() error {
 		if strings.TrimSpace(optDur) != "" {
 			if d, err := time.ParseDuration(optDur); err != nil || d <= 0 {
 				return fmt.Errorf("%w: invalid limit duration %q", ErrManifestInvalid, optDur)
+			}
+		}
+	}
+	m.Agentic = strings.TrimSpace(m.Agentic)
+	if m.Agentic == "" {
+		m.Agentic = AgenticOff
+	}
+	switch m.Agentic {
+	case AgenticOff, AgenticPreferred, AgenticRequired:
+	default:
+		return fmt.Errorf("%w: invalid agentic mode %q (want required, preferred, or off)", ErrManifestInvalid, m.Agentic)
+	}
+	m.SandboxImage = strings.TrimSpace(m.SandboxImage)
+	if m.SandboxImage != "" && !imageDigestSuffix.MatchString(m.SandboxImage) {
+		return fmt.Errorf("%w: sandbox_image %q must pin an immutable @sha256:<digest>", ErrManifestInvalid, m.SandboxImage)
+	}
+	if m.Agentic == AgenticRequired && m.SandboxImage == "" {
+		return fmt.Errorf("%w: agentic=required requires sandbox_image", ErrManifestInvalid)
+	}
+	if m.SandboxLimits != nil {
+		sl := m.SandboxLimits
+		if sl.PIDs < 0 || sl.MemoryBytes < 0 || sl.CPUs < 0 || sl.TmpfsBytes < 0 || sl.WorkspaceQuotaBytes < 0 {
+			return fmt.Errorf("%w: sandbox_limits values must be non-negative", ErrManifestInvalid)
+		}
+		if wt := strings.TrimSpace(sl.MaxAttemptWallTime); wt != "" {
+			if d, err := time.ParseDuration(wt); err != nil || d <= 0 {
+				return fmt.Errorf("%w: invalid sandbox_limits.max_attempt_wall_time %q", ErrManifestInvalid, wt)
 			}
 		}
 	}
