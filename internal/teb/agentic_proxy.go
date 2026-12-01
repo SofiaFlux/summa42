@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -56,12 +57,18 @@ type AgenticProxyConfig struct {
 
 // AgenticProxy serves a single Attempt over a private Unix domain socket.
 type AgenticProxy struct {
-	cfg      AgenticProxyConfig
-	fetcher  *mediatedFetcher
-	registry *registryProxy
-	mu       sync.Mutex
-	listener net.Listener
-	server   *http.Server
+	cfg           AgenticProxyConfig
+	fetcher       *mediatedFetcher
+	registry      *registryProxy
+	mu            sync.Mutex
+	listener      net.Listener
+	server        *http.Server
+	probeObserved atomic.Bool
+}
+
+// ProbeObserved reports whether /s42/probe received a GET request over the Unix socket.
+func (p *AgenticProxy) ProbeObserved() bool {
+	return p != nil && p.probeObserved.Load()
 }
 
 var allowedProxyRequestHeaders = map[string]bool{
@@ -188,6 +195,12 @@ func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rawPath, ok := cleanOriginPath(r)
 	if !ok {
 		p.deny(r.Context(), w, r.Host, "malformed or traversal request path", http.StatusForbidden)
+		return
+	}
+	if rawPath == "/s42/probe" && r.Method == http.MethodGet {
+		p.probeObserved.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
 		return
 	}
 	if rawPath == "/s42/fetch" && p.fetcher != nil {

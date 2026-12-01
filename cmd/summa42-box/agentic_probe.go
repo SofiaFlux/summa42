@@ -149,6 +149,10 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 	if !prov.Available(ctx) {
 		return teb.ErrProviderUnavailable
 	}
+	auditReport, err := prov.AuditImage(ctx, image, ws, strings.TrimSpace(*entrypoint))
+	if err != nil {
+		return err
+	}
 	cmdArgs := flags.Args()
 	if len(cmdArgs) == 0 {
 		cmdArgs = []string{"true"}
@@ -173,13 +177,33 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 		return err
 	}
 
+	egress := teb.ModelEgressAssessment{
+		DirectGeneralEgressBlocked:     res.InspectVerified,
+		RequiredModelEndpointsViaProxy: res.InspectVerified && proxy.ProbeObserved(),
+		Evidence:                       append([]string(nil), res.Evidence...),
+	}
+	if proxy.ProbeObserved() {
+		egress.Evidence = append(egress.Evidence, "proxy:/s42/probe:ok")
+	}
+	verifiedLevel, verifyErr := teb.VerifyEnforcedExecution(res, egress)
+
 	return json.NewEncoder(out).Encode(map[string]any{
-		"project":           slug,
-		"attempt_id":        attID,
-		"image":             image,
-		"inspect_verified":  res.InspectVerified,
-		"enforcement_level": res.EnforcementLevel,
-		"exit_code":         res.ExitCode,
-		"evidence":          res.Evidence,
+		"project":             slug,
+		"attempt_id":          attID,
+		"image":               image,
+		"image_audit_passed":  auditReport.Passed,
+		"egress_verified":     egress.Verified(),
+		"inspect_verified":    res.InspectVerified,
+		"enforcement_level":   verifiedLevel,
+		"enforcement_problem": errorString(verifyErr),
+		"exit_code":           res.ExitCode,
+		"evidence":            egress.Evidence,
 	})
+}
+
+func errorString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }

@@ -102,6 +102,11 @@ shift
 echo "$cmd $*" >> "` + dockerLog + `"
 case "$cmd" in
   info) echo "29.1.3" ;;
+  image)
+    cat <<'EOF'
+[{"Id":"sha256:` + digest + `","Config":{"Entrypoint":["/usr/local/bin/s42-entrypoint"],"Volumes":null}}]
+EOF
+    ;;
   create)
     cidfile=""
     for arg in "$@"; do
@@ -111,12 +116,24 @@ case "$cmd" in
     printf 'cid-probe-1\n'
     ;;
   inspect)
-    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//')
-    cat <<EOF
+    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "${proxy_src}" ]; then
+      cat <<EOF
 [{"Id":"cid-probe-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"` + probeWs + `","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
 EOF
+    else
+      cat <<EOF
+[{"Id":"cid-probe-1","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"` + probeWs + `","Destination":"/workspace","RW":true}]}]
+EOF
+    fi
     ;;
-  start) echo "probe-ok" ;;
+  start)
+    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "${proxy_src}" ] && [ -S "${proxy_src}/proxy.sock" ]; then
+      python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
+    fi
+    echo "OK"
+    ;;
   rm) exit 0 ;;
 esac
 `
@@ -146,5 +163,87 @@ esac
 	}
 	if parsed.Project != slug || parsed.Image != "ghcr.io/sofiaflux/sandbox@sha256:"+digest || !parsed.InspectVerified || parsed.EnforcementLevel != "ENFORCED" || parsed.ExitCode != 0 {
 		t.Fatalf("unexpected probe output: %+v", parsed)
+	}
+}
+
+func TestSandboxHasNoRouteButProxy(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	ctx := context.Background()
+	ws := filepath.Join(f.home, "egress-probe-ws")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dockerLog := filepath.Join(f.home, "egress-mock-docker.log")
+	mockDocker := filepath.Join(f.home, "mock-docker-egress")
+	digest := strings.Repeat("e", 64)
+	imageRef := "ghcr.io/sofiaflux/sandbox@sha256:" + digest
+	mockScript := `#!/bin/sh
+set -eu
+cmd="$1"
+shift
+echo "$cmd $*" >> "` + dockerLog + `"
+case "$cmd" in
+  info) echo "29.1.3" ;;
+  image)
+    cat <<'EOF'
+[{"Id":"sha256:` + digest + `","Config":{"Entrypoint":["/usr/local/bin/s42-entrypoint"],"Volumes":null}}]
+EOF
+    ;;
+  create)
+    cidfile=""
+    for arg in "$@"; do
+      case "$arg" in --cidfile=*) cidfile="${arg#--cidfile=}" ;; esac
+    done
+    printf 'cid-egress-1\n' > "$cidfile"
+    printf 'cid-egress-1\n'
+    ;;
+  inspect)
+    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "${proxy_src}" ]; then
+      cat <<EOF
+[{"Id":"cid-egress-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1000000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"` + ws + `","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
+EOF
+    else
+      cat <<EOF
+[{"Id":"cid-egress-1","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"` + ws + `","Destination":"/workspace","RW":true}]}]
+EOF
+    fi
+    ;;
+  start)
+    # In scan stage outputs OK; in probe stage verifies proxy_sock ping via python unix socket!
+    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -S "${proxy_src}/proxy.sock" ]; then
+      python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); print(s.recv(64).decode())'
+    else
+      echo "OK"
+    fi
+    ;;
+  rm) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(mockDocker, []byte(mockScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if err := executeAgenticProbe(ctx, []string{
+		"--image", imageRef,
+		"--workspace", ws,
+		"--docker-binary", mockDocker,
+		"--", "probe",
+	}, &out); err != nil {
+		t.Fatalf("executeAgenticProbe failed: %v", err)
+	}
+
+	var got struct {
+		ImageAuditPassed bool `json:"image_audit_passed"`
+		EgressVerified   bool `json:"egress_verified"`
+		InspectVerified  bool `json:"inspect_verified"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("decode probe JSON %q: %v", out.String(), err)
+	}
+	if !got.ImageAuditPassed || !got.EgressVerified || !got.InspectVerified {
+		t.Fatalf("expected ImageAuditPassed, EgressVerified, and InspectVerified all true, got %+v (%s)", got, out.String())
 	}
 }
