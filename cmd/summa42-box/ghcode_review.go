@@ -81,6 +81,9 @@ func runGHCodeReview(ctx context.Context, args []string) error {
 	adapter = adapter.WithLedger(box.Store, "code-review", strings.TrimSpace(caseID))
 	reviewer := ghtriage.NewCodeReviewer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).WithModelTimeout(adapter.Timeout()).WithReviewer(reviewerIdentity(modelConfig)).WithContainment(box.Containment)
 	reviewer.WithMaxRepairs(maxRepairs)
+	if agCfg, err := projectRepoAgenticConfig(ctx, box, home, source); err == nil && agCfg != nil {
+		reviewer.WithAgentic(*agCfg)
+	}
 	result, err := reviewer.Review(ctx, domain.ID(strings.TrimSpace(caseID)), source)
 	if err != nil {
 		return err

@@ -36,6 +36,7 @@ func executeAgenticCollect(ctx context.Context, args []string, out io.Writer) er
 	allowedPrefixes := flags.String("allowed-prefix", "", "comma-separated allowed directory prefixes")
 	pipelinePaths := flags.String("pipeline-path", "", "comma-separated protected pipeline path patterns")
 	allowExec := flags.Bool("allow-executable-edits", false, "allow 100755 executable mode additions/changes")
+	greenfield := flags.Bool("greenfield", false, "enable greenfield mode refusing only protected/pipeline paths")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -77,6 +78,7 @@ func executeAgenticCollect(ctx context.Context, args []string, out io.Writer) er
 		AllowedPrefixes:      splitCSV(*allowedPrefixes),
 		ExtraPipelinePaths:   splitCSV(*pipelinePaths),
 		AllowExecutableEdits: *allowExec,
+		Greenfield:           *greenfield,
 	})
 	if err != nil {
 		return err
