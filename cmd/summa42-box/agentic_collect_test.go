@@ -116,3 +116,52 @@ esac
 		t.Fatalf("unexpected collect output: %+v", parsed)
 	}
 }
+
+func TestAgenticCollectRejectsManifestPipelinePaths(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	srcRepo := filepath.Join(tmp, "source")
+	if err := os.MkdirAll(srcRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		c := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=Base", "GIT_AUTHOR_EMAIL=b@t", "GIT_COMMITTER_NAME=Base", "GIT_COMMITTER_EMAIL=b@t")
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(srcRepo, "init", "-q")
+	_ = os.WriteFile(filepath.Join(srcRepo, "app.go"), []byte("package main\n"), 0o644)
+	runGit(srcRepo, "add", "app.go")
+	runGit(srcRepo, "commit", "-qm", "base")
+	baseSHA := runGit(srcRepo, "rev-parse", "HEAD")
+
+	agentWs := filepath.Join(tmp, "agent-ws")
+	_, _ = exec.CommandContext(ctx, "git", "clone", "-q", srcRepo, agentWs).CombinedOutput()
+	runGit(agentWs, "checkout", "-q", "--detach", baseSHA)
+	_ = os.MkdirAll(filepath.Join(agentWs, "ops"), 0o755)
+	_ = os.WriteFile(filepath.Join(agentWs, "ops/release.yml"), []byte("steps: []\n"), 0o644)
+	runGit(agentWs, "add", "ops/release.yml")
+	runGit(agentWs, "commit", "-qm", "touch ops pipeline")
+
+	exportDir := filepath.Join(tmp, "export")
+	_ = os.MkdirAll(exportDir, 0o755)
+	runGit(agentWs, "bundle", "create", filepath.Join(exportDir, "candidate.bundle"), baseSHA+"..HEAD")
+
+	var out bytes.Buffer
+	err := executeAgenticCollect(ctx, []string{
+		"--source-repo", srcRepo,
+		"--base-sha", baseSHA,
+		"--export-dir", exportDir,
+		"--work-repo", filepath.Join(tmp, "work"),
+		"--allowed-prefix", "ops/",
+		"--pipeline-path", "ops/release.yml",
+	}, &out)
+	if err == nil || !strings.Contains(err.Error(), "protected pipeline") {
+		t.Fatalf("expected protected pipeline rejection for ops/release.yml, got err=%v", err)
+	}
+}

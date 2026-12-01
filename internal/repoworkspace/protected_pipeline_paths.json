@@ -1,0 +1,15 @@
+{
+  "prefixes": [
+    ".github/",
+    ".circleci/"
+  ],
+  "exact": [
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+    "jenkinsfile"
+  ],
+  "basename_globs": [
+    "azure-pipelines*.yml",
+    "azure-pipelines*.yaml"
+  ]
+}

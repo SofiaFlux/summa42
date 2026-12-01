@@ -20,8 +20,10 @@ import argparse
 import fnmatch
 import json
 import os
+import posixpath
 import subprocess
 import sys
+from pathlib import Path
 
 LABEL = "owner-approved-protected"
 
@@ -36,6 +38,7 @@ PROTECTED_FILES = (
     "Makefile",
     "tests/acceptance/architecture_test.go",
     "internal/ghtriage/climodel/profile.go",
+    "internal/repoworkspace/protected_pipeline_paths.json",
     "AGENTS.md",
     "go.mod",
     "docs/superpowers/plans/2026-11-11-development-plan.md",
@@ -58,6 +61,40 @@ PROTECTED_BASENAMES = (
     "azure-pipelines*.yaml",
 )
 
+_PIPELINE_SPEC_CACHE: dict[str, list[str]] | None = None
+
+
+def _load_pipeline_spec() -> dict[str, list[str]]:
+    global _PIPELINE_SPEC_CACHE
+    if _PIPELINE_SPEC_CACHE is not None:
+        return _PIPELINE_SPEC_CACHE
+    spec_path = Path(__file__).resolve().parent.parent / "internal" / "repoworkspace" / "protected_pipeline_paths.json"
+    if not spec_path.is_file():
+        return {"prefixes": [], "exact": [], "basename_globs": []}
+    _PIPELINE_SPEC_CACHE = json.loads(spec_path.read_text(encoding="utf-8"))
+    return _PIPELINE_SPEC_CACHE
+
+
+def is_protected_pipeline_path(path: str) -> bool:
+    """Match a path against the shared Go/CI protected_pipeline_paths.json rules."""
+    cleaned = posixpath.normpath(path.replace("\\", "/").lstrip("/")).lstrip("/").lower()
+    if not cleaned or cleaned == ".":
+        return False
+    base = posixpath.basename(cleaned)
+    spec = _load_pipeline_spec()
+    for prefix in spec.get("prefixes", []):
+        norm_prefix = prefix.lstrip("/").lower()
+        if norm_prefix and cleaned.startswith(norm_prefix):
+            return True
+    for exact in spec.get("exact", []):
+        norm_exact = exact.lstrip("/").lower()
+        if norm_exact and (cleaned == norm_exact or base == norm_exact):
+            return True
+    for glob in spec.get("basename_globs", []):
+        if fnmatch.fnmatchcase(base, glob.lower()):
+            return True
+    return False
+
 
 def is_protected(path: str) -> bool:
     """Report whether a repository-relative path is protected."""
@@ -66,7 +103,9 @@ def is_protected(path: str) -> bool:
     if any(path.startswith(directory) for directory in PROTECTED_DIRECTORIES):
         return True
     basename = path.rsplit("/", 1)[-1].lower()
-    return any(fnmatch.fnmatchcase(basename, pattern) for pattern in PROTECTED_BASENAMES)
+    if any(fnmatch.fnmatchcase(basename, pattern) for pattern in PROTECTED_BASENAMES):
+        return True
+    return is_protected_pipeline_path(path)
 
 
 def codeowners_patterns() -> list[str]:

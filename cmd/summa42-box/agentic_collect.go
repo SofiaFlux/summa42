@@ -34,6 +34,7 @@ func executeAgenticCollect(ctx context.Context, args []string, out io.Writer) er
 	attemptID := flags.String("attempt-id", "", "Attempt ID label for Step-2 export container")
 	allowedPaths := flags.String("allowed-path", "", "comma-separated allowed file paths")
 	allowedPrefixes := flags.String("allowed-prefix", "", "comma-separated allowed directory prefixes")
+	pipelinePaths := flags.String("pipeline-path", "", "comma-separated protected pipeline path patterns")
 	allowExec := flags.Bool("allow-executable-edits", false, "allow 100755 executable mode additions/changes")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -74,6 +75,7 @@ func executeAgenticCollect(ctx context.Context, args []string, out io.Writer) er
 		WorkRepoDir:          strings.TrimSpace(*workRepo),
 		AllowedPaths:         splitCSV(*allowedPaths),
 		AllowedPrefixes:      splitCSV(*allowedPrefixes),
+		ExtraPipelinePaths:   splitCSV(*pipelinePaths),
 		AllowExecutableEdits: *allowExec,
 	})
 	if err != nil {

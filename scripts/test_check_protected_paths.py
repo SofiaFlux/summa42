@@ -229,6 +229,20 @@ class ProtectedListTests(unittest.TestCase):
             patterns.add(pattern)
         self.assertEqual(patterns, set(gate.codeowners_patterns()))
 
+    def test_shared_protected_pipeline_json_is_loaded_and_protected(self):
+        shared_json = REPO_ROOT / "internal" / "repoworkspace" / "protected_pipeline_paths.json"
+        self.assertTrue(shared_json.is_file(), f"missing {shared_json}")
+        self.assertTrue(gate.is_protected("internal/repoworkspace/protected_pipeline_paths.json"))
+        for path in (
+            ".github/actions/my-action/action.yml",
+            ".github/dependabot.yml",
+            ".gitlab-ci.yml",
+            "Jenkinsfile",
+            ".circleci/config.yml",
+            "azure-pipelines.yml",
+        ):
+            self.assertTrue(gate.is_protected(path), path)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,7 @@
 /Makefile @SofiaFlux
 /tests/acceptance/architecture_test.go @SofiaFlux
 /internal/ghtriage/climodel/profile.go @SofiaFlux
+/internal/repoworkspace/protected_pipeline_paths.json @SofiaFlux
 /AGENTS.md @SofiaFlux
 /go.mod @SofiaFlux
 /docs/superpowers/plans/2026-11-11-development-plan.md @SofiaFlux
