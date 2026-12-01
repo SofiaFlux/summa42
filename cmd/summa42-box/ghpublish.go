@@ -55,6 +55,10 @@ func runGHPublish(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	pushBranch, err := ghpublish.NewPushBranchProvider(cfgProvider)
+	if err != nil {
+		return err
+	}
 	pr, err := ghpublish.NewPRProvider(cfgProvider)
 	if err != nil {
 		return err
@@ -72,7 +76,7 @@ func runGHPublish(ctx context.Context, args []string) error {
 		return err
 	}
 	// Explicit provider composition; no model, executor, feedback or worker is run.
-	box, err := summa42runtime.Open(ctx, summa42runtime.Config{StatePath: cfg.DatabasePath, EvidencePath: cfg.EvidencePath, CollectiveID: cfg.CollectiveID, OwnerPrincipalID: cfg.OwnerPrincipalID, PolicyEngine: material.policyEngine, OperationProviders: []operations.Provider{branch, pr}})
+	box, err := summa42runtime.Open(ctx, summa42runtime.Config{StatePath: cfg.DatabasePath, EvidencePath: cfg.EvidencePath, CollectiveID: cfg.CollectiveID, OwnerPrincipalID: cfg.OwnerPrincipalID, PolicyEngine: material.policyEngine, OperationProviders: []operations.Provider{branch, pushBranch, pr}})
 	if err != nil {
 		return err
 	}

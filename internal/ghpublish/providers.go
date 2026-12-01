@@ -23,6 +23,7 @@ import (
 )
 
 const BranchProviderName = "github-candidate-branch"
+const PushBranchProviderName = "github-candidate-branch-push"
 const PRProviderName = "github-candidate-pr"
 
 type CredentialSource interface {
@@ -39,6 +40,19 @@ type BranchIntent struct {
 }
 
 func (BranchIntent) DescriptorType() string { return "github.candidate.branch.v1" }
+
+type PushIntent struct {
+	Repository       string                  `json:"repository"`
+	BaseBranch       string                  `json:"base_branch"`
+	HeadBranch       string                  `json:"head_branch"`
+	WorkRepoDir      string                  `json:"work_repo_dir"`
+	RemoteURL        string                  `json:"remote_url,omitempty"`
+	Candidate        repoworkspace.Candidate `json:"candidate"`
+	ChangedPathCount int                     `json:"changed_path_count"`
+	TotalDiffBytes   int                     `json:"total_diff_bytes"`
+}
+
+func (PushIntent) DescriptorType() string { return "github.candidate.push.v1" }
 
 type PRIntent struct{ Repository, BaseBranch, HeadBranch, BaseSHA, HeadSHA, Title, Body, Marker string }
 
@@ -300,6 +314,113 @@ func (p *BranchProvider) LookupOutcome(ctx context.Context, r operations.Provide
 	// branch has moved since: the candidate commit's parent is the reviewed base.
 	head, _, e := p.c.ref(ctx, v.HeadBranch)
 	if e != nil || head != v.Export.Candidate.CandidateSHA {
+		return unknown(), nil
+	}
+	return operations.ProviderOutcome{State: domain.OperationConfirmedEffect, ProviderReference: "https://github.com/" + v.Repository + "/tree/" + v.HeadBranch, ActualCost: 3}, nil
+}
+
+// PushBranchProvider publishes reviewed Candidates via trusted Box-side git push
+// instead of per-file GitHub REST blob calls (M1A-T5-a).
+type PushBranchProvider struct{ c *client }
+
+func NewPushBranchProvider(c Config) (*PushBranchProvider, error) {
+	x, e := newClient(c)
+	return &PushBranchProvider{x}, e
+}
+func (*PushBranchProvider) Name() string       { return PushBranchProviderName }
+func (*PushBranchProvider) Capability() string { return "github.repo.publish" }
+func (*PushBranchProvider) EnforcementLevel() domain.EnforcementLevel {
+	return domain.EnforcementEnforced
+}
+func (*PushBranchProvider) AdapterVersion() string                   { return "1" }
+func (*PushBranchProvider) AdapterVersionSemanticallyRelevant() bool { return true }
+func (*PushBranchProvider) SettleWindow() time.Duration              { return settleWindow }
+func (*PushBranchProvider) MinimumRisk() string                      { return "MEDIUM" }
+
+func (p *PushBranchProvider) validate(v PushIntent) error {
+	if v.Repository != p.c.repo || !validRef(v.BaseBranch) || !managedHead.MatchString(v.HeadBranch) || v.BaseBranch == v.HeadBranch {
+		return errors.New("invalid push branch publication intent")
+	}
+	if !repoworkspace.FullCommit(v.Candidate.BaseSHA) || !repoworkspace.FullCommit(v.Candidate.CandidateSHA) || len(v.Candidate.ChangedPaths) == 0 || v.WorkRepoDir == "" {
+		return errors.New("invalid push candidate binding")
+	}
+	return nil
+}
+
+func (p *PushBranchProvider) CanonicalIntent(d operations.IntentDescriptor) ([]byte, error) {
+	v, ok := d.(PushIntent)
+	if !ok {
+		return nil, errors.New("push branch descriptor required")
+	}
+	if err := p.validate(v); err != nil {
+		return nil, err
+	}
+	return json.Marshal(v)
+}
+
+func (p *PushBranchProvider) CostProfile(d operations.IntentDescriptor) (operations.CostProfile, error) {
+	_, e := p.CanonicalIntent(d)
+	return operations.CostProfile{MaxExposure: 3, Enforceability: resources.Enforceability{CostControl: resources.CostTechnicallyCapped, RequireHardCap: true, Source: "bounded Git push publication"}}, e
+}
+
+func (p *PushBranchProvider) Dispatch(ctx context.Context, r operations.ProviderDispatchRequest) (operations.ProviderOutcome, error) {
+	var v PushIntent
+	if e := decode(r.CanonicalIntent, &v); e != nil {
+		return unknown(), e
+	}
+	if e := p.validate(v); e != nil {
+		return unknown(), e
+	}
+	base, _, e := p.c.ref(ctx, v.BaseBranch)
+	if e != nil {
+		return unknown(), e
+	}
+	if base != v.Candidate.BaseSHA {
+		return noEffect(), nil
+	}
+	head, status, e := p.c.ref(ctx, v.HeadBranch)
+	if e == nil {
+		if head == v.Candidate.CandidateSHA {
+			return p.LookupOutcome(ctx, r)
+		}
+		return noEffect(), nil
+	}
+	if status != 404 {
+		return unknown(), e
+	}
+	token, e := p.c.credentials.Token(ctx)
+	if e != nil {
+		return unknown(), errors.New("GitHub credential unavailable")
+	}
+	remoteURL := strings.TrimSpace(v.RemoteURL)
+	if remoteURL == "" {
+		remoteURL = "https://github.com/" + p.c.repo + ".git"
+	}
+	if e := repoworkspace.PushCandidateBranch(ctx, repoworkspace.PushBranchOptions{
+		WorkRepoDir: v.WorkRepoDir,
+		Candidate:   v.Candidate,
+		RemoteURL:   remoteURL,
+		HeadBranch:  v.HeadBranch,
+		Token:       token,
+	}); e != nil {
+		if errors.Is(e, repoworkspace.ErrBranchConflict) {
+			return noEffect(), nil
+		}
+		return unknown(), e
+	}
+	return p.LookupOutcome(ctx, r)
+}
+
+func (p *PushBranchProvider) LookupOutcome(ctx context.Context, r operations.ProviderDispatchRequest) (operations.ProviderOutcome, error) {
+	var v PushIntent
+	if e := decode(r.CanonicalIntent, &v); e != nil {
+		return unknown(), e
+	}
+	if e := p.validate(v); e != nil {
+		return unknown(), e
+	}
+	head, _, e := p.c.ref(ctx, v.HeadBranch)
+	if e != nil || head != v.Candidate.CandidateSHA {
 		return unknown(), nil
 	}
 	return operations.ProviderOutcome{State: domain.OperationConfirmedEffect, ProviderReference: "https://github.com/" + v.Repository + "/tree/" + v.HeadBranch, ActualCost: 3}, nil

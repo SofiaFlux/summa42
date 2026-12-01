@@ -210,15 +210,37 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 	if err = observe(); err != nil {
 		return PublicationResult{}, err
 	}
-	exported, err := repoworkspace.ExportCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate)
-	if err != nil {
-		return PublicationResult{}, err
-	}
 	workHash := sha256.Sum256([]byte(c.CurrentWorkID))
 	head := fmt.Sprintf("summa42/issue-%d-%s", input.Snapshot.Issue, hex.EncodeToString(workHash[:8]))
+	var branchProvider string
+	var branchDesc operations.IntentDescriptor
+	var branchRaw any
+	exported, expErr := repoworkspace.ExportCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate)
+	if expErr == nil {
+		branch := ghpublish.BranchIntent{Repository: input.Plan.Repository, BaseBranch: baseBranch, HeadBranch: head, Export: exported}
+		branchProvider = ghpublish.BranchProviderName
+		branchDesc = branch
+		branchRaw = branch
+	} else {
+		// Candidate exceeds 64 files / 256 KiB per-file API limits: verify git integrity
+		// and publish via Box-trusted git push instead (M1A-T5-a).
+		if vErr := repoworkspace.VerifyCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate); vErr != nil {
+			return PublicationResult{}, errors.Join(expErr, vErr)
+		}
+		pushIntent := ghpublish.PushIntent{
+			Repository:       input.Plan.Repository,
+			BaseBranch:       baseBranch,
+			HeadBranch:       head,
+			WorkRepoDir:      impl.Record.Workspace,
+			Candidate:        impl.Record.Candidate,
+			ChangedPathCount: len(impl.Record.ChangedPaths),
+		}
+		branchProvider = ghpublish.PushBranchProviderName
+		branchDesc = pushIntent
+		branchRaw = pushIntent
+	}
 	markerHash := sha256.Sum256([]byte(string(c.CurrentWorkID) + ":" + impl.Record.CandidateSHA))
 	marker := "summa42:publication:" + hex.EncodeToString(markerHash[:])
-	branch := ghpublish.BranchIntent{Repository: input.Plan.Repository, BaseBranch: baseBranch, HeadBranch: head, Export: exported}
 	pr := ghpublish.PRIntent{Repository: input.Plan.Repository, BaseBranch: baseBranch, HeadBranch: head, BaseSHA: impl.Record.BaseSHA, HeadSHA: impl.Record.CandidateSHA, Title: fmt.Sprintf("Summa42: issue #%d", input.Snapshot.Issue), Body: fmt.Sprintf("Reviewed candidate for issue #%d.\n\nImplementation evidence: %s\nIndependent review evidence: %s\nCandidate: %s\n\n<!-- %s -->", input.Snapshot.Issue, impl.EvidenceID, reviewID, impl.Record.CandidateSHA, marker), Marker: marker}
 	chainGuard := (&CodeReviewer{cases: p.cases}).guard(c, implTask, triage, planReviewTask, reviewTask, implTask)
 	guard := func(ctx context.Context, tx *sql.Tx) error {
@@ -237,9 +259,9 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 	expected := PublicationRecord{Schema: PublicationVersion, CaseID: c.ID, WorkID: c.CurrentWorkID, ImplementationEvidenceID: impl.EvidenceID, ReviewEvidenceID: reviewID, Repository: input.Plan.Repository, BaseBranch: baseBranch, HeadBranch: head, Candidate: impl.Record.Candidate}
 	payload, _ := json.Marshal(struct {
 		Record PublicationRecord
-		Branch ghpublish.BranchIntent
+		Branch any
 		PR     ghpublish.PRIntent
-	}{expected, branch, pr})
+	}{expected, branchRaw, pr})
 	request := execution.TaskRequest{Purpose: implTask.Purpose, TaskClass: KindPublication, Objective: "Publish reviewed candidate " + impl.Record.CandidateSHA + " as a draft PR", PayloadJSON: payload, IdempotencyKey: "publication:" + string(c.CurrentWorkID), AcceptanceCriteria: []string{"Exact candidate branch and draft PR require independent CI verification"}, RequiredCapabilities: publicationCapabilities, AuthorityCeiling: publicationCapabilities, RequiredEnforcement: domain.EnforcementEnforced, ResourceEnvelopeID: implTask.ResourceEnvelopeID}
 	task, err := p.exec.CreateTaskWithGuard(ctx, request, guard)
 	if err != nil {
@@ -275,7 +297,7 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 			id                        domain.ID
 			provider, slot, reference string
 			intent                    any
-		}{{receipt.BranchOperationID, ghpublish.BranchProviderName, "candidate-branch", receipt.BranchReference, branch}, {receipt.PROperationID, ghpublish.PRProviderName, "candidate-pr", receipt.PRReference, pr}} {
+		}{{receipt.BranchOperationID, branchProvider, "candidate-branch", receipt.BranchReference, branchRaw}, {receipt.PROperationID, ghpublish.PRProviderName, "candidate-pr", receipt.PRReference, pr}} {
 			var state domain.OperationState
 			var taskID domain.ID
 			var provider, slot, reference, canonical string
@@ -348,7 +370,7 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
                   WHERE o.task_id=? AND o.attempt_id=? AND o.state='PREPARED' AND a.state IN ('PENDING','APPROVED')
                     AND ((s.trusted_slot_key='candidate-branch' AND o.provider=?) OR (s.trusted_slot_key='candidate-pr' AND o.provider=?))
                     AND NOT EXISTS (SELECT 1 FROM external_operations x WHERE x.task_id=o.task_id AND x.state IN ('DISPATCHED','OUTCOME_UNKNOWN'))
-                )`, task.ID, task.CurrentAttemptID, ghpublish.BranchProviderName, ghpublish.PRProviderName).Scan(&resumable)
+                )`, task.ID, task.CurrentAttemptID, branchProvider, ghpublish.PRProviderName).Scan(&resumable)
 			}
 			if _, err = p.exec.CreateTaskWithGuard(ctx, request, resumeGuard); err != nil {
 				return PublicationResult{}, err
@@ -379,7 +401,7 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 		for n, v := range []struct {
 			provider, slot string
 			intent         operations.IntentDescriptor
-		}{{ghpublish.BranchProviderName, "candidate-branch", branch}, {ghpublish.PRProviderName, "candidate-pr", pr}} {
+		}{{branchProvider, "candidate-branch", branchDesc}, {ghpublish.PRProviderName, "candidate-pr", pr}} {
 			if err = observe(); err != nil {
 				return PublicationResult{}, err
 			}

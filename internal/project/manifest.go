@@ -161,6 +161,9 @@ type SandboxSpec struct {
 	FetchAllowlist    []string              `json:"fetch_allowlist,omitempty"`
 	RegistryAllowlist RegistryAllowlistSpec `json:"registry_allowlist,omitempty"`
 	Greenfield        bool                  `json:"greenfield,omitempty"`
+	PublishMode       string                `json:"publish_mode,omitempty"`
+	MaxChangedPaths   int                   `json:"max_changed_paths,omitempty"`
+	MaxDiffBytes      int                   `json:"max_diff_bytes,omitempty"`
 }
 
 type RegistryAllowlistSpec struct {
@@ -349,6 +352,12 @@ func (r *RepositorySpec) validate(projectClass string) error {
 	cls := r.EffectiveDataClass(projectClass)
 	if cls != DataClassPublic && cls != DataClassPrivate {
 		return fmt.Errorf("%w: repository %q invalid data_class %q", ErrManifestInvalid, r.ID, cls)
+	}
+	if mode := strings.TrimSpace(r.Sandbox.PublishMode); mode != "" && mode != "api" && mode != "git_push" && mode != "auto" {
+		return fmt.Errorf("%w: repository %q invalid sandbox.publish_mode %q", ErrManifestInvalid, r.ID, mode)
+	}
+	if r.Sandbox.MaxChangedPaths < 0 || r.Sandbox.MaxDiffBytes < 0 {
+		return fmt.Errorf("%w: repository %q sandbox max_changed_paths and max_diff_bytes must be non-negative", ErrManifestInvalid, r.ID)
 	}
 	if projectClass == DataClassPrivate && cls == DataClassPublic {
 		return fmt.Errorf("%w: repository %q cannot downgrade private project data_class to public", ErrManifestInvalid, r.ID)
