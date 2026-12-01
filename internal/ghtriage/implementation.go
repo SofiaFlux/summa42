@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/attention"
 	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
@@ -96,17 +97,20 @@ type ImplementationRecord struct {
 	AllPassed bool                          `json:"all_passed"`
 }
 type ImplementationResult struct {
-	Busy       bool                  `json:"busy"`
-	Reused     bool                  `json:"reused"`
-	EvidenceID domain.ID             `json:"evidence_id,omitempty"`
-	Record     *ImplementationRecord `json:"record,omitempty"`
+	Busy              bool                  `json:"busy"`
+	Reused            bool                  `json:"reused"`
+	Held              bool                  `json:"held,omitempty"`
+	EvidenceID        domain.ID             `json:"evidence_id,omitempty"`
+	DependencyPackets []domain.ID           `json:"dependency_packets,omitempty"`
+	Record            *ImplementationRecord `json:"record,omitempty"`
 }
 type Implementer struct {
-	cases    *workflowcase.Service
-	exec     *execution.Service
-	verify   *verification.Service
-	evidence *evidence.Store
-	model    ImplementationModel
+	cases     *workflowcase.Service
+	exec      *execution.Service
+	verify    *verification.Service
+	evidence  *evidence.Store
+	attention *attention.Service
+	model     ImplementationModel
 	// validator runs the validation commands as the model user; without it
 	// Prepare refuses to run (model-written code never runs as the Box user).
 	validator *repoworkspace.Validator
@@ -116,6 +120,12 @@ type Implementer struct {
 	maxRepairTurns int
 	// agentic optionally runs implementation inside an ENFORCED OCI sandbox.
 	agentic *AgenticConfig
+}
+
+// WithAttention attaches the Owner attention service for new dependency gates.
+func (i *Implementer) WithAttention(a *attention.Service) *Implementer {
+	i.attention = a
+	return i
 }
 
 // WithMaxRepairTurns configures the number of repair attempts after validation failures.

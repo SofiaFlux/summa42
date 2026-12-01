@@ -105,7 +105,7 @@ func runGHImplement(ctx context.Context, args []string) error {
 	}
 	adapter = adapter.WithLedger(box.Store, "implement", strings.TrimSpace(caseID))
 	impl := ghtriage.NewImplementer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).
-		WithModelTimeout(adapter.Timeout()).WithValidator(validator)
+		WithModelTimeout(adapter.Timeout()).WithValidator(validator).WithAttention(box.Attention)
 	if agCfg, err := projectAgenticImplementConfig(ctx, box, home, source, modelConfig); err != nil {
 		return err
 	} else if agCfg != nil {
@@ -142,6 +142,11 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 		for _, r := range m.Repositories {
 			if abs, _ := filepath.Abs(r.LocalPath); abs == srcAbs && m.EffectiveAgenticMode() != project.AgenticOff {
 				lim := m.EffectiveSandboxLimits()
+				sink := box.ProxyUsageSink()
+				var evRec teb.FetchEvidenceRecorder
+				if rec, ok := sink.(teb.FetchEvidenceRecorder); ok {
+					evRec = rec
+				}
 				cfg := &ghtriage.AgenticConfig{
 					Mode:                 m.EffectiveAgenticMode(),
 					DockerBinary:         "docker",
@@ -160,8 +165,13 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 					},
 					WallTime:           lim.WallDuration,
 					CheckpointInterval: 2 * time.Minute,
-					UsageSink:          box.ProxyUsageSink(),
-					WatchRegistry:      sharedSandboxWatcherRegistry,
+					Fetch: &teb.MediatedFetchConfig{
+						DataClass:        string(m.DataClass),
+						Allowlist:        append([]string(nil), r.Sandbox.FetchAllowlist...),
+						EvidenceRecorder: evRec,
+					},
+					UsageSink:     sink,
+					WatchRegistry: sharedSandboxWatcherRegistry,
 				}
 				if profName := strings.TrimSpace(mc.Profile); profName != "" {
 					prof, pErr := climodel.FindProfile(profName, mc.ProfileDir)
