@@ -1,0 +1,117 @@
+package teb
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/SofiaFlux/summa42/internal/domain"
+)
+
+// BundleExportRequest configures an offline Step-2 container that exports BaseSHA..HEAD
+// from a read-only /workspace into /out/candidate.bundle without executing repo hooks.
+type BundleExportRequest struct {
+	AttemptID   domain.ID
+	Sequence    int
+	Image       string
+	Workspace   string
+	ExportDir   string
+	CIDFile     string
+	BaseSHA     string
+	MemoryBytes int64
+	CPUs        float64
+}
+
+// BundleExportResult describes whether the container wrote /out/candidate.bundle.
+type BundleExportResult struct {
+	Created         bool
+	BundlePath      string
+	InspectVerified bool
+	Stdout          string
+}
+
+const bundleExportScript = `set -eu
+umask 022
+base="$1"
+if ! git -C /workspace -c core.hooksPath=/dev/null -c safe.directory=/workspace rev-parse --verify HEAD >/dev/null 2>&1; then
+  echo "NO_CHANGE"
+  exit 0
+fi
+if ! git -C /workspace -c core.hooksPath=/dev/null -c safe.directory=/workspace merge-base --is-ancestor "$base" HEAD >/dev/null 2>&1; then
+  echo "NO_CHANGE"
+  exit 0
+fi
+if git -C /workspace -c core.hooksPath=/dev/null -c safe.directory=/workspace diff-tree --quiet "$base" HEAD; then
+  echo "NO_CHANGE"
+  exit 0
+fi
+git -C /workspace -c core.hooksPath=/dev/null -c safe.directory=/workspace bundle create /out/candidate.bundle "${base}..HEAD"
+echo "EXPORTED"`
+
+// ExportWorkspaceBundle launches an offline read-only-workspace Step-2 container
+// to produce candidate.bundle inside req.ExportDir.
+func (p *DockerProvider) ExportWorkspaceBundle(ctx context.Context, req BundleExportRequest) (BundleExportResult, error) {
+	if p == nil || p.backend == nil || p.backend.binary == "" {
+		return BundleExportResult{}, ErrProviderUnavailable
+	}
+	req.Image = strings.TrimSpace(req.Image)
+	req.Workspace = strings.TrimSpace(req.Workspace)
+	req.ExportDir = strings.TrimSpace(req.ExportDir)
+	req.BaseSHA = strings.TrimSpace(req.BaseSHA)
+	if req.Image == "" || req.Workspace == "" || req.ExportDir == "" || req.BaseSHA == "" {
+		return BundleExportResult{}, errors.New("image, workspace, export_dir, and base_sha are required for bundle export")
+	}
+	mem := req.MemoryBytes
+	if mem <= 0 {
+		mem = 256 << 20
+	}
+	cpus := req.CPUs
+	if cpus <= 0 {
+		cpus = 0.5
+	}
+	name := ""
+	if req.AttemptID != "" {
+		name = fmt.Sprintf("s42-export-%s-%d", req.AttemptID, req.Sequence)
+	}
+
+	ociRes, err := p.backend.Run(ctx, OCIRequest{
+		AttemptID:         req.AttemptID,
+		ContainerName:     name,
+		CIDFile:           req.CIDFile,
+		Role:              "export",
+		Image:             req.Image,
+		Workspace:         req.Workspace,
+		WorkspaceReadOnly: true,
+		ExportDir:         req.ExportDir,
+		Entrypoint:        "/bin/sh",
+		Command:           []string{"-c", bundleExportScript, "s42-export", req.BaseSHA},
+		Profile:           EnforcedOfflineProfile(),
+		Limits: ResourceLimits{
+			PIDs:        64,
+			MemoryBytes: mem,
+			CPUs:        cpus,
+			TmpfsBytes:  64 << 20,
+		},
+		Environment: map[string]string{
+			"GIT_CONFIG_NOSYSTEM":    "1",
+			"GIT_CONFIG_GLOBAL":      "/dev/null",
+			"GIT_NO_REPLACE_OBJECTS": "1",
+		},
+	})
+	if err != nil {
+		return BundleExportResult{InspectVerified: ociRes.InspectVerified, Stdout: ociRes.Stdout}, err
+	}
+	bundlePath := filepath.Join(req.ExportDir, "candidate.bundle")
+	if _, statErr := os.Lstat(bundlePath); errors.Is(statErr, os.ErrNotExist) {
+		return BundleExportResult{Created: false, InspectVerified: ociRes.InspectVerified, Stdout: ociRes.Stdout}, nil
+	}
+	return BundleExportResult{
+		Created:         true,
+		BundlePath:      bundlePath,
+		InspectVerified: ociRes.InspectVerified,
+		Stdout:          ociRes.Stdout,
+	}, nil
+}

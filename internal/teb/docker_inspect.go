@@ -113,8 +113,15 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	}
 	if req.Limits.TmpfsBytes > 0 {
 		tmpOpts, ok := hc.Tmpfs["/tmp"]
-		if !ok || !strings.Contains(tmpOpts, "nosuid") || !strings.Contains(tmpOpts, "nodev") || !strings.Contains(tmpOpts, "exec") {
-			return fmt.Errorf("%w: /tmp tmpfs=%q missing required exec,nosuid,nodev options", ErrBypassDetected, tmpOpts)
+		if !ok || !strings.Contains(tmpOpts, "nosuid") || !strings.Contains(tmpOpts, "nodev") {
+			return fmt.Errorf("%w: /tmp tmpfs=%q missing required nosuid,nodev options", ErrBypassDetected, tmpOpts)
+		}
+		hasExec := containsTmpfsOpt(tmpOpts, "exec")
+		if req.ExportDir != "" && hasExec {
+			return fmt.Errorf("%w: export /tmp tmpfs=%q must not have exec", ErrBypassDetected, tmpOpts)
+		}
+		if req.ExportDir == "" && !hasExec {
+			return fmt.Errorf("%w: agent /tmp tmpfs=%q missing required exec option", ErrBypassDetected, tmpOpts)
 		}
 	}
 	if req.Entrypoint != "" {
@@ -134,23 +141,34 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 		return fmt.Errorf("%w: %v", ErrBypassDetected, err)
 	}
 
-	// Verify exact mounts: /workspace rw + optional /run/s42-proxy ro; no unexpected mounts.
+	// Verify exact mounts: /workspace (rw or ro), optional /out (rw), optional /run/s42-proxy (ro).
 	wsAbs, _ := filepath.Abs(strings.TrimSpace(req.Workspace))
+	var exportAbs string
+	if strings.TrimSpace(req.ExportDir) != "" {
+		exportAbs, _ = filepath.Abs(strings.TrimSpace(req.ExportDir))
+	}
 	var proxyAbs string
 	if strings.TrimSpace(req.ProxyDir) != "" {
 		proxyAbs, _ = filepath.Abs(strings.TrimSpace(req.ProxyDir))
 	}
 	sawWS := false
+	sawOut := false
 	sawProxy := false
 	for _, m := range c.Mounts {
 		switch m.Destination {
 		case "/workspace":
-			if !m.RW || m.Source != wsAbs {
-				return fmt.Errorf("%w: /workspace mount=%+v want src=%s rw=true", ErrBypassDetected, m, wsAbs)
+			wantRW := !req.WorkspaceReadOnly
+			if m.RW != wantRW || m.Source != wsAbs {
+				return fmt.Errorf("%w: /workspace mount=%+v want src=%s rw=%v", ErrBypassDetected, m, wsAbs, wantRW)
 			}
 			sawWS = true
+		case "/out":
+			if exportAbs == "" || !m.RW || m.Source != exportAbs {
+				return fmt.Errorf("%w: /out mount=%+v want src=%s rw=true", ErrBypassDetected, m, exportAbs)
+			}
+			sawOut = true
 		case "/run/s42-proxy":
-			if proxyAbs == "" || m.RW || m.Source != proxyAbs {
+			if proxyAbs == "" || exportAbs != "" || m.RW || m.Source != proxyAbs {
 				return fmt.Errorf("%w: /run/s42-proxy mount=%+v want src=%s rw=false", ErrBypassDetected, m, proxyAbs)
 			}
 			sawProxy = true
@@ -161,10 +179,22 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	if req.Profile.Guarantees[GuaranteeWorkspaceOnlyWrite] && !sawWS {
 		return fmt.Errorf("%w: missing /workspace mount", ErrBypassDetected)
 	}
+	if exportAbs != "" && !sawOut {
+		return fmt.Errorf("%w: missing /out mount", ErrBypassDetected)
+	}
 	if proxyAbs != "" && !sawProxy {
 		return fmt.Errorf("%w: missing /run/s42-proxy mount", ErrBypassDetected)
 	}
 	return nil
+}
+
+func containsTmpfsOpt(opts, target string) bool {
+	for _, part := range strings.Split(opts, ",") {
+		if strings.TrimSpace(part) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func hasSecurityOpt(opts []string, target string) bool {
