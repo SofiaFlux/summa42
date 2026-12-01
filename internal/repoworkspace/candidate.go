@@ -291,3 +291,23 @@ func ResetCheckout(ctx context.Context, dir, commit string) error {
 	}
 	return cleanCheckout(ctx, dir, commit)
 }
+
+// PrepareAgentCheckout creates an isolated checkout at cfg.Commit configured with
+// core.hooksPath=/dev/null, repo-local agent identity, and no Git remotes.
+func PrepareAgentCheckout(ctx context.Context, cfg Config, destination string) (Snapshot, error) {
+	snap, err := Checkout(ctx, cfg, destination)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if _, err := git(ctx, destination, "config", "core.hooksPath", "/dev/null"); err != nil {
+		return Snapshot{}, fmt.Errorf("disable agent checkout git hooks: %w", err)
+	}
+	if _, err := git(ctx, destination, "config", "user.name", "Agent"); err != nil {
+		return Snapshot{}, err
+	}
+	if _, err := git(ctx, destination, "config", "user.email", "agent@local.invalid"); err != nil {
+		return Snapshot{}, err
+	}
+	_, _ = git(ctx, destination, "remote", "remove", "origin")
+	return snap, nil
+}
