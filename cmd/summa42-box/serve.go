@@ -464,6 +464,9 @@ func roundRobinProjects(projects []project.Project, lastSlug string) []project.P
 
 func runProjectOncePass(ctx context.Context, slug string, intake, pipeline, worker []string) error {
 	var errs []error
+	if err := observeProjectInboxOnce(ctx, slug); err != nil {
+		errs = append(errs, fmt.Errorf("inbox(%s): %w", slug, err))
+	}
 	for _, stage := range []struct {
 		name string
 		fn   func(context.Context, []string) error

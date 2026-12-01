@@ -481,3 +481,38 @@ func TestMultiSourceConnectorsWithoutModelChanges(t *testing.T) {
 		t.Fatalf("sources mismatch: gh=%s, ado=%s", ghCard.Source, adoCard.Source)
 	}
 }
+
+func TestLocalInboxConnectorImplementsConnectorAndConvertsItem(t *testing.T) {
+	f := newBoardFixture(t)
+
+	var conn board.Connector = board.NewLocalInboxConnector()
+	if conn.Source() != board.SourceLocalInbox {
+		t.Fatalf("Source() = %q, want %q", conn.Source(), board.SourceLocalInbox)
+	}
+
+	item, err := conn.ToItem(f.mission, map[string]any{
+		"project_slug": "summa42",
+		"filename":     "001-add-notes.md",
+		"revision_id":  "sha256:abc123",
+		"title":        "Add release notes",
+		"description":  "Write changelog for release",
+	})
+	if err != nil {
+		t.Fatalf("ToItem failed: %v", err)
+	}
+	card, created, err := f.svc.SyncItem(f.ctx, item)
+	if err != nil || !created {
+		t.Fatalf("SyncItem = (%+v, %v, %v), want created card", card, created, err)
+	}
+	if card.Source != board.SourceLocalInbox || card.SourceID != "summa42/001-add-notes.md" || card.Column != board.ColumnIntake {
+		t.Fatalf("unexpected synced card: %+v", card)
+	}
+	got, err := f.svc.GetCardBySource(f.ctx, f.mission, board.SourceLocalInbox, "local_inbox:summa42/001-add-notes.md")
+	if err != nil || got.ID != card.ID {
+		t.Fatalf("GetCardBySource prefixed lookup = (%+v, %v), want %s", got, err, card.ID)
+	}
+
+	if _, err := conn.ToItem(f.mission, map[string]any{"project_slug": "summa42"}); err == nil {
+		t.Fatal("expected error for missing filename/revision_id")
+	}
+}
