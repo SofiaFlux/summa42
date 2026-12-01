@@ -432,6 +432,11 @@ func runSafeGitWithEnv(ctx context.Context, timeout time.Duration, dir string, e
 		"-c", "transfer.fsckObjects=true",
 		"-c", "receive.fsckObjects=true",
 		"-c", "core.bigFileThreshold=1m",
+		"-c", "gc.auto=0",
+		"-c", "gc.autoDetach=false",
+		"-c", "maintenance.auto=false",
+		"-c", "maintenance.autoDetach=false",
+		"-c", "fetch.writeCommitGraph=false",
 	}, args...)
 
 	cmd := exec.CommandContext(runCtx, "git", fullArgs...)
