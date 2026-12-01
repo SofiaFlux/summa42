@@ -45,6 +45,21 @@ type Profile struct {
 	MaxPrompt int `json:"max_prompt,omitempty"`
 	// Capacity names the limits the harness's models share (see PoolFor).
 	Capacity Capacity `json:"capacity,omitempty"`
+	// CostControl identifies the billing/quota regime ("" or "PREPAID_QUOTA").
+	// Plain string avoids importing internal/resources.
+	CostControl string `json:"cost_control,omitempty"`
+	// Agentic configures headless write-mode arguments usable ONLY inside a
+	// verified ENFORCED OCI sandbox with PREPAID_QUOTA cost control.
+	Agentic *AgenticSpec `json:"agentic,omitempty"`
+}
+
+// CostControlPrepaidQuota matches resources.CostPrepaidQuota without adding a dependency.
+const CostControlPrepaidQuota = "PREPAID_QUOTA"
+
+// AgenticSpec defines write-mode CLI arguments permitted solely inside verified OCI sandboxes.
+type AgenticSpec struct {
+	Harness   string   `json:"harness"`
+	WriteArgs []string `json:"write_args"`
 }
 
 // Input is how the prompt reaches the CLI.
@@ -177,7 +192,92 @@ func (p Profile) Validate() error {
 			return fmt.Errorf("option %s of read_only is repeated in args", opt)
 		}
 	}
+	if err := p.validateAgentic(); err != nil {
+		return err
+	}
 	return p.validateIO()
+}
+
+var allowedAgenticWriteArgs = map[string][]string{
+	"claude": {
+		"-p", "--model", "{model}", "--output-format", "json",
+		"--dangerously-skip-permissions", "--no-session-persistence",
+		"--disable-slash-commands", "--strict-mcp-config",
+	},
+}
+
+func (p Profile) validateAgentic() error {
+	switch strings.TrimSpace(p.CostControl) {
+	case "", CostControlPrepaidQuota:
+	default:
+		return fmt.Errorf("unsupported cost_control %q", p.CostControl)
+	}
+	if p.Agentic == nil {
+		return nil
+	}
+	harness := strings.TrimSpace(p.Agentic.Harness)
+	wantArgs, ok := allowedAgenticWriteArgs[harness]
+	if !ok {
+		return fmt.Errorf("agentic harness %q is not allowlisted", p.Agentic.Harness)
+	}
+	if len(p.Agentic.WriteArgs) == 0 {
+		return errors.New("agentic write_args must be non-empty")
+	}
+	if len(p.ReadOnly) > 0 && containsRun(p.Agentic.WriteArgs, p.ReadOnly) {
+		return errors.New("agentic write_args must not include read_only run")
+	}
+	models := 0
+	for _, arg := range p.Agentic.WriteArgs {
+		if strings.Contains(arg, "{model}") {
+			models++
+			if arg != "{model}" {
+				return fmt.Errorf("{model} in write_args must be a whole argument, got %q", arg)
+			}
+		}
+		if strings.Contains(arg, "{") && !strings.Contains(arg, "{model}") && strings.Contains(arg, "}") {
+			return fmt.Errorf("unknown placeholder in write_args %q", arg)
+		}
+	}
+	if p.ModelRequired != (models > 0) || models > 1 {
+		return errors.New("agentic write_args {model} cardinality must match model_required")
+	}
+	if !slices.Equal(p.Agentic.WriteArgs, wantArgs) {
+		return fmt.Errorf("agentic write_args for harness %q do not match strict allowlist", harness)
+	}
+	return nil
+}
+
+// AgenticWriteArgs resolves write-mode argv ONLY when container inspect and egress
+// verification prove an ENFORCED sandbox and the profile uses PREPAID_QUOTA.
+func (p Profile) AgenticWriteArgs(model string, inspectVerified, egressVerified bool) ([]string, error) {
+	if !inspectVerified || !egressVerified {
+		return nil, errors.New("agentic write_args refused outside verified ENFORCED OCI sandbox")
+	}
+	if strings.TrimSpace(p.CostControl) != CostControlPrepaidQuota {
+		return nil, errors.New("agentic write_args require cost_control=PREPAID_QUOTA until money ledger ships")
+	}
+	if p.Agentic == nil {
+		return nil, fmt.Errorf("profile %s has no agentic write specification", p.Name)
+	}
+	if err := p.Validate(); err != nil {
+		return nil, err
+	}
+	if p.ModelRequired {
+		if !modelIDPattern.MatchString(model) {
+			return nil, fmt.Errorf("invalid model id %q for profile %s", model, p.Name)
+		}
+	} else if model != "" {
+		return nil, fmt.Errorf("profile %s takes no model id", p.Name)
+	}
+	out := make([]string, len(p.Agentic.WriteArgs))
+	for i, arg := range p.Agentic.WriteArgs {
+		if arg == "{model}" {
+			out[i] = model
+		} else {
+			out[i] = arg
+		}
+	}
+	return out, nil
 }
 
 func (p Profile) validateIO() error {
@@ -496,10 +596,15 @@ func BuiltinProfiles() []Profile {
 			Input:  Input{Format: "stdin-json", Wrap: agyWrap},
 			Output: Output{Format: "ndjson", Select: map[string]string{"event": "result"}, Answer: "result.response", Error: "result.error", FailIf: map[string]string{"result.status": "ERROR"}}},
 		{Name: "claude", Binaries: []string{"claude"}, ModelRequired: true,
-			Args:     []string{"-p", "--model", "{model}", "--output-format", "json", "--permission-mode", "plan", "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config", "--tools", ""},
-			ReadOnly: []string{"--permission-mode", "plan"},
-			Input:    Input{Format: "stdin"},
-			Output:   Output{Format: "json", Answer: "result", FailIf: map[string]string{"is_error": "true"}}},
+			Args:        []string{"-p", "--model", "{model}", "--output-format", "json", "--permission-mode", "plan", "--no-session-persistence", "--disable-slash-commands", "--strict-mcp-config", "--tools", ""},
+			ReadOnly:    []string{"--permission-mode", "plan"},
+			Input:       Input{Format: "stdin"},
+			Output:      Output{Format: "json", Answer: "result", FailIf: map[string]string{"is_error": "true"}},
+			CostControl: CostControlPrepaidQuota,
+			Agentic: &AgenticSpec{
+				Harness:   "claude",
+				WriteArgs: append([]string(nil), allowedAgenticWriteArgs["claude"]...),
+			}},
 		{Name: "codex", Binaries: []string{"codex"}, ModelRequired: true,
 			Args:     []string{"exec", "--model", "{model}", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--color", "never", "-"},
 			ReadOnly: []string{"--sandbox", "read-only"},
@@ -681,11 +786,18 @@ func (a *Adapter) DraftProfile(ctx context.Context, binary string, helps map[str
 	if err != nil {
 		return Profile{}, err
 	}
+	return parseDraftedProfile(raw)
+}
+
+func parseDraftedProfile(raw []byte) (Profile, error) {
 	var p Profile
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&p); err != nil {
 		return Profile{}, fmt.Errorf("the drafted profile is not a profile object: %w", err)
+	}
+	if p.Agentic != nil || strings.TrimSpace(p.CostControl) != "" {
+		return Profile{}, errors.New("the drafted profile is refused: drafted profiles cannot set agentic or cost_control")
 	}
 	if err := p.Validate(); err != nil {
 		return Profile{}, fmt.Errorf("the drafted profile is refused: %w", err)

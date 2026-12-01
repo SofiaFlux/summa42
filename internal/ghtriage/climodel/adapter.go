@@ -55,6 +55,9 @@ type Config struct {
 	// RejectedDir keeps each answer that failed parsing, for the Owner to read.
 	// Empty: such answers are not kept.
 	RejectedDir string
+	// Agentic is forbidden on host OS-user climodel.Adapter; write-mode calls
+	// run exclusively through the OCI agentic executor.
+	Agentic bool
 }
 
 type Adapter struct {
@@ -103,6 +106,9 @@ func (a *Adapter) WithLedger(ledger capacity.Ledger, stage, caseID string) *Adap
 // New validates the model configuration at construction, so an unusable
 // configuration is a startup error rather than a per-tick error.
 func New(config Config) (*Adapter, error) {
+	if config.Agentic {
+		return nil, errors.New("climodel.Adapter refuses agentic write mode on host OS users; use verified OCI sandbox execution")
+	}
 	if config.Binary == "" {
 		return nil, errors.New("model binary is required")
 	}

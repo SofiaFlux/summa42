@@ -15,6 +15,7 @@ import (
 
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/ghtriage/climodel"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/project"
 	"github.com/SofiaFlux/summa42/internal/resources"
@@ -37,6 +38,8 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 	dockerBinary := flags.String("docker-binary", "docker", "Docker CLI binary path")
 	entrypoint := flags.String("entrypoint", "/usr/local/bin/s42-entrypoint", "audited container entrypoint")
 	attemptID := flags.String("attempt-id", "", "optional Attempt ID (defaults to ephemeral probe ID)")
+	harnessProfile := flags.String("harness-profile", "", "optional climodel profile name to validate agentic write_args under ENFORCED sandbox")
+	modelName := flags.String("model", "", "model ID passed to --harness-profile write_args resolution")
 	pidsFlag := flags.Int("pids", 0, "override PID limit")
 	memFlag := flags.Int64("memory-bytes", 0, "override memory limit in bytes")
 	cpusFlag := flags.Float64("cpus", 0, "override CPU limit")
@@ -187,6 +190,23 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 	}
 	verifiedLevel, verifyErr := teb.VerifyEnforcedExecution(res, egress)
 
+	var resolvedWriteArgv []string
+	if profName := strings.TrimSpace(*harnessProfile); profName != "" {
+		homeDir, hErr := localconfig.ResolveHome("")
+		if hErr != nil {
+			return hErr
+		}
+		prof, fErr := climodel.FindProfile(profName, filepath.Join(homeDir, "model-profiles"))
+		if fErr != nil {
+			return fErr
+		}
+		writeArgv, wErr := prof.AgenticWriteArgs(strings.TrimSpace(*modelName), res.InspectVerified, verifiedLevel == domain.EnforcementEnforced && egress.Verified())
+		if wErr != nil {
+			return wErr
+		}
+		resolvedWriteArgv = writeArgv
+	}
+
 	return json.NewEncoder(out).Encode(map[string]any{
 		"project":             slug,
 		"attempt_id":          attID,
@@ -198,6 +218,7 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 		"enforcement_problem": errorString(verifyErr),
 		"exit_code":           res.ExitCode,
 		"evidence":            egress.Evidence,
+		"write_argv":          resolvedWriteArgv,
 	})
 }
 

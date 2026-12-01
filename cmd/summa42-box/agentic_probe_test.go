@@ -116,7 +116,8 @@ EOF
     printf 'cid-probe-1\n'
     ;;
   inspect)
-    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     if [ -n "${proxy_src}" ]; then
       cat <<EOF
 [{"Id":"cid-probe-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"` + probeWs + `","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
@@ -198,7 +199,8 @@ EOF
     printf 'cid-egress-1\n'
     ;;
   inspect)
-    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     if [ -n "${proxy_src}" ]; then
       cat <<EOF
 [{"Id":"cid-egress-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1000000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"` + ws + `","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
@@ -211,7 +213,8 @@ EOF
     ;;
   start)
     # In scan stage outputs OK; in probe stage verifies proxy_sock ping via python unix socket!
-    proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "` + dockerLog + `" | tail -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     if [ -S "${proxy_src}/proxy.sock" ]; then
       python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); print(s.recv(64).decode())'
     else
@@ -236,14 +239,34 @@ esac
 	}
 
 	var got struct {
-		ImageAuditPassed bool `json:"image_audit_passed"`
-		EgressVerified   bool `json:"egress_verified"`
-		InspectVerified  bool `json:"inspect_verified"`
+		ImageAuditPassed bool     `json:"image_audit_passed"`
+		EgressVerified   bool     `json:"egress_verified"`
+		InspectVerified  bool     `json:"inspect_verified"`
+		WriteArgv        []string `json:"write_argv"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 		t.Fatalf("decode probe JSON %q: %v", out.String(), err)
 	}
 	if !got.ImageAuditPassed || !got.EgressVerified || !got.InspectVerified {
 		t.Fatalf("expected ImageAuditPassed, EgressVerified, and InspectVerified all true, got %+v (%s)", got, out.String())
+	}
+
+	// Verify agentic-probe resolves harness write_args ONLY when ENFORCED & PREPAID_QUOTA.
+	out.Reset()
+	if err := executeAgenticProbe(ctx, []string{
+		"--image", imageRef,
+		"--workspace", ws,
+		"--docker-binary", mockDocker,
+		"--harness-profile", "claude",
+		"--model", "claude-sonnet-4-5",
+		"--", "probe",
+	}, &out); err != nil {
+		t.Fatalf("executeAgenticProbe with --harness-profile failed: %v", err)
+	}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("decode probe JSON %q: %v", out.String(), err)
+	}
+	if len(got.WriteArgv) == 0 {
+		t.Fatalf("expected resolved write_argv in enforced probe output, got %+v", got)
 	}
 }
