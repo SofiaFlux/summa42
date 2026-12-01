@@ -264,7 +264,7 @@ On the autonomy ladder in the [Vision](docs/VISION.md#where-this-leads) the impl
 | --- | --- |
 | Task/Attempt leasing and fencing, external-operation boundary, approvals, policy, resource ledger, evidence, verification, audit | Runs |
 | GitHub issue intake, triage, plan, plan review, implementation, validation, code review, draft-PR publication | Runs (supervised) |
-| Collective work queue board (`internal/board`, `summa42 board`) | Runs: synced by GitHub intake, moved by pipeline transitions with assessment evidence (no external effects) |
+| Collective work queue board (`internal/board`, `summa42 board`) | Runs: synced by GitHub intake and local Markdown inbox (`$SUMMA42_HOME/projects/<slug>/inbox/`, `summa42-box run-inbox-intake`), moved by pipeline transitions with assessment evidence (no external effects) |
 | Azure DevOps PR observation, review and reviewer vote | Runs (supervised) |
 | Field feedback collection, sanitization and governed emission | Runs, off by default |
 | Break glass and dead man switch | Run; Owner commands above. Break glass is checked when an Attempt is leased, on every external operation and capability call, and by the model launcher: no model or validation process starts while the Collective is FROZEN, and one that is running is killed within the launcher's 5-second check plus the kill grace. A launcher whose emergency state cannot be read starts nothing |

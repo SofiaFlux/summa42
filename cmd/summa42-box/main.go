@@ -550,6 +550,7 @@ var subcommands = map[string]func(context.Context, []string) error{
 	"run-notifier":           runNotifier,
 	"run-worker":             runWorker,
 	"run-observer":           runObserver,
+	"run-inbox-intake":       runInboxIntake,
 	"run-gh-intake":          runGHIntake,
 	"run-repo-intake":        runGHIntake,
 	"run-driver":             runDriver,

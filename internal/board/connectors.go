@@ -83,3 +83,54 @@ func (c *FakeADOConnector) ToItem(missionID domain.ID, raw any) (Item, error) {
 		Grant:       workflow.Grant{Capabilities: []string{"read"}},
 	}, nil
 }
+
+// SourceLocalInbox identifies work items originating from Owner-written Markdown files
+// in $SUMMA42_HOME/projects/<slug>/inbox/.
+const SourceLocalInbox = "local_inbox"
+
+// LocalInboxConnector converts local Markdown inbox files into board Items.
+type LocalInboxConnector struct{}
+
+func NewLocalInboxConnector() *LocalInboxConnector {
+	return &LocalInboxConnector{}
+}
+
+func (c *LocalInboxConnector) Source() string {
+	return SourceLocalInbox
+}
+
+func (c *LocalInboxConnector) ToItem(missionID domain.ID, raw any) (Item, error) {
+	data, ok := raw.(map[string]any)
+	if !ok {
+		return Item{}, errors.New("local inbox connector requires map[string]any payload")
+	}
+	slug, _ := data["project_slug"].(string)
+	filename, _ := data["filename"].(string)
+	revisionID, _ := data["revision_id"].(string)
+	title, _ := data["title"].(string)
+	desc, _ := data["description"].(string)
+	var projectID domain.ID
+	switch v := data["project_id"].(type) {
+	case domain.ID:
+		projectID = v
+	case string:
+		projectID = domain.ID(strings.TrimSpace(v))
+	}
+
+	slug = strings.TrimSpace(slug)
+	filename = strings.TrimSpace(filename)
+	revisionID = strings.TrimSpace(revisionID)
+	if slug == "" || filename == "" || revisionID == "" {
+		return Item{}, errors.New("local inbox connector requires project_slug, filename, and revision_id")
+	}
+
+	return Item{
+		MissionID:   missionID,
+		ProjectID:   projectID,
+		Source:      c.Source(),
+		SourceID:    fmt.Sprintf("%s/%s", slug, filename),
+		RevisionID:  revisionID,
+		Title:       strings.TrimSpace(title),
+		Description: desc,
+	}, nil
+}
