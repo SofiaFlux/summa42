@@ -84,5 +84,15 @@ func executeAgenticCollect(ctx context.Context, args []string, out io.Writer) er
 	if err := repoworkspace.VerifyCandidate(ctx, strings.TrimSpace(*workRepo), collected.Candidate); err != nil {
 		return err
 	}
-	return json.NewEncoder(out).Encode(collected)
+	deps, err := repoworkspace.AnalyzeDependencyChanges(ctx, strings.TrimSpace(*workRepo), strings.TrimSpace(*baseSHA), collected.Candidate.CandidateSHA)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(struct {
+		repoworkspace.CollectBundleResult
+		DependencyChanges []repoworkspace.DependencyChange `json:"dependency_changes,omitempty"`
+	}{
+		CollectBundleResult: collected,
+		DependencyChanges:   deps,
+	})
 }

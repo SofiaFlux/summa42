@@ -1,0 +1,22 @@
+[
+  { "pattern": "go.mod", "ecosystem": "go", "role": "manifest" },
+  { "pattern": "go.sum", "ecosystem": "go", "role": "lockfile" },
+  { "pattern": "package.json", "ecosystem": "npm", "role": "manifest" },
+  { "pattern": "package-lock.json", "ecosystem": "npm", "role": "lockfile" },
+  { "pattern": "npm-shrinkwrap.json", "ecosystem": "npm", "role": "lockfile" },
+  { "pattern": "yarn.lock", "ecosystem": "npm", "role": "lockfile" },
+  { "pattern": "pnpm-lock.yaml", "ecosystem": "npm", "role": "lockfile" },
+  { "pattern": "requirements*.txt", "ecosystem": "pypi", "role": "manifest" },
+  { "pattern": "pyproject.toml", "ecosystem": "pypi", "role": "manifest" },
+  { "pattern": "poetry.lock", "ecosystem": "pypi", "role": "lockfile" },
+  { "pattern": "Pipfile", "ecosystem": "pypi", "role": "manifest" },
+  { "pattern": "Pipfile.lock", "ecosystem": "pypi", "role": "lockfile" },
+  { "pattern": "*.csproj", "ecosystem": "nuget", "role": "manifest" },
+  { "pattern": "packages.config", "ecosystem": "nuget", "role": "manifest" },
+  { "pattern": "packages.lock.json", "ecosystem": "nuget", "role": "lockfile" },
+  { "pattern": "Cargo.toml", "ecosystem": "cargo", "role": "manifest" },
+  { "pattern": "Cargo.lock", "ecosystem": "cargo", "role": "lockfile" },
+  { "pattern": "Gemfile", "ecosystem": "rubygems", "role": "manifest" },
+  { "pattern": "Gemfile.lock", "ecosystem": "rubygems", "role": "lockfile" },
+  { "pattern": "pom.xml", "ecosystem": "maven", "role": "manifest" }
+]

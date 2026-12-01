@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -114,91 +115,123 @@ func newMediatedFetcher(attemptID domain.ID, costCtrl string, sink ProxyUsageSin
 	}, nil
 }
 
+// MediatedFetchURL performs one Box-initiated mediated GET request through the exact same
+// data_class, allowlist, HTTPS:443, and agent.fetch.v1 evidence rules as /s42/fetch.
+func MediatedFetchURL(ctx context.Context, attemptID domain.ID, costControl string, sink ProxyUsageSink, cfg MediatedFetchConfig, targetURL string) (FetchEvidence, []byte, error) {
+	if sink == nil {
+		return FetchEvidence{}, nil, errors.New("proxy usage sink is required for mediated fetch")
+	}
+	f, err := newMediatedFetcher(attemptID, costControl, sink, cfg)
+	if err != nil {
+		return FetchEvidence{}, nil, err
+	}
+	code, _, ev, body, denyReason, fetchErr := f.fetch(ctx, targetURL)
+	if fetchErr != nil {
+		return FetchEvidence{}, nil, fetchErr
+	}
+	if denyReason != "" {
+		return FetchEvidence{}, nil, fmt.Errorf("mediated fetch refused (%d): %s", code, denyReason)
+	}
+	if code >= 400 {
+		return ev, body, fmt.Errorf("mediated fetch returned HTTP %d", code)
+	}
+	return ev, body, nil
+}
+
 func (f *mediatedFetcher) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		f.deny(r.Context(), w, "s42/fetch", "mediated fetch permits GET only", http.StatusForbidden)
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(f.cfg.DataClass), "private") {
-		f.deny(r.Context(), w, "s42/fetch", "mediated fetch refused for private data_class", http.StatusForbidden)
+	code, ct, _, body, denyReason, err := f.fetch(r.Context(), r.URL.Query().Get("url"))
+	if denyReason != "" {
+		host := "s42/fetch"
+		if u, uErr := url.Parse(r.URL.Query().Get("url")); uErr == nil && u.Hostname() != "" {
+			host = u.Hostname()
+		}
+		f.deny(r.Context(), w, host, denyReason, code)
 		return
 	}
-	rawTarget := r.URL.Query().Get("url")
-	if rawTarget == "" || len(rawTarget) > f.cfg.MaxURLBytes {
-		f.deny(r.Context(), w, "s42/fetch", "mediated fetch URL missing or exceeds length cap", http.StatusForbidden)
+	if err != nil {
+		http.Error(w, err.Error(), code)
 		return
+	}
+	if ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("X-Summa42-Untrusted", "true")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.WriteHeader(code)
+	_, _ = w.Write(body)
+}
+
+func (f *mediatedFetcher) fetch(ctx context.Context, rawTarget string) (statusCode int, contentType string, ev FetchEvidence, body []byte, denyReason string, err error) {
+	if strings.EqualFold(strings.TrimSpace(f.cfg.DataClass), "private") {
+		return http.StatusForbidden, "", FetchEvidence{}, nil, "mediated fetch refused for private data_class", nil
+	}
+	if rawTarget == "" || len(rawTarget) > f.cfg.MaxURLBytes {
+		return http.StatusForbidden, "", FetchEvidence{}, nil, "mediated fetch URL missing or exceeds length cap", nil
 	}
 	parsed, err := f.validateURL(rawTarget)
 	if err != nil {
-		f.deny(r.Context(), w, rawTarget, err.Error(), http.StatusForbidden)
-		return
+		return http.StatusForbidden, "", FetchEvidence{}, nil, err.Error(), nil
 	}
 	if !f.admitRate() {
-		f.deny(r.Context(), w, parsed.Hostname(), "mediated fetch rate or attempt cap exceeded", http.StatusTooManyRequests)
-		return
+		return http.StatusTooManyRequests, "", FetchEvidence{}, nil, "mediated fetch rate or attempt cap exceeded", nil
 	}
 
-	resID, err := f.sink.ReserveRequest(r.Context(), f.attemptID, "mediated_fetch", f.costCtrl)
+	resID, err := f.sink.ReserveRequest(ctx, f.attemptID, "mediated_fetch", f.costCtrl)
 	if err != nil {
 		code := http.StatusForbidden
 		if errors.Is(err, domain.ErrBudgetExceeded) {
 			code = http.StatusTooManyRequests
 		}
-		http.Error(w, "request blocked by active lease or budget gate", code)
-		return
+		return code, "", FetchEvidence{}, nil, "", errors.New("request blocked by active lease or budget gate")
 	}
 
-	outReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, parsed.String(), nil)
+	outReq, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		_ = f.sink.SettleRequest(r.Context(), f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
-		http.Error(w, "invalid fetch target", http.StatusBadRequest)
-		return
+		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		return http.StatusBadRequest, "", FetchEvidence{}, nil, "", errors.New("invalid fetch target")
 	}
 	outReq.Header.Set("Accept-Encoding", "gzip")
 	resp, err := f.client.Do(outReq)
 	if err != nil {
-		_ = f.sink.SettleRequest(r.Context(), f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
-		http.Error(w, "mediated fetch upstream failed", http.StatusBadGateway)
-		return
+		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", fmt.Errorf("mediated fetch upstream failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		_ = f.sink.SettleRequest(r.Context(), f.attemptID, resID, "mediated_fetch", 0, 0, "UPSTREAM_ERROR")
-		f.deny(r.Context(), w, parsed.Hostname(), "mediated fetch redirect refused", http.StatusForbidden)
-		return
+		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UPSTREAM_ERROR")
+		return http.StatusForbidden, "", FetchEvidence{}, nil, "mediated fetch redirect refused", nil
 	}
 
-	body, err := readBoundedFetchBody(resp, f.cfg.MaxBodyBytes)
+	body, err = readBoundedFetchBody(resp, f.cfg.MaxBodyBytes)
 	if err != nil {
-		_ = f.sink.SettleRequest(r.Context(), f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
-		http.Error(w, "mediated fetch body exceeds cap or invalid encoding", http.StatusBadGateway)
-		return
+		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", errors.New("mediated fetch body exceeds cap or invalid encoding")
 	}
 
 	sum := sha256.Sum256(body)
+	ev = FetchEvidence{
+		URL: parsed.String(), Status: resp.StatusCode, SHA256: hex.EncodeToString(sum[:]),
+		Bytes: int64(len(body)), Untrusted: true,
+	}
 	if f.cfg.EvidenceRecorder != nil {
 		excerpt := body
 		if len(excerpt) > maxFetchEvidenceExcerpt {
 			excerpt = excerpt[:maxFetchEvidenceExcerpt]
 		}
-		_ = f.cfg.EvidenceRecorder.RecordFetchEvidence(r.Context(), f.attemptID, FetchEvidence{
-			URL: parsed.String(), Status: resp.StatusCode, SHA256: hex.EncodeToString(sum[:]),
-			Bytes: int64(len(body)), Untrusted: true, Excerpt: string(excerpt),
-		})
+		evCopy := ev
+		evCopy.Excerpt = string(excerpt)
+		_ = f.cfg.EvidenceRecorder.RecordFetchEvidence(ctx, f.attemptID, evCopy)
 	}
 	status := "OK"
 	if resp.StatusCode >= 400 {
 		status = "UPSTREAM_ERROR"
 	}
-	_ = f.sink.SettleRequest(r.Context(), f.attemptID, resID, "mediated_fetch", 0, 0, status)
-
-	if ct := resp.Header.Get("Content-Type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	w.Header().Set("X-Summa42-Untrusted", "true")
-	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(body)
+	_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, status)
+	return resp.StatusCode, resp.Header.Get("Content-Type"), ev, body, "", nil
 }
 
 func (f *mediatedFetcher) validateURL(raw string) (*url.URL, error) {

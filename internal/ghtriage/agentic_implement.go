@@ -308,6 +308,11 @@ func (i *Implementer) runAgenticAttempt(
 	if collected.Oversized {
 		return fail(errors.New("candidate exceeds M1A-T3 limits (64 files / 256 KiB); held until M1A-T5"))
 	}
+	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, boxRepo, cfg.Commit, collected); depErr != nil {
+		return fail(depErr)
+	} else if held {
+		return depRes, nil
+	}
 
 	cmds, err := i.validator.ValidateCandidate(runCtx, boxRepo, collected.Candidate, input.Plan.Source.ValidationCommands)
 	if err != nil {
