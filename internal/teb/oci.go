@@ -37,19 +37,21 @@ type ResourceLimits struct {
 }
 
 type OCIRequest struct {
-	AttemptID     domain.ID
-	ContainerName string
-	CIDFile       string
-	Role          string
-	Image         string
-	Workspace     string
-	ProxyDir      string
-	Entrypoint    string
-	Command       []string
-	Profile       Profile
-	NetworkName   string
-	Limits        ResourceLimits
-	Environment   map[string]string
+	AttemptID         domain.ID
+	ContainerName     string
+	CIDFile           string
+	Role              string
+	Image             string
+	Workspace         string
+	WorkspaceReadOnly bool
+	ExportDir         string
+	ProxyDir          string
+	Entrypoint        string
+	Command           []string
+	Profile           Profile
+	NetworkName       string
+	Limits            ResourceLimits
+	Environment       map[string]string
 }
 
 type OCIResult struct {
@@ -90,6 +92,7 @@ func DockerCreateArgs(request OCIRequest) ([]string, error) {
 func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) {
 	request.Image = strings.TrimSpace(request.Image)
 	request.Workspace = strings.TrimSpace(request.Workspace)
+	request.ExportDir = strings.TrimSpace(request.ExportDir)
 	request.ProxyDir = strings.TrimSpace(request.ProxyDir)
 	request.NetworkName = strings.TrimSpace(request.NetworkName)
 	request.ContainerName = strings.TrimSpace(request.ContainerName)
@@ -107,6 +110,14 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 	}
 	if request.Limits.PIDs <= 0 || request.Limits.MemoryBytes <= 0 || request.Limits.CPUs <= 0 {
 		return nil, errors.New("positive PID, memory, and CPU limits are required")
+	}
+	if request.ExportDir != "" {
+		if !request.WorkspaceReadOnly {
+			return nil, errors.New("OCI export container requires read-only /workspace mount")
+		}
+		if request.ProxyDir != "" || request.NetworkName != "" || request.Profile.Guarantees[GuaranteeModelEgressMediated] {
+			return nil, errors.New("OCI export container must be strictly offline without proxy mounts")
+		}
 	}
 	if request.Profile.Guarantees[GuaranteeModelEgressMediated] {
 		if request.NetworkName == "" && request.ProxyDir == "" {
@@ -132,6 +143,16 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 	}
 	if err := validateMountSource(workspace, false); err != nil {
 		return nil, err
+	}
+	var exportDir string
+	if request.ExportDir != "" {
+		exportDir, err = filepath.Abs(request.ExportDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve OCI export dir: %w", err)
+		}
+		if err := validateMountSource(exportDir, false); err != nil {
+			return nil, err
+		}
 	}
 	var proxyDir string
 	if request.ProxyDir != "" {
@@ -184,7 +205,11 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 		args = append(args, "--ulimit", "nofile="+strconv.FormatInt(request.Limits.NoFile, 10))
 	}
 	if request.Limits.TmpfsBytes > 0 {
-		args = append(args, "--tmpfs=/tmp:rw,exec,nosuid,nodev,size="+strconv.FormatInt(request.Limits.TmpfsBytes, 10)+",uid=65532,gid=65532")
+		execOpt := "exec,"
+		if request.ExportDir != "" {
+			execOpt = ""
+		}
+		args = append(args, "--tmpfs=/tmp:rw,"+execOpt+"nosuid,nodev,size="+strconv.FormatInt(request.Limits.TmpfsBytes, 10)+",uid=65532,gid=65532")
 	}
 	if request.Profile.Guarantees[GuaranteeNetworkIsolated] {
 		if request.NetworkName != "" {
@@ -194,10 +219,14 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 		}
 	}
 	if request.Profile.Guarantees[GuaranteeWorkspaceOnlyWrite] {
-		args = append(args,
-			"--mount=type=bind,src="+workspace+",dst=/workspace",
-			"--workdir=/workspace",
-		)
+		wsMount := "--mount=type=bind,src=" + workspace + ",dst=/workspace"
+		if request.WorkspaceReadOnly {
+			wsMount += ",readonly"
+		}
+		args = append(args, wsMount, "--workdir=/workspace")
+	}
+	if exportDir != "" {
+		args = append(args, "--mount=type=bind,src="+exportDir+",dst=/out")
 	}
 	if proxyDir != "" {
 		args = append(args, "--mount=type=bind,src="+proxyDir+",dst=/run/s42-proxy,readonly")
