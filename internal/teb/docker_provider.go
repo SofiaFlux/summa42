@@ -122,5 +122,6 @@ func executionToOCIRequest(req ExecutionRequest) OCIRequest {
 		NetworkName:   req.NetworkName,
 		Limits:        req.Limits,
 		Environment:   req.Environment,
+		WallTime:      req.WallTime,
 	}
 }

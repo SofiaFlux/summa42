@@ -27,7 +27,29 @@ class ParityBenchmarkTests(unittest.TestCase):
         self.assertIn("--cap-drop=ALL", cmd)
         self.assertIn("--security-opt=no-new-privileges", cmd)
         self.assertIn("--user=65532:65532", cmd)
+        self.assertIn("--init", cmd)
+        self.assertIn("--shm-size=67108864", cmd)
         self.assertIn("type=bind,src=/tmp/proxy,dst=/run/s42-proxy,readonly", cmd)
+        self.assertIn("ANTHROPIC_AUTH_TOKEN=s42-placeholder", cmd)
+        self.assertIn("ANTHROPIC_BASE_URL=http://127.0.0.1/provider/anthropic", cmd)
+
+    def test_bare_sandbox_cmd_exports_wall_time(self) -> None:
+        cmd = parity_benchmark.build_bare_sandbox_docker_cmd(
+            image="ghcr.io/sofiaflux/sandbox@sha256:" + "a" * 64,
+            workspace="/tmp/ws",
+            proxy_dir="/tmp/proxy",
+            harness_argv=["claude"],
+            wall_seconds=5400,
+        )
+        self.assertIn("S42_WALL_SECONDS=5400", cmd)
+        with self.assertRaises(ValueError):
+            parity_benchmark.build_bare_sandbox_docker_cmd(
+                image="ghcr.io/sofiaflux/sandbox@sha256:" + "a" * 64,
+                workspace="/tmp/ws",
+                proxy_dir="/tmp/proxy",
+                harness_argv=["claude"],
+                wall_seconds=-1,
+            )
 
     def test_bare_sandbox_rejects_unpinned_image(self) -> None:
         with self.assertRaises(ValueError):
@@ -37,6 +59,117 @@ class ParityBenchmarkTests(unittest.TestCase):
                 proxy_dir="/tmp/proxy",
                 harness_argv=["claude"],
             )
+
+    def test_harvest_rejects_missing_bare_measurements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "spec.json"
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "name": "bug-fix-1",
+                                "category": "bugfix",
+                                "case_id": "case_1",
+                                "bare_result": {"completed": True},
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                parity_benchmark.harvest_benchmark(spec_path)
+
+    def test_bare_harness_argv_matches_box_allowlist(self) -> None:
+        self.assertEqual(
+            parity_benchmark.bare_harness_argv("claude-sonnet-4-6"),
+            [
+                "claude",
+                "-p",
+                "--model",
+                "claude-sonnet-4-6",
+                "--output-format",
+                "json",
+                "--dangerously-skip-permissions",
+                "--no-session-persistence",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+            ],
+        )
+        with self.assertRaises(ValueError):
+            parity_benchmark.bare_harness_argv("  ")
+
+    def test_bare_sandbox_cmd_keeps_stdin_open_and_names_container(self) -> None:
+        cmd = parity_benchmark.build_bare_sandbox_docker_cmd(
+            image="ghcr.io/sofiaflux/sandbox@sha256:" + "a" * 64,
+            workspace="/tmp/ws",
+            proxy_dir="/tmp/proxy",
+            harness_argv=["claude"],
+            name="s42-parity-bugfix",
+        )
+        self.assertIn("--interactive", cmd)
+        self.assertEqual(cmd[cmd.index("--name") + 1], "s42-parity-bugfix")
+
+    def test_read_bare_usage_rejects_incomplete_totals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            usage = Path(tmp) / "usage.json"
+            usage.write_text(json.dumps({"requests": 3}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parity_benchmark.read_bare_usage(usage)
+
+    def test_parse_harness_output_tolerates_noise(self) -> None:
+        self.assertEqual(
+            parity_benchmark.parse_harness_output("not json")["json_ok"], False
+        )
+        parsed = parity_benchmark.parse_harness_output(
+            json.dumps({"is_error": False, "result": "done"})
+        )
+        self.assertTrue(parsed["json_ok"])
+        self.assertFalse(parsed["is_error"])
+
+    def test_harvest_reads_bare_result_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_path = Path(tmp) / "spec.json"
+            (Path(tmp) / "bare.json").write_text(
+                json.dumps(
+                    {
+                        "completed": True,
+                        "wall_seconds": 61.5,
+                        "input_tokens": 900,
+                        "output_tokens": 250,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "name": "feature-1",
+                                "category": "feature",
+                                "case_id": "case_2",
+                                "bare_result_file": "bare.json",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_report = {
+                "case_id": "case_2",
+                "state": "CLOSED",
+                "wall_seconds": 70.0,
+                "model_total": {"input_tokens": 800, "output_tokens": 240},
+                "owner_interventions": {"total": 0},
+                "waiting_on": [],
+            }
+            fake_proc = mock.Mock(returncode=0, stdout=json.dumps(fake_report), stderr="")
+            with mock.patch("parity_benchmark.subprocess.run", return_value=fake_proc):
+                rows = parity_benchmark.harvest_benchmark(spec_path)
+            self.assertEqual(rows[0]["bare_wall_seconds"], 61.5)
+            self.assertEqual(rows[0]["summa42_completed"], True)
 
     def test_harvest_uses_real_case_report_json_and_records_gap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

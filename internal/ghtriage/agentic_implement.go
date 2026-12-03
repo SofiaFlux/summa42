@@ -116,6 +116,16 @@ func (i *Implementer) recordAgenticFallback(ctx context.Context, caseID domain.I
 	return err
 }
 
+// agenticWallTime is the Attempt wall-time limit, defaulting to two hours. It
+// bounds the host-side context and is exported to the sandbox entrypoint as
+// S42_WALL_SECONDS so the container kills its own process group as a backstop.
+func (i *Implementer) agenticWallTime() time.Duration {
+	if i.agentic != nil && i.agentic.WallTime > 0 {
+		return i.agentic.WallTime
+	}
+	return 2 * time.Hour
+}
+
 func (i *Implementer) runAgenticAttempt(
 	ctx context.Context,
 	prov *teb.DockerProvider,
@@ -128,10 +138,7 @@ func (i *Implementer) runAgenticAttempt(
 	sourceState string,
 ) (ImplementationResult, error) {
 	lease := ImplementationLease(i.modelTimeout, len(input.Plan.Source.ValidationCommands), i.validator.Timeout())
-	wallTime := i.agentic.WallTime
-	if wallTime <= 0 {
-		wallTime = 2 * time.Hour
-	}
+	wallTime := i.agenticWallTime()
 
 	attempt, err := i.exec.StartAttempt(ctx, task.ID, "github-issue-agentic-implementer", lease)
 	if err != nil {
@@ -168,6 +175,7 @@ func (i *Implementer) runAgenticAttempt(
 		allowedPrefixes:   i.agentic.AllowedPrefixes,
 		greenfield:        i.agentic.Greenfield,
 		enableCheckpoints: true,
+		wallTime:          wallTime,
 	}, prov)
 	if err != nil {
 		return fail(err)
@@ -276,6 +284,7 @@ type sandboxBundleParams struct {
 	greenfield        bool
 	extraEnv          map[string]string
 	enableCheckpoints bool
+	wallTime          time.Duration
 }
 
 func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sandboxBundleParams, prov *teb.DockerProvider) (string, repoworkspace.CollectBundleResult, error) {
@@ -400,6 +409,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		Profile:       teb.EnforcedProxyProfile(),
 		Limits:        i.agentic.Limits,
 		Environment:   envVars,
+		WallTime:      p.wallTime,
 	}, watchCfg)
 	if execRes.KilledByWatch {
 		return "", repoworkspace.CollectBundleResult{}, execErr

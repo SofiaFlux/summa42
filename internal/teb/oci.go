@@ -52,6 +52,8 @@ type OCIRequest struct {
 	NetworkName       string
 	Limits            ResourceLimits
 	Environment       map[string]string
+	// WallTime is exported to the entrypoint as S42_WALL_SECONDS.
+	WallTime time.Duration
 }
 
 type OCIResult struct {
@@ -248,14 +250,18 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 			"--label=summa42.pid="+strconv.Itoa(os.Getpid()),
 		)
 	}
-	if len(request.Environment) > 0 {
-		keys := make([]string, 0, len(request.Environment))
-		for k := range request.Environment {
+	env := exportedEnvironment(request)
+	if err := validateEnvironment(env); err != nil {
+		return nil, err
+	}
+	if len(env) > 0 {
+		keys := make([]string, 0, len(env))
+		for k := range env {
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			args = append(args, "-e", k+"="+request.Environment[k])
+			args = append(args, "-e", k+"="+env[k])
 		}
 	}
 	if request.Entrypoint != "" {
@@ -366,6 +372,20 @@ func minimalDockerEnv() []string {
 			env = append(env, key+"="+v)
 		}
 	}
+	return env
+}
+
+// exportedEnvironment returns the container environment after injecting the
+// Box-supplied wall-time limit. It never mutates the caller's map.
+func exportedEnvironment(request OCIRequest) map[string]string {
+	if request.WallTime <= 0 {
+		return request.Environment
+	}
+	env := make(map[string]string, len(request.Environment)+1)
+	for k, v := range request.Environment {
+		env[k] = v
+	}
+	env["S42_WALL_SECONDS"] = strconv.FormatInt(int64(request.WallTime/time.Second), 10)
 	return env
 }
 
