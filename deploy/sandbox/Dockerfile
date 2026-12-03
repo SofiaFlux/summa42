@@ -2,8 +2,8 @@
 # Audited Summa42 sandbox image: the execution environment for agentic Attempts
 # (M1A-T3/T8) and for the M1A-T6 bare-harness parity baseline.
 #
-# Build from the repository root so the entrypoint can be compiled from the main
-# module:
+# Build from the repository root so the proxy bridge can be compiled from the
+# main module and the shell entrypoint can be installed beside it:
 #
 #   docker build -f deploy/sandbox/Dockerfile \
 #     -t ghcr.io/sofiaflux/summa42-sandbox:dev .
@@ -44,12 +44,17 @@ RUN go version
 # Pinned Claude Code harness: the first-slice PREPAID_QUOTA agentic harness.
 # npm sometimes skips the platform-native optional dependency in a container
 # build, so fetch it explicitly and place it in the global node_modules tree
-# where cli-wrapper.cjs resolves it. --retry-all-errors survives a flaky mirror.
+# where cli-wrapper.cjs resolves it. Both registries support byte ranges, so
+# the download resumes instead of restarting after a reset connection.
 RUN npm config set registry "${NPM_REGISTRY}" \
  && npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
- && curl -fL --retry 10 --retry-all-errors --retry-delay 2 \
-      -o /tmp/claude-native.tgz \
-      "${NPM_REGISTRY}/@anthropic-ai/claude-code-${CLAUDE_CODE_PLATFORM}/-/claude-code-${CLAUDE_CODE_PLATFORM}-${CLAUDE_CODE_VERSION}.tgz" \
+ && for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+      curl -fLsS -C - -o /tmp/claude-native.tgz \
+        "${NPM_REGISTRY}/@anthropic-ai/claude-code-${CLAUDE_CODE_PLATFORM}/-/claude-code-${CLAUDE_CODE_PLATFORM}-${CLAUDE_CODE_VERSION}.tgz" \
+      && break; \
+      echo "native package download attempt $attempt failed" >&2; sleep 2; \
+    done \
+ && tar -tzf /tmp/claude-native.tgz >/dev/null \
  && mkdir -p "/usr/local/lib/node_modules/@anthropic-ai/claude-code-${CLAUDE_CODE_PLATFORM}" \
  && tar -xzf /tmp/claude-native.tgz \
       -C "/usr/local/lib/node_modules/@anthropic-ai/claude-code-${CLAUDE_CODE_PLATFORM}" --strip-components=1 \
@@ -58,13 +63,16 @@ RUN npm config set registry "${NPM_REGISTRY}" \
  && claude --version
 
 # Audited entrypoint: writable HOME, loopback TCP -> proxy Unix socket bridge,
-# Box-supplied wall-time wrapper, then exec of the harness argv.
+# Box-supplied wall-time wrapper, then exec of the harness argv. The script is
+# the only process launcher; the Go helper only listens and forwards bytes, so
+# no new process-start allowlist entry is needed (M1A-T3 design, section 2.2).
 COPY go.mod go.sum /src/
 COPY deploy/sandbox/entrypoint /src/deploy/sandbox/entrypoint
-RUN cd /src \
+RUN mkdir -p /tmp/home /tmp/go-tmp /tmp/go-cache /tmp/go-mod \
+ && cd /src \
  && CGO_ENABLED=0 GOFLAGS=-mod=mod go build -trimpath -buildvcs=false -ldflags='-s -w' \
-      -o /usr/local/bin/s42-entrypoint ./deploy/sandbox/entrypoint \
- && chmod 0755 /usr/local/bin/s42-entrypoint \
+      -o /usr/local/bin/s42-bridge ./deploy/sandbox/entrypoint \
+ && install -m 0755 /src/deploy/sandbox/entrypoint/s42-entrypoint /usr/local/bin/s42-entrypoint \
  && rm -rf /src
 
 # Unprivileged runtime identity used by the Box (--user=65532:65532).

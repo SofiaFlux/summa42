@@ -4,63 +4,114 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-func TestWallTimeout(t *testing.T) {
-	cases := []struct {
-		name    string
-		environ []string
-		want    time.Duration
-		wantErr bool
-	}{
-		{name: "unset means host-enforced", environ: nil, want: 0},
-		{name: "seconds", environ: []string{WallSecondsEnv + "=7200"}, want: 2 * time.Hour},
-		{name: "zero disables", environ: []string{WallSecondsEnv + "=0"}, want: 0},
-		{name: "invalid", environ: []string{WallSecondsEnv + "=soon"}, wantErr: true},
-		{name: "negative", environ: []string{WallSecondsEnv + "=-1"}, wantErr: true},
+func entrypointScript(t *testing.T) string {
+	t.Helper()
+	path, err := filepath.Abs("s42-entrypoint")
+	if err != nil {
+		t.Fatalf("resolve entrypoint: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := wallTimeout(tc.environ)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("wallTimeout(%v) = %s, want error", tc.environ, got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("wallTimeout(%v): %v", tc.environ, err)
-			}
-			if got != tc.want {
-				t.Fatalf("wallTimeout(%v) = %s, want %s", tc.environ, got, tc.want)
-			}
-		})
+	return path
+}
+
+func runEntrypoint(t *testing.T, env []string, argv ...string) (string, int) {
+	t.Helper()
+	command := exec.Command("sh", append([]string{entrypointScript(t)}, argv...)...)
+	command.Env = append([]string{"PATH=" + os.Getenv("PATH")}, env...)
+	output, err := command.CombinedOutput()
+	if err == nil {
+		return string(output), 0
+	}
+	exit, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("run entrypoint: %v\n%s", err, output)
+	}
+	if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+		return string(output), 128 + int(status.Signal())
+	}
+	return string(output), exit.ExitCode()
+}
+
+func TestEntrypointPreparesEnvironmentAndExecsCommand(t *testing.T) {
+	dir := t.TempDir()
+	paths := map[string]string{
+		"HOME":       filepath.Join(dir, "home"),
+		"TMPDIR":     filepath.Join(dir, "tmp"),
+		"GOTMPDIR":   filepath.Join(dir, "go-tmp"),
+		"GOCACHE":    filepath.Join(dir, "go-cache"),
+		"GOMODCACHE": filepath.Join(dir, "go-mod"),
+	}
+	marker := filepath.Join(dir, "env.txt")
+	env := make([]string, 0, len(paths))
+	for key, value := range paths {
+		env = append(env, key+"="+value)
+	}
+
+	output, code := runEntrypoint(t, env, "sh", "-c",
+		`printf '%s\n' "$HOME" "$TMPDIR" "$GOTMPDIR" "$GOCACHE" "$GOMODCACHE" > "$1"`,
+		"sh", marker)
+	if code != 0 {
+		t.Fatalf("entrypoint exit = %d, want 0\n%s", code, output)
+	}
+
+	raw, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read marker: %v", err)
+	}
+	got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	want := []string{paths["HOME"], paths["TMPDIR"], paths["GOTMPDIR"], paths["GOCACHE"], paths["GOMODCACHE"]}
+	if len(got) != len(want) {
+		t.Fatalf("environment lines = %d, want %d: %q", len(got), len(want), raw)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("environment[%d] = %q, want %q", i, got[i], want[i])
+		}
+		if _, statErr := os.Stat(want[i]); statErr != nil {
+			t.Fatalf("directory %q not created: %v", want[i], statErr)
+		}
 	}
 }
 
-func TestPrepareEnvironmentCreatesWritableHomeAndCaches(t *testing.T) {
-	home := filepath.Join(t.TempDir(), "home")
-	env, err := prepareEnvironment([]string{"HOME=" + home})
-	if err != nil {
-		t.Fatalf("prepareEnvironment: %v", err)
+func TestEntrypointReturnsTheHarnessExitCode(t *testing.T) {
+	output, code := runEntrypoint(t, []string{"HOME=" + t.TempDir()}, "sh", "-c", "exit 7")
+	if code != 7 {
+		t.Fatalf("entrypoint exit = %d, want 7\n%s", code, output)
 	}
-	if got := envValue(*env, "HOME"); got != home {
-		t.Fatalf("HOME = %q, want %q", got, home)
+}
+
+func TestEntrypointKillsTheHarnessAfterTheWallTime(t *testing.T) {
+	started := time.Now()
+	output, code := runEntrypoint(t, []string{
+		"HOME=" + t.TempDir(),
+		"S42_WALL_SECONDS=1",
+	}, "sh", "-c", "sleep 30")
+	elapsed := time.Since(started)
+	if code != 137 {
+		t.Fatalf("entrypoint exit = %d, want 137 (128+SIGKILL)\n%s", code, output)
 	}
-	for _, key := range []string{"TMPDIR", "GOTMPDIR", "GOCACHE", "GOMODCACHE"} {
-		value := envValue(*env, key)
-		if value == "" {
-			t.Fatalf("%s not set", key)
-		}
-		if _, statErr := os.Stat(value); statErr != nil {
-			t.Fatalf("%s=%s not created: %v", key, value, statErr)
-		}
+	if elapsed > 10*time.Second {
+		t.Fatalf("wall-time entrypoint took %s, want under 10s", elapsed)
 	}
-	if _, statErr := os.Stat(home); statErr != nil {
-		t.Fatalf("HOME not created: %v", statErr)
+}
+
+func TestEntrypointRejectsAnInvalidWallTime(t *testing.T) {
+	output, code := runEntrypoint(t, []string{
+		"HOME=" + t.TempDir(),
+		"S42_WALL_SECONDS=soon",
+	}, "true")
+	if code == 0 {
+		t.Fatalf("entrypoint accepted an invalid wall time\n%s", output)
+	}
+	if !strings.Contains(output, "S42_WALL_SECONDS") {
+		t.Fatalf("entrypoint error does not name S42_WALL_SECONDS: %q", output)
 	}
 }
 
@@ -102,15 +153,5 @@ func TestServeBridgeForwardsLoopbackTCPToUnixSocket(t *testing.T) {
 	}
 	if string(buf) != "ping" {
 		t.Fatalf("echo = %q, want %q", string(buf), "ping")
-	}
-}
-
-func TestRunRequiresACommand(t *testing.T) {
-	code, err := run(nil, nil)
-	if err == nil {
-		t.Fatal("expected usage error")
-	}
-	if code != 2 {
-		t.Fatalf("code = %d, want 2", code)
 	}
 }

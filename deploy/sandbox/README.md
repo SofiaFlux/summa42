@@ -38,8 +38,8 @@ docker build -f deploy/sandbox/Dockerfile \
 
 ## Build
 
-Build from the **repository root**; the entrypoint is compiled from the main Go
-module:
+Build from the **repository root**; the proxy bridge is compiled from the main
+Go module and the POSIX shell entrypoint is installed beside it:
 
 ```bash
 docker build -f deploy/sandbox/Dockerfile \
@@ -109,16 +109,18 @@ docker run --rm --network=none --user=65532:65532 \
 - The container runs as UID/GID `65532:65532` with `--read-only`,
   `--cap-drop=ALL`, `--security-opt=no-new-privileges`, and `--network=none`.
 - The Box mounts `/workspace` (read-write) and `/run/s42-proxy` (read-only).
-- `s42-entrypoint` creates `/tmp/home` on the `/tmp` tmpfs, sets `HOME`,
-  `TMPDIR`, `GOTMPDIR`, `GOCACHE`, and `GOMODCACHE`, and starts a
-  `127.0.0.1:80` -> `/run/s42-proxy/proxy.sock` bridge. Port 80 is intentional:
-  the Box sets `ANTHROPIC_BASE_URL=http://127.0.0.1/provider/anthropic`.
-  Docker sets `net.ipv4.ip_unprivileged_port_start=0` inside containers, so
-  UID 65532 may bind it without capabilities; if a runtime does not, the
-  entrypoint fails with a clear `listen on 127.0.0.1:80` error.
-- `S42_WALL_SECONDS` bounds the harness run; the entrypoint kills the whole
-  process group on expiry and exits `124`. When the variable is absent the
-  host-side Attempt context remains the authority.
+- `s42-entrypoint` is a POSIX shell script. It creates `/tmp/home` on the `/tmp`
+  tmpfs, sets `HOME`, `TMPDIR`, `GOTMPDIR`, `GOCACHE`, and `GOMODCACHE`, starts
+  the Go `s42-bridge` helper on `127.0.0.1:80` -> `/run/s42-proxy/proxy.sock`,
+  then `exec`s the harness. Port 80 is intentional: the Box sets
+  `ANTHROPIC_BASE_URL=http://127.0.0.1/provider/anthropic`. Docker sets
+  `net.ipv4.ip_unprivileged_port_start=0` inside containers, so UID 65532 may
+  bind it without capabilities; if a runtime does not, the entrypoint fails
+  with a clear `listen on 127.0.0.1:80` error.
+- `S42_WALL_SECONDS` bounds the harness run with `timeout -s KILL`; on expiry
+  the entrypoint exits `137` (`128+SIGKILL`). When the variable is absent the
+  host-side Attempt context remains the authority. The entrypoint is the only
+  process launcher, so the architecture gate needs no new allowlist entry.
 - With no proxy socket mounted (for example during the offline image audit) the
   entrypoint logs that the bridge is not started and still runs the command.
 

@@ -1,0 +1,68 @@
+#!/bin/sh
+# Audited entrypoint of the Summa42 sandbox image.
+#
+# It prepares the writable home and caches on the /tmp tmpfs, starts the
+# loopback TCP-to-Unix bridge that reaches the Box-held egress proxy, wraps the
+# harness in a wall-time limit, and then execs it. It runs as the unprivileged
+# sandbox user (UID 65532). Credentials never enter the container: the Box
+# injects them on the far side of the proxy socket.
+#
+# GNU timeout runs the child in its own process group and kills that group, so
+# the harness and its children die together. The host-side Attempt context
+# remains the authoritative wall-time bound; this is a crash backstop.
+
+set -eu
+
+PROXY_SOCKET=/run/s42-proxy/proxy.sock
+BRIDGE=/usr/local/bin/s42-bridge
+READY_FILE=/tmp/.s42-bridge-ready
+
+if [ "$#" -eq 0 ]; then
+	echo "s42-entrypoint: usage: s42-entrypoint <command> [args...]" >&2
+	exit 2
+fi
+
+: "${HOME:=/tmp/home}"
+: "${TMPDIR:=/tmp}"
+: "${GOTMPDIR:=/tmp/go-tmp}"
+: "${GOCACHE:=/tmp/go-cache}"
+: "${GOMODCACHE:=/tmp/go-mod}"
+export HOME TMPDIR GOTMPDIR GOCACHE GOMODCACHE
+
+umask 077
+mkdir -p "$HOME" "$TMPDIR" "$GOTMPDIR" "$GOCACHE" "$GOMODCACHE"
+
+if [ -S "$PROXY_SOCKET" ]; then
+	rm -f "$READY_FILE"
+	"$BRIDGE" --ready-file "$READY_FILE" &
+	bridge_pid=$!
+	attempts=0
+	while [ ! -e "$READY_FILE" ]; do
+		if ! kill -0 "$bridge_pid" 2>/dev/null; then
+			echo "s42-entrypoint: proxy bridge exited before it was ready" >&2
+			exit 1
+		fi
+		attempts=$((attempts + 1))
+		if [ "$attempts" -ge 100 ]; then
+			echo "s42-entrypoint: proxy bridge did not become ready" >&2
+			exit 1
+		fi
+		sleep 0.05
+	done
+elif [ -e "$PROXY_SOCKET" ]; then
+	echo "s42-entrypoint: $PROXY_SOCKET is not a socket; proxy bridge not started" >&2
+else
+	echo "s42-entrypoint: $PROXY_SOCKET absent; proxy bridge not started" >&2
+fi
+
+wall="${S42_WALL_SECONDS:-}"
+if [ -z "$wall" ] || [ "$wall" = "0" ]; then
+	exec "$@"
+fi
+case "$wall" in
+*[!0-9]*)
+	echo "s42-entrypoint: invalid S42_WALL_SECONDS '$wall': want a non-negative integer" >&2
+	exit 1
+	;;
+esac
+exec timeout -s KILL "${wall}s" "$@"
