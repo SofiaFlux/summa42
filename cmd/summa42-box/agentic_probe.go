@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -44,6 +45,7 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 	memFlag := flags.Int64("memory-bytes", 0, "override memory limit in bytes")
 	cpusFlag := flags.Float64("cpus", 0, "override CPU limit")
 	tmpfsFlag := flags.Int64("tmpfs-bytes", 0, "override /tmp tmpfs size in bytes")
+	wallSeconds := flags.Int("wall-seconds", 0, "optional container wall-time limit in seconds")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -175,6 +177,7 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 		Environment: map[string]string{
 			"ANTHROPIC_AUTH_TOKEN": teb.PlaceholderCredential,
 		},
+		WallTime: time.Duration(*wallSeconds) * time.Second,
 	})
 	if err != nil {
 		return err

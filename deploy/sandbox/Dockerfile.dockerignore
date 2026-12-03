@@ -1,0 +1,9 @@
+.git
+docs
+internal
+cmd
+scripts
+tests
+deploy/serve.env.example
+deploy/summa42-serve.sh
+deploy/systemd

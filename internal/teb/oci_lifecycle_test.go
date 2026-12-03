@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/teb"
@@ -232,5 +233,34 @@ esac
 	}
 	if !strings.Contains(string(rawCalls2), "\nrm ") {
 		t.Fatalf("docker rm must clean up failed create/inspect container: %s", rawCalls2)
+	}
+}
+
+func TestDockerCreateArgsExportsWallTimeWithoutMutatingCaller(t *testing.T) {
+	req := teb.OCIRequest{
+		Image:     "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("c", 64),
+		Workspace: t.TempDir(),
+		ProxyDir:  t.TempDir(),
+		Profile:   teb.EnforcedProxyProfile(),
+		Limits: teb.ResourceLimits{
+			PIDs:        64,
+			MemoryBytes: 256 << 20,
+			CPUs:        0.5,
+		},
+		Environment: map[string]string{
+			"ANTHROPIC_AUTH_TOKEN": teb.PlaceholderCredential,
+		},
+		WallTime: 90 * time.Minute,
+	}
+	args, err := teb.DockerCreateArgs(req)
+	if err != nil {
+		t.Fatalf("DockerCreateArgs failed: %v", err)
+	}
+	joined := strings.Join(args, "\x00")
+	if !strings.Contains(joined, "S42_WALL_SECONDS=5400") {
+		t.Fatalf("DockerCreateArgs missing S42_WALL_SECONDS=5400: %#v", args)
+	}
+	if _, mutated := req.Environment["S42_WALL_SECONDS"]; mutated {
+		t.Fatal("DockerCreateArgs mutated the caller's Environment map")
 	}
 }

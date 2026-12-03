@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
 )
@@ -38,6 +39,10 @@ type ExecutionRequest struct {
 	NetworkName   string
 	Limits        ResourceLimits
 	Environment   map[string]string
+	// WallTime, when positive, is handed to the audited entrypoint as
+	// S42_WALL_SECONDS so the container kills its own process group before the
+	// host-side Attempt context fires.
+	WallTime time.Duration
 }
 
 // ExecutionResult records the outcome, verified guarantees, and evidence of execution.

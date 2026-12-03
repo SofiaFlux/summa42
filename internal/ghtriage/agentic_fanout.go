@@ -149,6 +149,7 @@ func (i *Implementer) runFanOutAttempt(
 					"SUMMA42_SUBTASK_OBJECTIVE": st.Objective,
 				},
 				enableCheckpoints: false,
+				wallTime:          i.agenticWallTime(),
 			}, prov)
 			if execErr != nil {
 				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
