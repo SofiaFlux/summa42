@@ -162,8 +162,8 @@ The helper records, from the run itself:
 - the harness output, stderr and acceptance log under `--run-dir`;
 
 and it refuses to continue if the usage file is missing an integer total. A
-container killed by its wall limit exits `124`; that is recorded, not retried
-silently.
+harness killed by the entrypoint's `timeout -s KILL` wall limit exits `137`
+(`128+SIGKILL`); that is recorded, not retried silently.
 
 ## 6. Run the Summa42 half
 
@@ -251,7 +251,7 @@ overwrite them.
 | `listen on 127.0.0.1:80` error | runtime does not set `ip_unprivileged_port_start=0` | use a runtime that does; do not add capabilities |
 | `proxy bridge not started` in acceptance logs | acceptance runs without a proxy socket | expected; acceptance must not need the model |
 | proxy exits before its socket appears | bad credential path, port, or flags | read `<run-dir>/proxy.log` |
-| harness exits `124` | wall limit reached | record the timeout; inspect the acceptance result |
+| harness exits `137` | entrypoint wall limit reached (`timeout -s KILL`) | record the timeout; inspect the acceptance result |
 | `request_cap` refusals | `budget.max_requests` reached | record the cap hit; raise the budget only by Owner decision |
 | `claude native binary not installed` during build | npm skipped the platform package | rebuild with `--build-arg NPM_REGISTRY=https://registry.npmmirror.com` |
 | `summa42 case report` fails | wrong `--home` or case ID | fix the spec; do not hand-write the row |
