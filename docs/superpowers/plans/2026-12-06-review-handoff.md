@@ -28,7 +28,7 @@ Paths are relative to the repo root; use `git diff 2db7d4a HEAD -- <path>` to se
 
 | ID | Cluster | Commits | Main paths | Status |
 |---|---|---|---|---|
-| C1 | #186 guardrails, M0, M1, backups, notifications, serve | 2c8b003 (#186), 543f69a, f32f802, 7e3b848, d20d0a1, 6828768 | scripts/verify_docs.py, scripts/check_protected_paths.py, .github/, tests/acceptance, internal/notify, internal/backup, internal/ghtriage, internal/casereport | todo |
+| C1 | #186 guardrails, M0, M1, backups, notifications, serve | 2c8b003 (#186), 543f69a, f32f802, 7e3b848, d20d0a1, 6828768 | scripts/verify_docs.py, scripts/check_protected_paths.py, .github/, tests/acceptance, internal/notify, internal/backup, internal/ghtriage, internal/casereport | REVISE (docs/superpowers/review/C1.md) |
 | C2 | approval outlives Attempt | a187740, cb1c7b9, 5f6564e, 08e32d6, 02c3085, 75ab2be, e735e0f | internal/operations, internal/control, plan 2026-11-13-approval-outlives-attempt.md | todo |
 | C3 | M9 containment | 9864c11, 6f6f9c9, fc948f9, d66c40b, 2f0703c, 92bee3f, bc22988, 515dfe4, 193fddf, 9d774a7, 127999e, 37e5f79 | internal/modelrun, scripts/setup-model-user.sh, internal/texthygiene, spec 2026-11-25-separate-reviewer-user-design.md | REVISE (docs/superpowers/review/C3.md) |
 | C4 | M1A-T2 leases, M1A-T8 proxy | 94e2933, 696b3a8, af38682, 543201d, 7d2fe62, 7b94be7, e6b2ac3 | internal/execution, internal/scheduler, internal/teb (proxy, OAuth, fetch, registry), internal/runtime | REVISE (docs/superpowers/review/C4.md) |
