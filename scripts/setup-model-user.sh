@@ -476,7 +476,6 @@ _import_cli() {
 purge_overscoped_logins() {
   local role="$1" home="$2" rel tmp
   tmp="$(mktemp)" || return 1
-  trap 'rm -f -- "$tmp"' RETURN
   for rel in $(model_home_login_files); do
     [ "$rel" = ".copilot/mcp-config.json" ] && continue
     if "run_as_$role" test ! -L "$home/$rel" -a -f "$home/$rel"; then
@@ -494,6 +493,7 @@ purge_overscoped_logins() {
       fi
     fi
   done
+  rm -f -- "$tmp"
 }
 
 verify_cross_home_isolation() {
