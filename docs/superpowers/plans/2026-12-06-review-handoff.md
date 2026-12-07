@@ -44,3 +44,8 @@ Suggested order by risk: C5, C4, C3, C6, C8, C1, C2, C7.
 - Give one cluster per session and let it read commit by commit; do not hand over the whole 36k-line diff.
 - A second, different model should re-read only the H and M findings and mark each confirmed or rejected with a line reference.
 - Keep fixes as separate task branches per R1; findings files are the only output of a review session.
+
+## Result
+
+All eight clusters are reviewed. Recommendations and the fix plan (cards F00 to F48, written for Sonnet-class
+models) are in `docs/superpowers/review/fix-plan.md`.
