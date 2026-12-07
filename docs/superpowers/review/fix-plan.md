@@ -51,9 +51,64 @@ Read this section and AGENTS.md before every card. Plan rules R1 to R12 still ap
    - `O`: needs a design decision. Opus or the Owner writes a short decision note first, in the card's PR or a spec amendment. After that, the build part is `S`.
    - `OWNER`: touches a protected path (R5), or needs the Owner's signature or decision. Prepare the PR, but do not merge it.
 
-   A weaker model must skip `O` and `OWNER` cards rather than guess.
+   A weaker model must skip `O` and `OWNER` cards rather than guess. Section 2.1 lists exactly when to stop and hand over.
 8. **Ordering.** Waves run in order. Cards inside a wave are independent unless `After:` says otherwise, so they can be done in parallel or in any order.
 9. **Done.** The card is done when all of these hold: its test passes, verification passes, the docs are fixed, and the finding lines in the card are addressed. Then set the card's status in the table at the end of this file.
+
+### 2.1 Stop and hand over to Opus
+
+This applies to Antigravity, Gemini, Sonnet, DeepSeek, Big Pickle and every other model that is not Opus. When any
+trigger below fires, **stop writing code at once**. Do not try a workaround, do not guess, and do not "fix it a little".
+Write the handover described below, set the card's status to `needs Opus`, and end the session. Stopping is the correct
+outcome, not a failure.
+
+**Stop before starting the card if:**
+
+- S1. The card's tier is `O`, and the card's PR has no decision note from Opus or the Owner yet.
+- S2. The card's tier is `OWNER`. Prepare the branch if the card says so, but do not merge, and say that the Owner must act.
+- S3. An `After:` card is not merged yet.
+
+**Stop during the card if:**
+
+- S4. The test-first step cannot be made to fail for the reason the finding gives. Either the test passes on unchanged
+  code, or it fails for another reason. The finding may be wrong or the code may have moved.
+- S5. The code at the cited `file:line` does not match the finding, and you cannot find the same code within about
+  50 lines or by grep.
+- S6. The fix needs a file the card does not list, or a new migration, or a new package. The exception is a `_test.go`
+  file next to a listed file.
+- S7. The fix touches a protected path (`scripts/check_protected_paths.py` lists them). Examples: `AGENTS.md`,
+  `internal/modelrun/`, `internal/approvals/`, `internal/emergency/`, `.github/`, `go.mod`, `Makefile`,
+  `scripts/setup-model-user.sh`.
+- S8. The fix would change what a gate allows, beyond what the card's Change line says. A gate is a security check,
+  scope check, policy, approval, data class or containment check.
+- S9. Two attempts to make the new test pass have failed. Another attempt means a third.
+- S10. An existing test fails, other than the known root noise ("can read ... refusing to start"), and the cause is not
+  obvious from the card's change.
+- S11. The card, the spec and the code disagree on what the behaviour should be.
+- S12. You are not sure. If you would have to write "I assume", "probably" or "it seems" in the PR, that is a stop.
+
+**Stop after the card if:**
+
+- S13. The card's tier is `S+`. Open the PR as a draft, fill in the handover with "ready for Opus review", and do not
+  merge. Opus (or the Owner) reviews the diff and merges.
+
+**Handover.** Put it at the top of the draft PR body, or in `docs/superpowers/review/handover/<card>.md` when there is no
+PR yet:
+
+```
+## HANDOVER TO OPUS
+Card: F<nn>   Trigger: S<n>   Model: <your model name>
+Branch / commit: <branch> @ <sha>
+Done so far: <one line per finished step; "nothing" is fine>
+Stopped because: <the exact observation: file:line, command, output (shortest relevant part)>
+Question for Opus: <one question that, once answered, lets a cheap model continue>
+Do not: <anything you suspect is a trap, e.g. "do not widen the scope check">
+```
+
+Then set the card's row in the status table to `needs Opus (S<n>)`.
+
+When Opus answers, it writes the decision under the handover. The card goes back to `todo` with the same tier, or to
+`S` if the decision removes the need for judgement, and any model can continue from the decision.
 
 ## 3. Fix cards
 
