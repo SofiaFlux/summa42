@@ -33,7 +33,7 @@ Paths are relative to the repo root; use `git diff 2db7d4a HEAD -- <path>` to se
 | C3 | M9 containment | 9864c11, 6f6f9c9, fc948f9, d66c40b, 2f0703c, 92bee3f, bc22988, 515dfe4, 193fddf, 9d774a7, 127999e, 37e5f79 | internal/modelrun, scripts/setup-model-user.sh, internal/texthygiene, spec 2026-11-25-separate-reviewer-user-design.md | REVISE (docs/superpowers/review/C3.md) |
 | C4 | M1A-T2 leases, M1A-T8 proxy | 94e2933, 696b3a8, af38682, 543201d, 7d2fe62, 7b94be7, e6b2ac3 | internal/execution, internal/scheduler, internal/teb (proxy, OAuth, fetch, registry), internal/runtime | REVISE (docs/superpowers/review/C4.md) |
 | C5 | M1A-T3 agentic implement | e2f9ce0, 8dddf55, 77ecf81, 8d41f96, 25f5a7e, f17d784, f3b74ca | internal/teb, internal/repoworkspace, internal/ghtriage/climodel, cmd/summa42-box, spec 2026-11-26-agentic-workspace-executor-design.md | BLOCK (docs/superpowers/review/C5.md) |
-| C6 | M1A-T4, T7, T5 | 836e45b, 93c45c4, eb95497, 08bfee3, 6cf8c4b, 2e44956, ad70a6a | checkpoints, dependency gate, git push, greenfield, fan-out; spec 2026-12-01-large-and-greenfield-work-design.md | todo |
+| C6 | M1A-T4, T7, T5 | 836e45b, 93c45c4, eb95497, 08bfee3, 6cf8c4b, 2e44956, ad70a6a | checkpoints, dependency gate, git push, greenfield, fan-out; spec 2026-12-01-large-and-greenfield-work-design.md | BLOCK (docs/superpowers/review/C6.md) |
 | C7 | M1A-T6 parity, #193 audit | 64bf220, c68858f, abf5eff | deploy/sandbox, scripts/parity_benchmark.py, docs/.../current_state.md, README.md (claim drift) | todo |
 | C8 | M2 Projects | 5529d08, 28c05fd, 90afcfe, f5875d4, cb36017, 23c5b0d, 8a0fecb | internal/project, internal/purpose, internal/board, inbox, migration 00040, spec 2026-11-project-scope-design.md | todo |
 
