@@ -61,15 +61,13 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 
 ### Wave 0: decisions (no code)
 
-**F00 `OWNER`: decisions that unblock later cards.**
-- (a) M1A-T5 spec `2026-12-01-large-and-greenfield-work-design.md` is still "Draft for Owner Approval", but its BUILD cards are merged (C6.md:44). Either approve it, with the amendments from F02, F26 and F27, or reopen it.
-- (b) Should the planner produce `sub_tasks` (C6.md:40)? Recommended: no, not until F02 is merged. Remove the fan-out trigger from production until then.
-- (c) Should registry and fetch requests be charged to the model envelope (C4.md:25)? Recommended: no. Give them separate counters and a byte cap.
-- (d) Notifications outside `internal/operations` (C1.md:46). Recommended: accept this as a recorded deviation (R10), and surface `UNKNOWN` sends in `summa42 status` (F44).
-- (e) Greenfield grounding (C6.md:43). Recommended: narrow the spec to "seeded repositories only" for now.
-- (f) Multi-project `serve` pass timeout versus long work (C8.md:23). Recommended: the pass starts or continues a lease and yields. Execution is not bounded by the pass deadline.
-
-Done when: each answer is recorded in the plan (an `OWNER` decision line) or in a spec amendment.
+**F00 `OWNER`: decisions. Done on 2026-12-07.** The Owner decided:
+- (a) The M1A-T5 spec is **approved with amendments**. They are recorded in its §7 (one scope, F02; shared limits, F26; full greenfield, F27; separate registry and fetch caps, F21).
+- (b) The planner does **not** produce `sub_tasks` until F02 is merged. Production refuses a plan carrying them (new card F49).
+- (c) Registry and fetch requests are **not** charged to the model envelope. They get their own per-Attempt request and byte caps (F21).
+- (d) Notifications go **through `internal/operations`**: a send is an external operation with reconciliation, and no deviation is accepted (F44 becomes `O` then `S+`).
+- (e) Greenfield grounding is **implemented in full**, per spec §3.1 and §3.2.3 (F27 becomes `O` then `S+`).
+- (f) A multi-project `serve` pass **starts or continues a lease and yields**. Execution runs under its own lease and the manifest wall time, not under the pass deadline (F32 becomes `S+`).
 
 ### Wave 1: authority and security holes (H findings, small fixes first)
 
@@ -153,6 +151,14 @@ Done when: each answer is recorded in the plan (an `OWNER` decision line) or in 
 - Test first: `test_summa42_completed_requires_acceptance_pass`. A case in `READY_FOR_VERIFICATION` whose acceptance command fails must be `completed: false`.
 - Change: run the same `acceptance_argv` in the same image on a checkout of the Summa42 candidate commit. Define `summa42_completed` from that exit code.
 - Done when: the test passes.
+
+**F49 `S`: production refuses `sub_tasks` until F02 is merged.**
+- Decision F00(b).
+- Findings: C6.md:33, C6.md:40.
+- Files: `internal/ghtriage/plan.go` (plan validation), `internal/ghtriage/agentic_implement.go:161`.
+- Test first: `TestPlanWithSubTasksRefusedInProduction`. A plan carrying `sub_tasks` fails validation, and no fan-out runs.
+- Change: reject a non-empty `SubTasks` in plan validation, with an error naming this card. The fan-out tests construct their input directly and keep running.
+- Done when: the test passes. F02's PR removes this refusal, and says so in its body.
 
 ### Wave 2: make the agentic path real (C5)
 
@@ -239,8 +245,8 @@ Done when: each answer is recorded in the plan (an `OWNER` decision line) or in 
   - `TestCredentialFileSymlinkRefused`
 - Change: take an exclusive `flock`, re-read the file, and refresh only if the token is still expired. Write the file first, then swap the in-memory credentials. Open with `O_NOFOLLOW` and `fstat` the mode and UID.
 
-**F21 `O` then `S`: wire the registry proxy.**
-- After: F00(c).
+**F21 `S+`: wire the registry proxy.**
+- Decision F00(c): registry and fetch requests have their own caps and are not charged to the model envelope.
 - Findings: C4.md:23 to C4.md:25.
 - Files: `cmd/summa42-box/ghimplement.go:154-182`, `internal/teb/registry_proxy.go`, `internal/teb/agentic_proxy.go:333-335`.
 - Test first:
@@ -285,7 +291,16 @@ Done when: each answer is recorded in the plan (an `OWNER` decision line) or in 
   - `TestMergedCandidateCountsDiffBytes`
 - Change: use `--force-with-lease=refs/heads/<head>:`. Fall back to push only when the mode allows it and the cause is the size limit. Compute the merged diff bytes.
 
-**F27 `OWNER`:** greenfield grounding is resolved by the F00(e) decision. If the decision is "narrow the spec", make it a docs-only change, tier `S`.
+**F27 `O` then `S+`: full greenfield grounding.**
+- Decision F00(e): implement spec §3.1 and §3.2.3 in full.
+- Findings: C6.md:43.
+- Decision (Opus), before the build: a short note in the PR fixing what `Capture` pins for an empty or scaffold-only repository (marker file or empty-tree snapshot), how the planner grounds on it, and how replay checks it.
+- Files: `internal/repoworkspace` (`Capture`), `internal/ghtriage/planner.go`, the greenfield tests.
+- Test first:
+  - `TestGreenfieldEmptyRepositoryPlansAndPublishes`: starts from an empty repository, not a seeded one.
+  - `TestGreenfieldScaffoldOnlyGrounding`
+  - `TestGreenfieldPinnedSnapshotCheckedOnReplay`
+- Done when: the tests pass, and the spec's §3 matches the code.
 
 ### Wave 5: Projects (C8)
 
@@ -319,7 +334,13 @@ Done when: each answer is recorded in the plan (an `OWNER` decision line) or in 
   - the same test for `Prepare`
 - Change: move the card inside the assessment transaction, or reconcile on replay.
 
-**F32 `O`:** pass timeout versus long work, resolved by the F00(f) decision. The build part is `S`.
+**F32 `S+`: a Project pass starts work and yields.**
+- After: F05, F06.
+- Decision F00(f): the pass only starts or continues a lease and moves to the next Project. Execution runs under its own lease and the manifest wall time.
+- Findings: C8.md:23.
+- Files: `cmd/summa42-box/serve.go` (lines 348 and 425-426), `cmd/summa42-box/project_manifest.go:263-265`.
+- Test first: `TestLongWorkerStepNotCancelledByPassTimeout`. A worker step longer than `--project-timeout` keeps running, and the next Project's pass still starts on time.
+- Change: launch the worker step detached from the pass context. The step is bound by its lease and wall time. Track running steps per Project so that a Project with a running step is not started twice.
 
 ### Wave 6: containment (C3)
 
@@ -398,10 +419,16 @@ Done when: each answer is recorded in the plan (an `OWNER` decision line) or in 
 - Test first: `TestRestoreReconcilesInsteadOfReplaying`. After a restore, a `PREPARED` operation is `OUTCOME_UNKNOWN` with `reconciliation_required = 1`, and approvals consumed after the backup are not usable.
 - Change: mark open operations for reconciliation during restore. Refuse a backup older than the newest known one unless `--allow-older` is given.
 
-**F44 `S`: `UNKNOWN` notifications are visible.**
-- After: F00(d).
-- Findings: C1.md:46.
-- Change: show `UNKNOWN` outbox rows in `summa42 status`, and record the deviation in the M3-T3 card.
+**F44 `O` then `S+`: notifications go through the commitment boundary.**
+- Decision F00(d): a notification send is an external operation in `internal/operations` (LOW risk), and a lost acknowledgement is reconciled. No deviation is accepted.
+- Findings: C1.md:46, plus the L findings at C1.md:65 and C1.md:69.
+- Decision (Opus), before the build: name the provider and descriptor type for a Discord send, decide what the reconciliation lookup is (Discord gives no lookup by our ID, so a lost acknowledgement may have to become "sent at most once, outcome UNKNOWN, shown to the Owner"), and decide how the existing outbox rows migrate.
+- Files: `internal/notify`, `cmd/summa42-box/notifier.go`, `internal/operations` (a new provider registration).
+- Test first:
+  - `TestNotificationDispatchedThroughOperation`
+  - `TestLostNotificationAckIsReconciledNotDropped`
+  - `TestUnknownNotificationVisibleInStatus`
+- Change: route each send through `Prepare`/`Dispatch`. Add the "backup fails" event kind. Set `CheckRedirect` to refuse redirects.
 
 ### Wave 9: benchmark and docs (C7)
 
@@ -451,7 +478,7 @@ Tier `S`.
 
 | Card | Tier | Status |
 |---|---|---|
-| F00 | OWNER | todo |
+| F00 | OWNER | done (2026-12-07) |
 | F01 | S+ | todo |
 | F02 | O→S+ | todo |
 | F03 | S | todo |
@@ -471,18 +498,18 @@ Tier `S`.
 | F18 | S | todo |
 | F19 | S | todo |
 | F20 | S | todo |
-| F21 | O→S | todo |
+| F21 | S+ | todo |
 | F22 | S | todo |
 | F23 | S | todo |
 | F24 | O→S | todo |
 | F25 | S | todo |
 | F26 | S / O | todo |
-| F27 | OWNER | todo |
+| F27 | O→S+ | todo |
 | F28 | S | todo |
 | F29 | S | todo |
 | F30 | S | todo |
 | F31 | S | todo |
-| F32 | O | todo |
+| F32 | S+ | todo |
 | F33 | S | todo |
 | F34 | S | todo |
 | F35 | S | todo |
@@ -494,11 +521,12 @@ Tier `S`.
 | F41 | OWNER | todo |
 | F42 | OWNER | todo |
 | F43 | S+ | todo |
-| F44 | S | todo |
+| F44 | O→S+ | todo |
 | F45 | S | todo |
 | F46 | S | todo |
 | F47 | S | todo |
 | F48 | S | todo |
+| F49 | S | todo |
 
-Recommended start for cheap models: F48, F04, F08, F03, F07, F18, F39 (each under an hour, no design needed).
-Opus time is best spent on F00 with the Owner, then F02, F12, F24, and reviewing the `S+` diffs.
+Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
+Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, and on reviewing the `S+` diffs.

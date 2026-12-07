@@ -1,6 +1,6 @@
 # M1A-T5 Design Spec: Large Changes, Greenfield Repositories, and Parallel Child Tasks
 
-**Status:** Draft for Owner Approval (`M1A-T5` `DESIGN`)
+**Status:** Approved by Owner on 2026-12-07, with the amendments in §7 (`M1A-T5` `DESIGN`)
 **Depends:** `M1A-T1` (approved), `M1A-T3` (merged), `M1A-T4` (merged), `M1A-T7` (merged), `M1A-T8` (merged)
 
 ## 1. Problem Statement and Goal
@@ -97,3 +97,20 @@ An accepted Plan may declare ordered or independent sub-tasks (`SubTasks []SubTa
 ## 6. Exit Criteria for Spec Approval
 
 Owner approval of this spec (`M1A-T5` `DESIGN`) authorizes opening and implementing the three follow-on `BUILD` cards (`M1A-T5-a`, `M1A-T5-b`, `M1A-T5-c`) in strict `Depends` order after `M1A-T3`, `M1A-T4`, `M1A-T7`, and `M1A-T8`.
+
+## 7. Owner approval and amendments (2026-12-07)
+
+The Owner approved this spec after the BUILD cards had merged (review C6, `docs/superpowers/review/C6.md`). The approval
+carries these amendments. Where they conflict with the sections above, the amendments win.
+
+1. **One scope (fix card F02).** Collection, replay and fan-out use one scope:
+   (accepted plan `AllowedPaths`) ∩ (manifest `allowed_paths` ∪ `allowed_prefixes`), minus pipeline paths. An empty
+   scope refuses. Greenfield replaces only the manifest part, and only for a repository the signed manifest marks greenfield.
+2. **Sub-tasks.** Until F02 is merged, production refuses a plan that carries `sub_tasks` (fix card F49). After F02,
+   sub-task paths must be a subset of the scope in item 1. Turning sub-tasks on in the planner prompt is a separate decision.
+3. **Limits (fix card F26).** Implement and review share one default for path and byte limits. Until the chunked review
+   projection of §2.2 exists, manifest validation refuses limits above the review limits.
+4. **Greenfield (fix card F27).** Full greenfield grounding (§3.1 empty or scaffold-only repositories, §3.2.3 `Capture`
+   and planner pinning) is required and is built as card F27.
+5. **Registry and fetch budget (fix card F21).** Registry and mediated-fetch requests are not charged to the model
+   envelope. They have their own per-Attempt request and byte caps.
