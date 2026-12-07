@@ -28,3 +28,10 @@ implementing anything, read its sections 1 to 4. Its section 3 (rules R1 to R12)
 binding: one task card per branch and draft pull request, tests first, no package or
 table without a caller in `cmd/`, no fabricated results, protected paths need the Owner,
 no channel between agents except evidence handed to the Box.
+
+## Current work: review fixes
+
+The changes since the development plan were reviewed on 2026-12-06/07. Until its status table is done, work comes from
+`docs/superpowers/review/fix-plan.md`: read its section 2 (rules for the fixing agent) before any card, take one card
+per branch, and skip cards marked `O` or `OWNER` unless the Owner or a stronger model has recorded the decision.
+The findings each card cites are in `docs/superpowers/review/C1.md` to `C8.md`.
