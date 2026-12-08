@@ -55,7 +55,9 @@ type fanoutFixture struct {
 	cases         *workflowcase.Service
 	execSvc       *execution.Service
 	verifSvc      *verification.Service
+	manifests     *runmanifest.Service
 	evidenceStore *evidence.Store
+	driver        *Driver
 	missionID     domain.ID
 	envelope      domain.ID
 	caseID        domain.ID
@@ -85,8 +87,9 @@ func newFanoutFixture(t *testing.T) *fanoutFixture {
 		envelope, 100, clk.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
+	driver := NewDriver(cases, execSvc, verifSvc, manifests, evidenceStore, clk)
 	return &fanoutFixture{ctx: ctx, store: store, clock: clk, cases: cases, execSvc: execSvc, verifSvc: verifSvc,
-		evidenceStore: evidenceStore, missionID: mission, envelope: envelope}
+		manifests: manifests, evidenceStore: evidenceStore, driver: driver, missionID: mission, envelope: envelope}
 }
 
 // registerRevision materializes the fixture case and its triage task, and
@@ -333,10 +336,18 @@ func (f *fanoutFixture) fanoutStage(t *testing.T, cfg GroundingConfig, subTasks 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Materialize the implementation task with the exact template
+	// Implementer.prepare uses, so a later Prepare on the same case reuses it
+	// instead of tripping the idempotency conflict.
+	expected := ImplementationRecord{Schema: ImplementationVersion, CaseID: c3.ID, WorkID: c3.CurrentWorkID,
+		PlanEvidenceID: object.ID, ContextEvidenceID: srcObj.ID, ReviewEvidenceID: revObj.ID}
+	payload, _ := json.Marshal(expected)
 	parentTask, err := f.cases.MaterializeTask(f.ctx, f.execSvc, c3.ID, c3.CurrentWorkID, execution.TaskRequest{
-		Objective:          "Implement accepted issue plan (F49 fan-out fixture)",
-		AcceptanceCriteria: []string{"Exact candidate, real validation and independent code review before acceptance"},
-		ResourceEnvelopeID: f.envelope,
+		Objective:           "Implement accepted issue plan " + string(object.ID),
+		PayloadJSON:         payload,
+		AcceptanceCriteria:  []string{"Exact candidate, real validation and independent code review before acceptance"},
+		RequiredEnforcement: domain.EnforcementUnenforced,
+		ResourceEnvelopeID:  f.envelope,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -495,6 +506,12 @@ func readyFanOutStage(t *testing.T, subTasks []PlanSubTask, stepBody string, com
 	f := newFanoutFixture(t)
 	taskID := f.registerRevision(t)
 	f.completeTaskWithDecision(t, taskID, fanoutReadyToPlanDecision(42, fanoutRevision))
+	// The driver verifies the decision and writes the accepted triage index
+	// (loadPlan's "accepted triage citation"), exactly as the production tick does.
+	result, err := f.driver.Tick(f.ctx, f.missionID)
+	if err != nil || len(result.Failures) != 0 || result.Accepted != 1 {
+		t.Fatalf("driver tick: result=%+v err=%v", result, err)
+	}
 
 	dir := t.TempDir()
 	run := func(args ...string) string {
@@ -787,6 +804,51 @@ func TestImplementerRefusesStoredSubTasksPlan(t *testing.T) {
 		s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState)
 	if err == nil {
 		t.Fatal("expected the implementation to refuse a plan carrying sub_tasks (F49)")
+	}
+	for _, want := range []string{"sub_tasks", "F49"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("refusal must name %q, got: %v", want, err)
+		}
+	}
+	if res.Record != nil {
+		t.Fatalf("refusal must not produce an implementation record, got %+v", res.Record)
+	}
+	if n := s.containerCount(t); n != 0 {
+		t.Fatalf("refusal must not start any sandbox, mock Docker created %d containers", n)
+	}
+	var childCount int
+	if err := s.f.store.DB().QueryRowContext(s.f.ctx,
+		`SELECT count(*) FROM tasks WHERE parent_task_id = ?`, s.parentTask.ID).Scan(&childCount); err != nil {
+		t.Fatal(err)
+	}
+	if childCount != 0 {
+		t.Fatalf("refusal must not materialize child tasks, found %d", childCount)
+	}
+	var attemptState string
+	if err := s.f.store.DB().QueryRowContext(s.f.ctx,
+		`SELECT state FROM attempts WHERE task_id = ? ORDER BY rowid DESC LIMIT 1`, s.parentTask.ID).Scan(&attemptState); err != nil {
+		t.Fatal(err)
+	}
+	if attemptState != "FAILED" {
+		t.Fatalf("refused attempt state = %q, want FAILED", attemptState)
+	}
+}
+
+// TestPrepareRefusesStoredSubTasksPlan drives the full production resume chain
+// (Prepare -> loadInput -> loadPlan -> runAgenticAttempt) against a stored
+// sub_tasks plan - the exact path named in the F49 review finding - and locks
+// the refusal end to end.
+func TestPrepareRefusesStoredSubTasksPlan(t *testing.T) {
+	subTasks := []PlanSubTask{
+		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
+		{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
+	}
+	s := readyFanOutStage(t, subTasks, `true`)
+	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
+
+	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+	if err == nil {
+		t.Fatal("expected Prepare to refuse a stored sub_tasks plan (F49)")
 	}
 	for _, want := range []string{"sub_tasks", "F49"} {
 		if !strings.Contains(err.Error(), want) {

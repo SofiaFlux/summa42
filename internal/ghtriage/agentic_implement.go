@@ -163,7 +163,7 @@ func (i *Implementer) runAgenticAttempt(
 		// (scope intersection) lands. The refusal is at the consumption point,
 		// not only in plan validation: a plan stored before F49 that reaches
 		// the implementer on resume must not fan out. F02 removes this refusal.
-		return fail(errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)"))
+		return fail(&planFailure{class: "validation", err: errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")})
 	}
 
 	boxRepo, collected, err := i.executeSandboxBundleAttempt(runCtx, sandboxBundleParams{
