@@ -44,3 +44,33 @@ func TestPlanWithSubTasksRefusedInProduction(t *testing.T) {
 		t.Fatalf("error should name the card (F49), got: %v", err)
 	}
 }
+
+func TestPlannerRefusesSubTasksFromModel(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	model.output = ghtriage.PlanOutput{
+		Summary: "Fix the save crash",
+		Steps:   []ghtriage.PlanStep{{Objective: "Fix save", DoneWhen: "The regression test passes"}},
+		SubTasks: []ghtriage.PlanSubTask{{
+			Objective:       "Implement the fix",
+			DoneWhen:        "The fix is committed",
+			AllowedPrefixes: []string{"internal/"},
+		}},
+	}
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Planned != 0 || len(result.Failures) != 1 {
+		t.Fatalf("a model-returned sub_tasks plan must be refused as a plan failure: result=%+v", result)
+	}
+	if !strings.Contains(result.Failures[0], "sub_tasks") || !strings.Contains(result.Failures[0], "F49") {
+		t.Fatalf("refusal must name sub_tasks and F49, got: %v", result.Failures[0])
+	}
+	if model.calls != 1 {
+		t.Fatalf("model calls = %d, want 1", model.calls)
+	}
+	if n := f.assessmentCount(t, fixtureRevision); n != 0 {
+		t.Fatalf("refused plan must not advance the case: assessments=%d", n)
+	}
+}
