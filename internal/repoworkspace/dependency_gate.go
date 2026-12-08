@@ -107,13 +107,28 @@ func AnalyzeDependencyChanges(ctx context.Context, repoDir, baseSHA, tipSHA stri
 		spec := specsByPath[mp]
 		baseDeps := map[string]string{}
 		if baseFile, bErr := ReadFile(ctx, repoDir, baseSHA, mp, MaxContextBytes); bErr == nil {
-			baseDeps = parseDependenciesByFile(spec, mp, baseFile.Content)
+			baseDeps, _ = parseDependenciesByFile(spec, mp, baseFile.Content)
+		}
+		// A manifest that is gone at the tip cannot add dependencies. A
+		// manifest that exists at the tip but cannot be read or parsed must
+		// hold the candidate (F03): fail closed, never skip.
+		tipEntry, lsErr := runSafeGit(ctx, defaultGitTimeout, repoDir, "ls-tree", "-z", tipSHA, "--", mp)
+		if lsErr != nil {
+			return nil, fmt.Errorf("check manifest %q at tip: %w", mp, lsErr)
+		}
+		if strings.TrimSpace(string(tipEntry)) == "" {
+			continue // Manifest deleted
 		}
 		tipFile, tErr := ReadFile(ctx, repoDir, tipSHA, mp, MaxContextBytes)
 		if tErr != nil {
-			continue // Manifest deleted
+			held = append(held, unparseableManifestChange(spec, mp, tErr))
+			continue
 		}
-		tipDeps := parseDependenciesByFile(spec, mp, tipFile.Content)
+		tipDeps, pErr := parseDependenciesByFile(spec, mp, tipFile.Content)
+		if pErr != nil {
+			held = append(held, unparseableManifestChange(spec, mp, pErr))
+			continue
+		}
 
 		names := make([]string, 0, len(tipDeps))
 		for name := range tipDeps {
@@ -183,6 +198,17 @@ func lookupPrevVersion(ecosystem string, base map[string]string, name string) (s
 
 var semverMajorRE = regexp.MustCompile(`v?(\d+)`)
 
+// plainSemverRangeRE accepts plain version and range specs: optional range
+// operator (^ ~ = == >= <= > < !=), optional v prefix, 1 to 3 numeric or
+// wildcard segments, optional prerelease/build suffix. Anything else (aliases
+// such as npm:evil@4.0.0, git+https:// and file: URLs, dist tags, inline
+// tables, unpinned sources) is not a plain semver range and must hold.
+var plainSemverRangeRE = regexp.MustCompile(`^[~^=><!]{0,2}v?(\d+|[xX*])(\.(\d+|[xX*])){0,2}([-+][0-9A-Za-z.+-]*)?$`)
+
+func isPlainSemverRange(spec string) bool {
+	return plainSemverRangeRE.MatchString(strings.TrimSpace(spec))
+}
+
 func parseMajorInt(ver string) (int, bool) {
 	v := strings.TrimSpace(ver)
 	v = strings.TrimLeft(v, "^~>=<! ")
@@ -198,6 +224,11 @@ func sameMajorVersion(oldVer, newVer string) bool {
 	if strings.TrimSpace(oldVer) == strings.TrimSpace(newVer) {
 		return true
 	}
+	// A spec the gate cannot classify as a plain semver range (alias, URL,
+	// path, dist tag, unpinned) is never treated as same-major (F03).
+	if !isPlainSemverRange(oldVer) || !isPlainSemverRange(newVer) {
+		return false
+	}
 	m1, ok1 := parseMajorInt(oldVer)
 	m2, ok2 := parseMajorInt(newVer)
 	if !ok1 || !ok2 {
@@ -206,26 +237,43 @@ func sameMajorVersion(oldVer, newVer string) bool {
 	return m1 == m2
 }
 
-func parseDependenciesByFile(spec ManifestSpec, filePath, content string) map[string]string {
+// unparseableManifestChange builds the hold packet for a manifest that changed
+// at the tip but the gate cannot read or parse (F03): the candidate is held
+// for Owner review instead of passing silently.
+func unparseableManifestChange(spec ManifestSpec, manifestPath string, cause error) DependencyChange {
+	return DependencyChange{
+		Ecosystem:    spec.Ecosystem,
+		Name:         manifestPath,
+		Version:      "",
+		ChangeKind:   "unparseable_manifest",
+		ManifestPath: manifestPath,
+		UsedFor:      "manifest changed at tip but the dependency gate cannot verify it: " + cause.Error(),
+	}
+}
+
+// parseDependenciesByFile returns the declared dependencies of one manifest.
+// An error means the manifest could not be parsed; callers must hold the
+// candidate on an unparseable tip manifest (F03), never treat it as empty.
+func parseDependenciesByFile(spec ManifestSpec, filePath, content string) (map[string]string, error) {
 	base := strings.ToLower(path.Base(filePath))
 	switch {
 	case base == "go.mod":
-		return parseGoMod(content)
+		return parseGoMod(content), nil
 	case base == "go.sum":
-		return parseGoSum(content)
+		return parseGoSum(content), nil
 	case base == "package.json":
-		return parsePackageJSON(content)
+		return parsePackageJSON(base, content)
 	case base == "package-lock.json" || base == "npm-shrinkwrap.json":
-		return parsePackageLockJSON(content)
+		return parsePackageLockJSON(base, content)
 	case strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt"):
-		return parseRequirementsTxt(content)
+		return parseRequirementsTxt(content), nil
 	case strings.HasSuffix(base, ".csproj"):
-		return parseCsproj(content)
+		return parseCsproj(base, content)
 	case base == "cargo.toml":
-		return parseCargoToml(content)
+		return parseCargoToml(content), nil
 	default:
 		_ = spec
-		return parseGenericDeps(content)
+		return parseGenericDeps(content), nil
 	}
 }
 
@@ -276,7 +324,7 @@ func parseGoSum(content string) map[string]string {
 	return out
 }
 
-func parsePackageJSON(content string) map[string]string {
+func parsePackageJSON(base, content string) (map[string]string, error) {
 	var parsed struct {
 		Dependencies         map[string]string `json:"dependencies"`
 		DevDependencies      map[string]string `json:"devDependencies"`
@@ -284,7 +332,7 @@ func parsePackageJSON(content string) map[string]string {
 		OptionalDependencies map[string]string `json:"optionalDependencies"`
 	}
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return map[string]string{}
+		return nil, fmt.Errorf("manifest %q is not valid JSON: %v", base, err)
 	}
 	out := map[string]string{}
 	for _, m := range []map[string]string{parsed.OptionalDependencies, parsed.PeerDependencies, parsed.DevDependencies, parsed.Dependencies} {
@@ -292,10 +340,10 @@ func parsePackageJSON(content string) map[string]string {
 			out[k] = v
 		}
 	}
-	return out
+	return out, nil
 }
 
-func parsePackageLockJSON(content string) map[string]string {
+func parsePackageLockJSON(base, content string) (map[string]string, error) {
 	var parsed struct {
 		Packages map[string]struct {
 			Version string `json:"version"`
@@ -305,7 +353,7 @@ func parsePackageLockJSON(content string) map[string]string {
 		} `json:"dependencies"`
 	}
 	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return map[string]string{}
+		return nil, fmt.Errorf("manifest %q is not valid JSON: %v", base, err)
 	}
 	out := map[string]string{}
 	for k, v := range parsed.Dependencies {
@@ -318,16 +366,24 @@ func parsePackageLockJSON(content string) map[string]string {
 			out[trimmed] = v.Version
 		}
 	}
-	return out
+	return out, nil
 }
 
-var reqLineRE = regexp.MustCompile(`^([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*(?:(===|==|~=,>=|<=|>|<)\s*([^\s;#]+))?`)
+// reqLineRE matches a requirement name plus an optional PEP 508 operator and
+// version. The operator list is ordered longest-first so === wins over ==.
+var reqLineRE = regexp.MustCompile(`^([A-Za-z0-9._-]+)(?:\[[^\]]+\])?\s*(?:(===|==|~=|!=|>=|<=|>|<)\s*([^\s;#]+))?`)
 
 func parseRequirementsTxt(content string) map[string]string {
 	out := map[string]string{}
 	for _, rawLine := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "-") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Option lines (-e, --extra-index-url, -r, ...) add install sources.
+		// Record them so a new or changed line holds for Owner review (F03).
+		if strings.HasPrefix(line, "-") {
+			out[requirementOptionKey(line)] = ""
 			continue
 		}
 		if semi := strings.IndexByte(line, ';'); semi >= 0 {
@@ -345,7 +401,17 @@ func parseRequirementsTxt(content string) map[string]string {
 	return out
 }
 
-func parseCsproj(content string) map[string]string {
+// requirementOptionKey normalises a requirements option line (trimmed, single
+// spaces, trailing comment dropped) so the same option at base and tip maps
+// to the same dependency key.
+func requirementOptionKey(line string) string {
+	if hash := strings.Index(line, " #"); hash >= 0 {
+		line = line[:hash]
+	}
+	return "option: " + strings.Join(strings.Fields(line), " ")
+}
+
+func parseCsproj(base, content string) (map[string]string, error) {
 	type pkgRef struct {
 		Include   string `xml:"Include,attr"`
 		Update    string `xml:"Update,attr"`
@@ -360,7 +426,7 @@ func parseCsproj(content string) map[string]string {
 	}
 	var doc projectXML
 	if err := xml.Unmarshal([]byte(content), &doc); err != nil {
-		return map[string]string{}
+		return nil, fmt.Errorf("manifest %q is not valid XML: %v", base, err)
 	}
 	out := map[string]string{}
 	for _, ig := range doc.ItemGroups {
@@ -378,27 +444,108 @@ func parseCsproj(content string) map[string]string {
 			}
 		}
 	}
-	return out
+	return out, nil
+}
+
+var cargoDepRoots = map[string]bool{"dependencies": true, "dev-dependencies": true, "build-dependencies": true}
+
+// cargoDepSection reports whether a TOML section declares dependencies:
+// dependencies, dev-dependencies, build-dependencies, and their target.*
+// and workspace.* variants (F03: every Cargo dependency table is parsed).
+func cargoDepSection(sec string) bool {
+	segs := strings.Split(sec, ".")
+	if cargoDepRoots[segs[len(segs)-1]] {
+		return true
+	}
+	return len(segs) >= 2 && cargoDepRoots[segs[len(segs)-2]]
+}
+
+// cargoPerDepTable returns the dependency name when the section is a
+// [dependencies.<name>] style per-dependency table.
+func cargoPerDepTable(sec string) (string, bool) {
+	segs := strings.Split(sec, ".")
+	if len(segs) >= 2 && cargoDepRoots[segs[len(segs)-2]] {
+		return segs[len(segs)-1], true
+	}
+	return "", false
+}
+
+var cargoInlineVersionRE = regexp.MustCompile(`version\s*=\s*"([^"]*)"`)
+
+// cargoInlineVersion pulls the version out of an inline table
+// ({ version = "1.2", features = [...] }); a non-version inline table
+// (git, path) keeps its raw value so the plain-semver check holds it.
+func cargoInlineVersion(v string) string {
+	if strings.HasPrefix(v, "{") {
+		if m := cargoInlineVersionRE.FindStringSubmatch(v); m != nil {
+			return m[1]
+		}
+	}
+	return v
+}
+
+// cargoTableVersion picks the spec for a [dependencies.<name>] table: a git
+// or path source wins over version because a source change must hold.
+func cargoTableVersion(a map[string]string) string {
+	if a["git"] != "" {
+		return a["git"]
+	}
+	if a["path"] != "" {
+		return a["path"]
+	}
+	return a["version"]
+}
+
+// tomlValue trims a quoted string or a trailing comment from a TOML value.
+func tomlValue(v string) string {
+	if strings.HasPrefix(v, `"`) {
+		if end := strings.Index(v[1:], `"`); end >= 0 {
+			return v[1 : 1+end]
+		}
+	}
+	if i := strings.Index(v, " #"); i >= 0 {
+		v = strings.TrimSpace(v[:i])
+	}
+	return v
 }
 
 func parseCargoToml(content string) map[string]string {
 	out := map[string]string{}
-	inDeps := false
+	perDepAttrs := map[string]map[string]string{}
+	sec := ""
 	for _, rawLine := range strings.Split(content, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			sec := strings.ToLower(strings.Trim(line, "[] "))
-			inDeps = sec == "dependencies" || strings.HasSuffix(sec, ".dependencies")
+			sec = strings.ToLower(strings.Trim(line, "[] "))
 			continue
 		}
-		if inDeps {
-			if k, v, ok := strings.Cut(line, "="); ok {
-				out[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"`)
-			}
+		if !cargoDepSection(sec) {
+			continue
 		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.Trim(strings.TrimSpace(k), `"`)
+		v = tomlValue(strings.TrimSpace(v))
+		if dep, isPerDepTable := cargoPerDepTable(sec); isPerDepTable {
+			if a := perDepAttrs[dep]; a == nil {
+				perDepAttrs[dep] = map[string]string{k: v}
+			} else {
+				a[k] = v
+			}
+			continue
+		}
+		if k == "" || v == "" {
+			continue
+		}
+		out[k] = cargoInlineVersion(v)
+	}
+	for dep, a := range perDepAttrs {
+		out[dep] = cargoTableVersion(a)
 	}
 	return out
 }
