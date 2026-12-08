@@ -1,7 +1,11 @@
 package ghtriage_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,9 +15,14 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/evidence"
+	"github.com/SofiaFlux/summa42/internal/execution"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
 	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	"github.com/SofiaFlux/summa42/internal/teb"
+	"github.com/SofiaFlux/summa42/internal/verification"
+	"github.com/SofiaFlux/summa42/internal/workflow"
+	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
 
 type fanoutPlanModel struct {
@@ -28,6 +37,152 @@ func (m *fanoutPlanModel) Plan(_ context.Context, _ ghtriage.PlanInput) (ghtriag
 		},
 		SubTasks: m.subTasks,
 	}, nil
+}
+
+// injectFanOutPlan writes a plan record carrying sub_tasks directly.
+// F49 blocks sub_tasks in production plan validation until F02 lands; fan-out
+// mechanics tests keep using this helper to exercise the executor path.
+func injectFanOutPlan(t *testing.T, f *driverFixture, cfg ghtriage.GroundingConfig, subTasks []ghtriage.PlanSubTask) error {
+	t.Helper()
+	c := f.casesByRev[fixtureRevision]
+	// Reuse the accepted decision evidence already stored for this case.
+	var decisionID domain.ID
+	if err := f.store.DB().QueryRowContext(f.ctx,
+		`SELECT evidence_id FROM evidence_objects WHERE kind=? ORDER BY rowid DESC LIMIT 1`,
+		ghtriage.KindDecision).Scan(&decisionID); err != nil {
+		return err
+	}
+	if decisionID == "" {
+		return errors.New("no decision evidence for fixture case")
+	}
+	// Minimal source context evidence to satisfy PlanReviewer.loadPlan checks.
+	content := "# FanOut Repo\n"
+	h := sha256.Sum256([]byte(content))
+	srcSnap := repoworkspace.Snapshot{Schema: repoworkspace.Schema, Repository: "o/r", Commit: cfg.Source.Commit, Files: []repoworkspace.File{{Path: "README.md", SHA256: hex.EncodeToString(h[:]), Content: content}}}
+	srcRaw, err := srcSnap.Canonical()
+	if err != nil {
+		return err
+	}
+	srcObj, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(srcRaw), evidence.Metadata{MediaType: ghtriage.DecisionMediaType, Kind: ghtriage.KindSourceContext})
+	if err != nil {
+		return err
+	}
+	plan := ghtriage.Plan{
+		Schema: ghtriage.PlanSchemaV2,
+		Source: &ghtriage.PlanSource{
+			BaseSHA:            cfg.Source.Commit,
+			ContextEvidenceID:  srcObj.ID,
+			ContextHash:        srcObj.ContentHash,
+			AllowedPaths:       append([]string(nil), cfg.AllowedPaths...),
+			ValidationCommands: append([][]string(nil), cfg.ValidationCommands...),
+		},
+		CaseID:             c.ID,
+		DecisionEvidenceID: decisionID,
+		SnapshotEvidenceID: domain.ID(c.ObservationEvidenceID),
+		Repository:         "o/r",
+		Issue:              42,
+		Revision:           c.RevisionID,
+		PlanOutput: ghtriage.PlanOutput{
+			Summary:  "Split plan into parallel child tasks",
+			Steps:    []ghtriage.PlanStep{{Objective: "Implement parallel sub-tasks", DoneWhen: "Both packages compile and pass"}},
+			SubTasks: append([]ghtriage.PlanSubTask(nil), subTasks...),
+		},
+	}
+	// F49 refuses sub_tasks in production planning (ParsePlanOutput and the
+	// planner model path) until F02 scope intersection lands; Validate() only
+	// checks their structure. Fan-out mechanics tests therefore construct the
+	// plan record directly and keep running. loadPlan() verifies canonical
+	// bytes, so provide canonical.
+	raw, err := plan.Canonical()
+	if err != nil {
+		return err
+	}
+	object, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{MediaType: ghtriage.DecisionMediaType, Kind: ghtriage.KindPlan})
+	if err != nil {
+		return err
+	}
+	// Advance case to plan-reviewed state directly (bypasses planner+reviewer
+	// validation which correctly rejects sub_tasks in production per F49).
+	_, err = f.cases.Assess(f.ctx, workflowcase.AssessmentRequest{
+		CaseID: c.ID, WorkID: c.CurrentWorkID, RemainingBudget: c.RemainingBudget,
+		ProgressSignature: object.ContentHash, RequireLatestRevision: true,
+		Assessment: workflow.Assessment{
+			Verdict:     workflow.Continue,
+			Reason:      ghtriage.PlanningAssessmentReason,
+			EvidenceIDs: []string{string(object.ID)},
+			Next: &workflow.WorkProposal{
+				Kind:                 ghtriage.PlanReviewWorkKind,
+				RequiredCapabilities: []string{ghtriage.RequiredCapability},
+				AuthorityCeiling:     []string{ghtriage.RequiredCapability},
+				ProposedActions:      []string{ghtriage.RequiredCapability},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	// Reload: first assessment advanced the case to a new work item.
+	c2, err := f.cases.Get(f.ctx, c.ID)
+	if err != nil {
+		return err
+	}
+	// Create implementation task/attempt/verification so loadInput's exact binding checks pass.
+	implTask, err := f.execSvc.CreateTask(f.ctx, execution.TaskRequest{
+		Purpose:              domain.PurposeRef{Kind: domain.PurposeMission, ID: f.missionID},
+		TaskClass:            ghtriage.ImplementationWorkKind,
+		Objective:            "implementation",
+		AcceptanceCriteria:   []string{"accepted plan review"},
+		RequiredCapabilities: []string{"workspace.repo.write", "workspace.test"},
+		RequiredEnforcement:  domain.EnforcementEnforced,
+		AuthorityCeiling:     []string{"workspace.repo.write", "workspace.test"},
+		ResourceEnvelopeID:   f.envelope,
+		IdempotencyKey:       string(c2.CurrentWorkID),
+	})
+	if err != nil {
+		return err
+	}
+	implAttempt, err := f.execSvc.StartAttempt(f.ctx, implTask.ID, "plan-review", 10*time.Minute)
+	if err != nil {
+		return err
+	}
+	// Store a proper PlanReviewRecord (v2) so loadInput can decode it.
+	reviewRec := ghtriage.PlanReviewRecord{
+		Schema: ghtriage.PlanReviewVersion, CaseID: c2.ID, WorkID: c2.CurrentWorkID,
+		TaskID: implTask.ID, AttemptID: implAttempt.ID,
+		PlanEvidenceID: object.ID, ContextEvidenceID: srcObj.ID, BaseSHA: cfg.Source.Commit,
+		PlanReviewOutput: ghtriage.PlanReviewOutput{Verdict: "ACCEPT", Reason: "fanout test fixture (F49 bypass)"},
+	}
+	reviewRaw, err := json.Marshal(reviewRec)
+	if err != nil {
+		return err
+	}
+	revObj, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(reviewRaw), evidence.Metadata{MediaType: ghtriage.DecisionMediaType, Kind: ghtriage.KindPlanReview})
+	if err != nil {
+		return err
+	}
+	if _, err := f.verifSvc.CompleteAttempt(f.ctx, implAttempt.ID, verification.CompletionManifest{EvidenceIDs: []domain.ID{revObj.ID}}); err != nil {
+		return err
+	}
+	if _, err := f.verifSvc.AcceptTask(f.ctx, implTask.ID, verification.AcceptanceRequest{VerifierID: domain.ID("github-plan-review-binding"), VerifierType: "github.issue.plan.review.binding.v1", CriteriaMet: true, EvidenceIDs: []domain.ID{revObj.ID}}); err != nil {
+		return err
+	}
+	_, err = f.cases.Assess(f.ctx, workflowcase.AssessmentRequest{
+		CaseID: c2.ID, WorkID: c2.CurrentWorkID, RemainingBudget: c2.RemainingBudget,
+		ProgressSignature: revObj.ContentHash, RequireLatestRevision: true,
+		PlanReviewVerdict: "ACCEPT",
+		Assessment: workflow.Assessment{
+			Verdict:     workflow.Continue,
+			Reason:      "plan-review:ACCEPT: fanout test fixture (F49 bypass)",
+			EvidenceIDs: []string{string(revObj.ID)},
+			Next: &workflow.WorkProposal{
+				Kind:                 ghtriage.ImplementationWorkKind,
+				RequiredCapabilities: []string{"workspace.repo.write", "workspace.test"},
+				AuthorityCeiling:     []string{"workspace.repo.write", "workspace.test"},
+				ProposedActions:      []string{"workspace.repo.write", "workspace.test"},
+			},
+		},
+	})
+	return err
 }
 
 func readyFanOutImplementation(t *testing.T, subTasks []ghtriage.PlanSubTask, commands ...[]string) (*driverFixture, ghtriage.GroundingConfig, domain.ID) {
@@ -74,18 +229,10 @@ func readyFanOutImplementation(t *testing.T, subTasks []ghtriage.PlanSubTask, co
 	if err != nil {
 		t.Fatal(err)
 	}
-	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, &fanoutPlanModel{subTasks: subTasks})
-	if err := planner.SetGrounding(cfg); err != nil {
+	// F49: production plan validation refuses sub_tasks until F02 lands.
+	// Construct the plan record directly so fan-out mechanics remain testable.
+	if err := injectFanOutPlan(t, f, cfg, subTasks); err != nil {
 		t.Fatal(err)
-	}
-	out, err := planner.Tick(f.ctx, f.missionID)
-	if err != nil || out.Planned != 1 {
-		t.Fatalf("plan %+v %v", out, err)
-	}
-	review := &planReviewModel{output: ghtriage.PlanReviewOutput{Verdict: "ACCEPT", Reason: "fanout plan fits"}}
-	reviewed, err := ghtriage.NewPlanReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, review).Tick(f.ctx, f.missionID)
-	if err != nil || reviewed.Reviewed != 1 || len(reviewed.Failures) != 0 {
-		t.Fatalf("review %+v %v", reviewed, err)
 	}
 	return f, cfg, c.ID
 }

@@ -294,6 +294,10 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 			return &planFailure{class: "model-exit", err: fmt.Errorf("plan model: %w", err)}
 		}
 	}
+	// F49/F00(b): refuse model-produced sub_tasks until F02 scope intersection lands.
+	if len(output.SubTasks) > 0 {
+		return &planFailure{class: "validation", err: errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")}
+	}
 	plan := Plan{
 		Schema: schema, Source: source, CaseID: c.ID, DecisionEvidenceID: candidate.DecisionEvidenceID,
 		SnapshotEvidenceID: domain.ID(c.ObservationEvidenceID), TurnLogEvidenceID: turnLogID, Repository: repo,

@@ -129,6 +129,8 @@ func (p PlanOutput) Validate() error {
 			return fmt.Errorf("invalid allowed_path %q", ap)
 		}
 	}
+	// Structural validation for sub_tasks is preserved so F02 can remove only the
+	// F49 production refusal without losing shape/safety checks.
 	if len(p.SubTasks) > 8 {
 		return errors.New("plan sub_tasks exceeds limit of 8")
 	}
@@ -196,6 +198,12 @@ func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	}
 	if err := output.Validate(); err != nil {
 		return PlanOutput{}, err
+	}
+	// F49/F00(b): fan-out sub_tasks are model-written scope and are not yet
+	// intersected with the Owner/plan scope (F02). Refuse them in production
+	// parsing until F02 lands. F02 removes this refusal.
+	if len(output.SubTasks) > 0 {
+		return PlanOutput{}, errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")
 	}
 	return output, nil
 }

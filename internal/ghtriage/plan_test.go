@@ -30,3 +30,14 @@ func TestParsePlanOutputRequiresAConcreteBoundedPlan(t *testing.T) {
 		t.Fatal("accepted a plan with nine steps")
 	}
 }
+
+func TestPlanWithSubTasksRefusedInProduction(t *testing.T) {
+	raw := `{"summary":"Fix","steps":[{"objective":"Do it","done_when":"Done"}],"sub_tasks":[{"objective":"part","done_when":"done"}]}`
+	_, err := ghtriage.ParsePlanOutput([]byte(raw))
+	if err == nil {
+		t.Fatal("expected plan with sub_tasks to be refused (F49/F00(b))")
+	}
+	if !strings.Contains(err.Error(), "sub_tasks") {
+		t.Fatalf("error should name sub_tasks, got: %v", err)
+	}
+}
