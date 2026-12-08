@@ -40,4 +40,7 @@ func TestPlanWithSubTasksRefusedInProduction(t *testing.T) {
 	if !strings.Contains(err.Error(), "sub_tasks") {
 		t.Fatalf("error should name sub_tasks, got: %v", err)
 	}
+	if !strings.Contains(err.Error(), "F49") {
+		t.Fatalf("error should name the card (F49), got: %v", err)
+	}
 }

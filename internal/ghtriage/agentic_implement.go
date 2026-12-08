@@ -159,7 +159,11 @@ func (i *Implementer) runAgenticAttempt(
 	defer cancel()
 
 	if len(input.Plan.SubTasks) > 0 {
-		return i.runFanOutAttempt(runCtx, ctx, prov, c, task, attempt, lease, input, sourceRepo, root, expected, cfg, sourceState, fail)
+		// F49/F00(b): production refuses plans carrying sub_tasks until F02
+		// (scope intersection) lands. The refusal is at the consumption point,
+		// not only in plan validation: a plan stored before F49 that reaches
+		// the implementer on resume must not fan out. F02 removes this refusal.
+		return fail(errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)"))
 	}
 
 	boxRepo, collected, err := i.executeSandboxBundleAttempt(runCtx, sandboxBundleParams{
