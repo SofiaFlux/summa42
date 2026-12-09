@@ -663,7 +663,18 @@ func (s *Service) ApplyManifestSigned(ctx context.Context, cmd ApplyCommand) (Pr
 func (s *Service) VerifyActiveManifest(ctx context.Context, home, slug string, eng policy.PolicyEngine) (Project, Manifest, string, error) {
 	proj, err := s.GetBySlug(ctx, slug)
 	if err != nil {
-		return Project{}, Manifest{}, "", err
+		if errors.Is(err, ErrProjectNotFound) {
+			// --project historically accepted an id too: Get matched
+			// project_id OR slug. Keep that working, so --project <id>
+			// still resolves for run-gh-intake, run-gh-pipeline,
+			// run-worker, serve, inbox intake and agentic-probe (F05
+			// review). Only the not-found case falls back; any other
+			// error (a failing store) still fails.
+			proj, err = s.GetByID(ctx, domain.ID(slug))
+		}
+		if err != nil {
+			return Project{}, Manifest{}, "", err
+		}
 	}
 	if proj.State == StateArchived {
 		return Project{}, Manifest{}, "", fmt.Errorf("project %s is archived", proj.Slug)

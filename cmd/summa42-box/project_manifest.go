@@ -101,6 +101,12 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 			i++
 			interval = strings.TrimSpace(rest[i])
 		default:
+			// Name the flag specifically: the generic message would
+			// render "-project-id=..." without the double dash, and
+			// this combination is the one callers hit most often.
+			if name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "="); name == "project-id" {
+				return nil, errors.New("--project cannot be combined with --project-id")
+			}
 			return nil, fmt.Errorf("--project cannot be combined with flag %q", a)
 		}
 	}
@@ -115,7 +121,7 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 	if err != nil {
 		return nil, fmt.Errorf("load initialized Collective: %w", err)
 	}
-	intake, pipeline, worker, _, err := manifestArgsForProject(ctx, home, cfg, slug, once)
+	intake, pipeline, worker, projID, err := manifestArgsForProject(ctx, home, cfg, slug, once)
 	if err != nil {
 		return nil, err
 	}
@@ -126,6 +132,11 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 		argv = intake
 	case "pipeline":
 		argv = pipeline
+		// The pipeline's worker and recovery stages run as separate
+		// invocations without the slug, so carry the verified id
+		// explicitly (F05): without it the pipeline would lease and
+		// recover across Projects.
+		argv = append(argv, "--project-id="+string(projID))
 		intervalFlag = "--interval"
 	case "worker":
 		argv = worker

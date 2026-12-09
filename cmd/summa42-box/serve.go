@@ -356,8 +356,10 @@ func singleProjectSections(ctx context.Context, home string, cfg localconfig.Con
 	// the --project slug, because the slug would re-expand the manifest
 	// argv and reject the flags already in it. The id comes from the
 	// verified manifest lookup, not a second lookup that could resolve
-	// the slug to a different Project.
+	// the slug to a different Project. The pipeline argv gets the same
+	// id: its worker and recovery stages would otherwise run unscoped.
 	worker = append(worker, "--project-id="+string(projID))
+	pipeline = append(pipeline, "--project-id="+string(projID))
 	return map[string][]string{
 		"--control":  nil,
 		"--intake":   intake,
@@ -446,8 +448,10 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 		// pass for this Project must lease only this Project's tasks (F05).
 		// --project-id is a plain worker flag, not the --project slug,
 		// because the slug would re-expand the manifest argv and reject the
-		// flags already in it.
+		// flags already in it. The pipeline argv gets the same id: its
+		// worker and recovery stages would otherwise run unscoped.
 		worker = append(worker, "--project-id="+string(verifiedID))
+		pipeline = append(pipeline, "--project-id="+string(verifiedID))
 		passCtx, cancel := context.WithTimeout(ctx, timeout)
 		err = stepRunner(passCtx, proj.Slug, intake, pipeline, worker)
 		cancel()

@@ -661,18 +661,6 @@ func parseWorkerArgs(args []string) (once bool, workspaceRoot, credentialFile st
 	return wf.once, wf.workspaceRoot, wf.credentialFile, wf.pollInterval, wf.leaseDuration, wf.modelConfig, err
 }
 
-// hasProjectIDFlag reports whether args carry --project-id in either
-// spelling, so --project can refuse the combination before manifest
-// expansion rewrites the argv and would silently drop the id.
-func hasProjectIDFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--project-id" || strings.HasPrefix(a, "--project-id=") {
-			return true
-		}
-	}
-	return false
-}
-
 func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error) {
 	slug, rest, err := extractProjectFlag(args)
 	if err != nil {
@@ -680,12 +668,9 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	}
 	if slug != "" {
 		// --project expands through the signed manifest, which rewrites
-		// the argv; a --project-id in the same invocation would be
-		// silently dropped by that rewrite, so refuse the combination
-		// here instead of running with an ambiguous scope.
-		if hasProjectIDFlag(rest) {
-			return workerFlags{}, errors.New("run-worker --project cannot be combined with --project-id")
-		}
+		// the argv; a --project-id in the same invocation is refused by
+		// resolveManifestFlagArgs instead of being silently dropped by
+		// that rewrite.
 		args, err = resolveManifestFlagArgs(ctx, slug, rest, "worker")
 		if err != nil {
 			return workerFlags{}, err
@@ -706,6 +691,19 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	registerTriageModelFlags(flags, "model binary classifying a triage issue")
 	if err := flags.Parse(args); err != nil {
 		return workerFlags{}, err
+	}
+	// A set-but-blank --project-id must not silently un-scope the
+	// worker (F05 review): --project-id= or --project-id "  " would
+	// otherwise leave wf.projectID empty and lease every Project's
+	// tasks. flags.Visit reports only flags that were actually set.
+	projectIDSet := false
+	flags.Visit(func(fl *flag.Flag) {
+		if fl.Name == "project-id" {
+			projectIDSet = true
+		}
+	})
+	if projectIDSet && strings.TrimSpace(projectID) == "" {
+		return workerFlags{}, errors.New("run-worker --project-id cannot be blank")
 	}
 	if strings.TrimSpace(projectID) != "" {
 		wf.projectID = domain.ID(strings.TrimSpace(projectID))
@@ -1263,7 +1261,14 @@ func runWorker(ctx context.Context, args []string) error {
 			}
 		}
 		if proj.State != project.StateActive {
-			return fmt.Errorf("run-worker project %s is %s, not ACTIVE", proj.Slug, proj.State)
+			// A non-ACTIVE Project's pass must not fail: the supervised
+			// serve loop would restart the worker into the same check
+			// forever (F05 review). Keep the filter set and let the
+			// scheduler's p.state = 'ACTIVE' clause hold that
+			// Project's tasks, so project-less collective work still
+			// runs. Only a missing Project or a missing manifest is a
+			// hard error.
+			fmt.Fprintf(os.Stderr, "run-worker project %s is %s, not ACTIVE: its tasks stay held, project-less work continues\n", proj.Slug, proj.State)
 		}
 		if strings.TrimSpace(proj.ManifestSHA256) == "" {
 			return fmt.Errorf("run-worker project %s has no applied manifest", proj.Slug)

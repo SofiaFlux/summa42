@@ -58,6 +58,37 @@ func TestParseWorkerFlagsRejectsProjectWithProjectID(t *testing.T) {
 	}
 }
 
+// Opus re-review of #204 (F05), thread 11: the old hasProjectIDFlag helper
+// missed Go's single-dash form -project-id=..., which only the generic
+// --project rejection in resolveManifestFlagArgs caught. Removing the helper
+// must not regress that case.
+func TestParseWorkerFlagsRejectsProjectWithSingleDashProjectID(t *testing.T) {
+	_, err := parseWorkerFlagsCtx(context.Background(), []string{"--project", "alpha", "-project-id=project_alpha", "--once"})
+	if err == nil {
+		t.Fatal("expected an error for --project combined with -project-id")
+	}
+	if !strings.Contains(err.Error(), "--project-id") {
+		t.Fatalf("error = %q, want it to name --project-id", err)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 8: an empty --project-id silently
+// disabled scoping and the worker leased every Project's tasks. A flag that
+// was set but trims to blank is a misconfiguration, not "no filter".
+func TestParseWorkerFlagsRejectsBlankProjectID(t *testing.T) {
+	for _, args := range [][]string{
+		{"--workspace-root=/tmp/ws", "--project-id="},
+		{"--workspace-root=/tmp/ws", "--project-id", "  "},
+		{"--workspace-root=/tmp/ws", "-project-id="},
+	} {
+		if _, err := parseWorkerFlagsCtx(context.Background(), args); err == nil {
+			t.Fatalf("parseWorkerFlagsCtx(%v) = nil, want an error naming --project-id", args)
+		} else if !strings.Contains(err.Error(), "--project-id") {
+			t.Fatalf("parseWorkerFlagsCtx(%v) error = %q, want it to name --project-id", args, err)
+		}
+	}
+}
+
 func TestParseWorkerFlagsAcceptsOverrides(t *testing.T) {
 	poll, lease, _, err := parseWorkerFlags([]string{"--poll-interval=5s", "--lease-duration=2m"})
 	if err != nil {

@@ -71,9 +71,12 @@ func New(store *state.Store, clk clock.Clock, purposes *purpose.Service, executi
 
 // SetProjectFilter restricts Next to tasks whose resolved Project is id,
 // plus project-less collective work (see loadEligibleTasks). An empty id
-// clears the filter. The caller must have resolved id to a real, ACTIVE
-// Project first (run-worker does); an unknown id matches no Project's tasks,
-// so the worker never runs another Project's work.
+// clears the filter. The caller must have resolved id to a real Project
+// first (run-worker does); a non-ACTIVE Project's tasks are held by
+// loadEligibleTasks' p.state = 'ACTIVE' clause, so the filter is safe to
+// keep set for a PAUSED Project while project-less work still runs. An
+// unknown id matches no Project's tasks, so the worker never runs another
+// Project's work.
 func (s *Service) SetProjectFilter(id domain.ID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -160,6 +163,16 @@ func (s *Service) selectRoundRobinCandidate(candidates []TaskCandidate) TaskCand
 		s.mu.Unlock()
 		return candidates[0]
 	}
+	// NOTE (F05 review, thread 10; pre-existing, non-blocking, deliberately
+	// left as is): in a scoped --once pass the scheduler is fresh, so the
+	// round-robin cursor starts empty and the first pick is always the
+	// Project's task, even when a project-less task has a higher priority;
+	// project-less work runs only when the Project has no candidate in
+	// that pass (or on later ticks of a long-running worker, where the
+	// cursor alternates). Ranking the mixed candidates by priority
+	// instead would change the scoped-pass order pinned by
+	// TestNextProjectFilterIncludesProjectlessTasks, so it stays
+	// round-robin; revisit if project-less work starves in practice.
 	sort.Slice(projects, func(i, j int) bool { return projects[i] < projects[j] })
 
 	s.mu.Lock()

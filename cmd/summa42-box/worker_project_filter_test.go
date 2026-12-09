@@ -91,6 +91,76 @@ func addProjectTriageTask(t *testing.T, f multiProjectFixture, proj project.Proj
 	return task
 }
 
+// addProjectlessTriageTask creates one ELIGIBLE triage task that belongs to
+// no Project (the feedback-emit / control-API shape): same duplicate
+// snapshot as addProjectTriageTask, so it resolves in Stage 1 without a
+// model call.
+func addProjectlessTriageTask(t *testing.T, f multiProjectFixture, priority int) domain.Task {
+	t.Helper()
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.DB().Close() })
+	clk := clock.System{}
+	purposes := purpose.New(store, clk)
+	execSvc := execution.New(store, clk, purposes)
+
+	envelopeID := domain.NewID("envelope")
+	if _, err := store.DB().ExecContext(ctx,
+		`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES (?, ?, ?)`,
+		envelopeID, 100, clk.Now().UTC().Format(time.RFC3339Nano),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	revision := "2026-09-24T10:00:00Z"
+	repo := "SofiaFlux/collective"
+	evidenceStore, err := evidence.New(store, f.cfg.EvidencePath, clk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSnap, err := json.Marshal(ghtriage.Snapshot{
+		Repo: repo, Issue: 7, Title: "Crash", Body: "boom",
+		Triage: "bug", Labels: []string{"duplicate-of:41"}, UpdatedAt: revision,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := evidenceStore.Put(ctx, bytes.NewReader(rawSnap), evidence.Metadata{
+		MediaType: "application/json", Kind: ghissue.SnapshotKind,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"repo": repo, "issue": 7, "revision": revision, "issueSnapshot": string(snapshot.ID),
+		"title": "Crash", "url": "https://github.com/" + repo + "/issues/7",
+		"author": "octocat", "labels": []string{"bug"}, "triage": "unclassified",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := execSvc.CreateTask(ctx, execution.TaskRequest{
+		Purpose:              domain.PurposeRef{Kind: domain.PurposeOwnerDirective, ID: domain.ID("owner-f05-collective")},
+		TaskClass:            ghtriage.TaskClass,
+		Objective:            "Triage GitHub issue " + repo + "#7",
+		PayloadJSON:          payload,
+		AcceptanceCriteria:   []string{"triage decision recorded for " + revision},
+		RequiredCapabilities: []string{ghtriage.RequiredCapability},
+		RequiredEnforcement:  domain.EnforcementUnenforced,
+		AuthorityCeiling:     []string{ghtriage.RequiredCapability},
+		ResourceEnvelopeID:   envelopeID,
+		Priority:             priority,
+		ProjectID:            "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
 func taskState(t *testing.T, f multiProjectFixture, id domain.ID) string {
 	t.Helper()
 	ctx := context.Background()
@@ -296,5 +366,176 @@ func TestProjectPassRecoveryDoesNotTouchOtherProjectsExpiredLease(t *testing.T) 
 	}
 	if got := taskAttemptCount(t, f, taskBeta.ID); got != 1 {
 		t.Fatalf("attempts for beta task = %d, want exactly 1", got)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 5: a Project pass still ran an
+// unscoped worker through its pipeline stage. runProjectOncePass hands the
+// pipeline argv to runGHPipeline, whose worker stage built its own runWorker
+// argv without --project-id, so beta's pass leased alpha's task. The same
+// pass through the real pipeline must lease only beta's task.
+func TestPipelinePassViaProjectIDDoesNotLeaseOtherProjectsTask(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	// Exactly the argv runRound hands to the pipeline for beta's pass:
+	// the manifest argv plus --project-id=<beta id>.
+	_, pipeline, _, _, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "beta", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(beta): %v", err)
+	}
+	pipeline = append(pipeline, "--project-id="+string(beta.ID))
+
+	// Other stages (triage-driver, plan, ...) have no cases and must not
+	// stop the pass; only the worker/recover isolation is asserted here.
+	if err := runGHPipeline(context.Background(), pipeline); err != nil {
+		t.Logf("runGHPipeline --once --project-id beta returned: %v (stages after a failure still run; isolation is asserted below)", err)
+	}
+
+	if got := taskAttemptCount(t, f, taskBeta.ID); got != 1 {
+		t.Fatalf("attempts for beta task = %d, want exactly 1 (the pipeline pass must lease it)", got)
+	}
+	if got := taskAttemptCount(t, f, taskAlpha.ID); got != 0 {
+		t.Fatalf("attempts for alpha task = %d, want 0 (the pipeline pass must not touch it)", got)
+	}
+	if got := taskState(t, f, taskAlpha.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("alpha task state = %q, want ELIGIBLE", got)
+	}
+	if got := taskState(t, f, taskBeta.ID); got == string(domain.TaskEligible) {
+		t.Fatalf("beta task state = ELIGIBLE, want it leased and executed, not left eligible")
+	}
+}
+
+// Opus re-review of #204 (F05), thread 6: the pipeline's first stage,
+// recoverExpiredLeases, called unscoped box.Recover in every Project pass,
+// so beta's pass expired and requeued alpha's attempt. The same pass
+// through the real pipeline must leave alpha's lease alone.
+func TestPipelinePassRecoveryDoesNotTouchOtherProjectsExpiredLease(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	// Expire alpha's lease by hand: the attempt exists and its lease is
+	// stale, but the task is still EXECUTING under alpha's pass.
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	clk := clock.System{}
+	execSvc := execution.New(store, clk, purpose.New(store, clk))
+	attempt, err := execSvc.StartAttempt(ctx, taskAlpha.ID, "shell", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx,
+		`UPDATE attempts SET lease_expires_at = ? WHERE attempt_id = ?`,
+		"2020-01-01T00:00:00Z", attempt.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	_, pipeline, _, _, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "beta", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(beta): %v", err)
+	}
+	pipeline = append(pipeline, "--project-id="+string(beta.ID))
+
+	if err := runGHPipeline(context.Background(), pipeline); err != nil {
+		t.Logf("runGHPipeline --once --project-id beta returned: %v (stages after a failure still run; isolation is asserted below)", err)
+	}
+
+	if got := attemptLeaseState(t, f, attempt.ID); got != string(domain.LeaseActive) {
+		t.Fatalf("alpha attempt lease = %q, want ACTIVE (beta's pipeline pass must not recover it)", got)
+	}
+	if got := taskState(t, f, taskAlpha.ID); got != string(domain.TaskExecuting) {
+		t.Fatalf("alpha task state = %q, want EXECUTING (not requeued by beta's pipeline pass)", got)
+	}
+	if got := taskAttemptCount(t, f, taskBeta.ID); got != 1 {
+		t.Fatalf("attempts for beta task = %d, want exactly 1", got)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 7: single-project serve --project X
+// crash-looped the worker while X was PAUSED, because run-worker returned a
+// hard error for a non-ACTIVE Project. A PAUSED Project's pass must not
+// fail: its own tasks stay held by the scheduler's p.state = 'ACTIVE'
+// clause, while project-less collective work still runs.
+func TestPausedProjectWorkerRunsProjectlessWork(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+	taskFree := addProjectlessTriageTask(t, f, 70)
+
+	ctx := context.Background()
+	pCmd, err := project.NewTransitionCommand(f.owner, domain.ID(f.collectiveID), beta.ID, beta.Slug, project.ActionPause, "pause beta", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.projects.TransitionSigned(ctx, pCmd); err != nil {
+		t.Fatal(err)
+	}
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	// Exactly the argv runRound hands to the worker for beta's pass.
+	_, _, worker, _, err := manifestArgsForProject(ctx, f.home, f.cfg, "beta", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(beta): %v", err)
+	}
+	worker = append(worker, "--project-id="+string(beta.ID))
+
+	if err := runWorker(ctx, worker); err != nil {
+		t.Fatalf("runWorker --once --project-id paused beta: %v (a PAUSED Project must idle, not fail)", err)
+	}
+
+	if got := taskAttemptCount(t, f, taskFree.ID); got != 1 {
+		t.Fatalf("attempts for project-less task = %d, want exactly 1 (it must still run while beta is paused)", got)
+	}
+	if got := taskAttemptCount(t, f, taskBeta.ID); got != 0 {
+		t.Fatalf("attempts for paused beta task = %d, want 0 (its tasks stay held)", got)
+	}
+	if got := taskState(t, f, taskBeta.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("beta task state = %q, want ELIGIBLE", got)
+	}
+	if got := taskAttemptCount(t, f, taskAlpha.ID); got != 0 {
+		t.Fatalf("attempts for alpha task = %d, want 0 (another Project's pass must not touch it)", got)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 9: --project used to accept a
+// Project id (Get matched project_id OR slug), but VerifyActiveManifest
+// became slug-only, so --project <id> failed with ErrProjectNotFound for
+// every run-* command. The id must resolve again via a GetByID fallback.
+func TestManifestArgsForProjectAcceptsProjectID(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	beta := f.addProjectWithManifest(t, "beta", true)
+
+	_, _, _, projID, err := manifestArgsForProject(context.Background(), f.home, f.cfg, string(beta.ID), true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(beta id): %v", err)
+	}
+	if projID != beta.ID {
+		t.Fatalf("manifestArgsForProject(beta id) id = %s, want %s", projID, beta.ID)
 	}
 }

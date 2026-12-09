@@ -124,6 +124,7 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 		}
 	}
 	var mission, root, repo, base, credential, fallbackPath string
+	var projectID string
 	var once bool
 	var interval time.Duration
 	var maxRepairs int
@@ -134,6 +135,7 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 	flags.StringVar(&repo, "repository", "", "GitHub owner/name publications go to")
 	flags.StringVar(&base, "base-branch", "", "base branch publications target")
 	flags.StringVar(&credential, "credential-file", "", "absolute private GitHub token file for publication")
+	flags.StringVar(&projectID, "project-id", "", "restrict this pipeline's worker and recovery stages to one Project id (set by multi-project serve; cannot be combined with --project)")
 	flags.BoolVar(&once, "once", false, "run one pass and exit")
 	flags.DurationVar(&interval, "interval", 0, "run a pass every interval until stopped")
 	flags.StringVar(&fallbackPath, "fallback-reviewers", defaultFallbackReviewers(), "Owner's list of replacement reviewers; a missing file means none")
@@ -144,6 +146,18 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 	if err := flags.Parse(args); err != nil {
 		return nil, 0, err
 	}
+	// A set-but-blank --project-id must not silently un-scope the pass
+	// (F05 review, same rule as run-worker).
+	projectIDSet := false
+	flags.Visit(func(fl *flag.Flag) {
+		if fl.Name == "project-id" {
+			projectIDSet = true
+		}
+	})
+	if projectIDSet && strings.TrimSpace(projectID) == "" {
+		return nil, 0, errors.New("run-gh-pipeline --project-id cannot be blank")
+	}
+	projectID = strings.TrimSpace(projectID)
 	mission = strings.TrimSpace(mission)
 	if mission == "" || flags.NArg() != 0 {
 		return nil, 0, errors.New("run-gh-pipeline requires --mission and no positional arguments")
@@ -212,6 +226,18 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 	missionArgs := []string{"--mission=" + mission}
 	produce, review := modelFlagArgv(producer), modelFlagArgv(reviewer)
 	repairs := []string{"--max-repairs=" + strconv.Itoa(maxRepairs)}
+	// A scoped pipeline carries its Project id into the two stages that
+	// touch the scheduler: the worker stage leases through run-worker,
+	// and the recover stage expires leases. Without the id both would
+	// run unscoped and a pass for one Project would take and requeue
+	// another Project's work (F05).
+	workerArgs := slices.Concat(
+		[]string{"--once", "--workspace-root=" + root, "--lease-duration=" + pipelineWorkerLease(producer.Timeout).String(), "--credential-file=" + credential}, produce)
+	var recoverArgs []string
+	if projectID != "" {
+		workerArgs = append(workerArgs, "--project-id="+projectID)
+		recoverArgs = []string{"--project-id=" + projectID}
+	}
 	// ponytail: fixed stage timeouts; the per-case ones sit a minute under
 	// their stage's attempt lease. Make them flags if a deployment needs to.
 	p := &pipeline{
@@ -236,10 +262,9 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 			"code-review":   {{reviewerPools, "code-review"}},
 		},
 		stages: []pipelineStage{
-			{"recover", time.Minute, recoverExpiredLeases, nil},
+			{"recover", time.Minute, recoverExpiredLeases, recoverArgs},
 			{"triage-driver", 5 * time.Minute, runGHTriageDriver, missionArgs},
-			{"worker", pipelineWorkerLease(producer.Timeout) - time.Minute, runWorker, slices.Concat(
-				[]string{"--once", "--workspace-root=" + root, "--lease-duration=" + pipelineWorkerLease(producer.Timeout).String(), "--credential-file=" + credential}, produce)},
+			{"worker", pipelineWorkerLease(producer.Timeout) - time.Minute, runWorker, workerArgs},
 			{"triage-review", pipelineBatchTimeout(reviewer.Timeout), runGHTriageReview, slices.Concat(missionArgs, review)},
 			{"plan", pipelineBatchTimeout(producer.Timeout), runGHPlan, slices.Concat(missionArgs, grounding.argv(), produce)},
 			{"plan-review", pipelineBatchTimeout(reviewer.Timeout), runGHPlanReview, slices.Concat(missionArgs, planBase(grounding), repairs, review)},
@@ -541,18 +566,44 @@ func implementationCases(ctx context.Context, cases *workflowcase.Service, store
 	return ids, nil
 }
 
-// recoverExpiredLeases is pipeline stage 1.
-func recoverExpiredLeases(ctx context.Context, _ []string) error {
+// recoverExpiredLeases is pipeline stage 1. When the pipeline runs scoped
+// to a Project (--project-id in its argv), only that Project's expired
+// leases (plus project-less work) are expired and requeued; an unscoped
+// pipeline keeps the old whole-store behaviour.
+func recoverExpiredLeases(ctx context.Context, args []string) error {
 	box, err := openPipelineBox(ctx)
 	if err != nil {
 		return err
 	}
 	defer box.Close()
-	report, err := box.Recover(ctx)
+	var report summa42runtime.RecoveryReport
+	if id := projectIDFromArgs(args); id != "" {
+		report, err = box.RecoverForProject(ctx, id)
+	} else {
+		report, err = box.Recover(ctx)
+	}
 	if report.ExpiredLeases > 0 || report.ReconciledOperations > 0 {
 		fmt.Fprintf(os.Stderr, "recovered %d expired task lease(s), reconciled %d operation(s)\n", report.ExpiredLeases, report.ReconciledOperations)
 	}
 	return err
+}
+
+// projectIDFromArgs reads --project-id=<id> or --project-id <id> out of a
+// stage's argv, "" when absent. It is the pipeline stages' shared scope
+// carrier: the worker stage passes it to run-worker, the recover stage to
+// RecoverForProject.
+func projectIDFromArgs(args []string) domain.ID {
+	for i, a := range args {
+		switch {
+		case strings.HasPrefix(a, "--project-id="):
+			return domain.ID(strings.TrimSpace(strings.TrimPrefix(a, "--project-id=")))
+		case a == "--project-id" || a == "-project-id":
+			if i+1 < len(args) {
+				return domain.ID(strings.TrimSpace(args[i+1]))
+			}
+		}
+	}
+	return ""
 }
 
 // openPipelineBox opens the driver composition (no executors or providers)
