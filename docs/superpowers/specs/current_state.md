@@ -32,10 +32,11 @@ next free `00042`). Evidence lives beside the database; the Owner home
 Execution model: Collective → Project (M2) → Mission → Case/Task → fenced
 Attempt lease → model call or deterministic executor → Evidence → independent
 verification → review → publication through the external-operation boundary.
-Agentic implementation additionally runs inside an OCI sandbox with
+Agentic implementation is partly wired behind an OCI sandbox path with
 `--network=none`, a Unix-socket proxy, an audited image, offline bundle export
-and `git fsck`; the host-side trusted code collects commits and never executes
-agent-written Git hooks.
+and `git fsck`, tested only with mock `docker` runners; M1A is currently blocked
+by review C5/C6 (`docs/superpowers/review/fix-plan.md`, open cards `F01`,
+`F10`–`F16`, `F21`, `F23`–`F28`).
 
 ```text
 cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
@@ -62,8 +63,10 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
 - Tests: standard `testing`, real SQLite through `internal/testutil`, plus
   cross-cutting `tests/acceptance`; 1,399 `Test*` functions. CI (GitHub
   Actions) runs gofmt, Python tests, acceptance, `go test ./...`, a bootstrap
-  smoke test, `-race`, `go vet`, build, SQLite spike, an OCI acceptance job and
-  the protected-path gate.
+  smoke test, `-race`, `go vet`, build, SQLite spike, an OCI smoke acceptance job
+  (real-daemon agentic end-to-end coverage is tracked in `F12`) and the
+  protected-path gate (`F41`/`F42` track narrower `CODEOWNERS` / gate gaps). CI
+  does not run `scripts/verify_docs.py`.
 
 ## Module Map
 
@@ -99,16 +102,21 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
 - **One package, one clear layer.** Kernel services are `internal/*` structs
   constructed in `runtime.Open`; command wiring lives in `cmd/*`; adapters are
   outside `internal` only when they are not part of the kernel.
-- **Fail closed.** Policy compile/evaluation errors, unreadable emergency
-  state, unknown outcomes and mismatched digests deny rather than default.
-  Errors are wrapped with `%w` (~1,000 sites); panics are limited to embedded
-  data/ID invariants.
-- **No fabricated state.** Evidence, verdicts, enforcement levels and "runs"
-  claims must come from a real call or test (R4/R7). SQLite records are the
-  only truth; model prose is untrusted input.
-- **Every effect goes through `internal/operations`.** Models never hold a
-  credential and never call providers directly; the Box dispatches prepared
-  operations after policy + approval.
+- **Fail closed (target rule; open fixes tracked in `fix-plan.md`).** Policy
+  compile/evaluation errors, unreadable emergency state, unknown outcomes and
+  mismatched digests deny rather than default, though review C4–C8 identified
+  specific fail-open paths (`F03`, `F13`, `F14`, `F20`, `F33`). Errors are
+  wrapped with `%w` (~1,000 sites); panics are limited to embedded data/ID
+  invariants.
+- **No fabricated state (target rule; open fixes `F01`, `F25`).** Evidence,
+  verdicts, enforcement levels and "runs" claims must come from a real call or
+  test (R4/R7). SQLite records are the only truth; model prose is untrusted
+  input. Open gaps remain in `F01` and `F25`.
+- **Every effect goes through `internal/operations` (open exception `F44`).**
+  Models never hold a credential and never call providers directly; the Box
+  dispatches prepared operations after policy + approval. Open hardening cards
+  track shared proxy credentials (`F22`), env token scope checks (`F37`), and
+  routing notifications through `internal/operations` (`F44`).
 - **Migrations are append-only.** Add the next numbered file; never edit an
   applied one. No schema outside `internal/state/sqlite/migrations`.
 - **Tests use the real kernel.** `internal/testutil` opens a real SQLite store;
@@ -131,10 +139,11 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
    not. The M1A-T5/T7/T8 merges changed execution behaviour without touching the
    README table; the publication section still claimed the 64-file API limit
    after trusted `git push` publication landed.
-2. **Projects were not in "What runs today" — fixed in this change.** M2-T2…T5
-   shipped `summa42 project`, signed manifests, child envelopes and fair
-   multi-Project `serve`, but the README table only mentioned the board/inbox.
-   M2-T6 updated the README; the earlier M2 slices did not.
+2. **Projects partly wired (`F05`–`F07`, `F29`–`F33`).** M2-T2…T5 shipped
+   `summa42 project`, signed manifests, child envelopes and fair multi-Project
+   `serve`, and single-Project mode works; multi-project `serve` isolation and
+   scheduling, `PAUSED` enforcement, legacy envelopes and private
+   fallback-reviewer enforcement remain open under review C8.
 3. **R3 gate checks imports, not calls.** `tests/acceptance/architecture_test.go`
    only proves a package is a `go list -deps` dependency of `cmd/...`. Company OS
    packages (`company`, `obligation`, `invariant`, `attention`) pass because

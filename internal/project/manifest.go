@@ -321,6 +321,9 @@ func (m *Manifest) validate() error {
 		}
 	}
 	if hasPrivate {
+		if strings.TrimSpace(m.Models.FallbackReviewersFile) != "" {
+			return fmt.Errorf("%w: fallback_reviewers_file must be empty for private data_class: fallback reviewers are non-ZDR by construction", ErrManifestInvalid)
+		}
 		for label, mod := range map[string]ModelSpec{"producer": m.Models.Producer, "reviewer": m.Models.Reviewer} {
 			if err := checkPrivateModel(label, mod); err != nil {
 				return err

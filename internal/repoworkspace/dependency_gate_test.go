@@ -1,6 +1,7 @@
 package repoworkspace
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,6 +118,194 @@ func TestPatchUpdateAndMajorUpgradeClassification(t *testing.T) {
 	}
 	if len(majorChanges) != 1 || majorChanges[0].Name != "github.com/a/lib/v2" {
 		t.Fatalf("expected major bump github.com/a/lib/v2 to be flagged, got %+v", majorChanges)
+	}
+}
+
+// depsFixture returns (ctx, workRepo, baseSHA) with baseFiles committed at the
+// base and tipFiles committed at the tip of a fresh work clone.
+func depsFixture(t *testing.T, baseFiles, tipFiles map[string]string) (context.Context, string, string, string) {
+	t.Helper()
+	ctx, sourceRepo, _, _ := initBundleTestRepos(t)
+	commitInRepo(t, ctx, sourceRepo, "Base", "base manifests", baseFiles)
+	base := strings.TrimSpace(string(mustGit(t, ctx, sourceRepo, "rev-parse", "HEAD")))
+	ws := filepath.Join(t.TempDir(), "gate-ws")
+	mustGit(t, ctx, filepath.Dir(ws), "clone", "-q", sourceRepo, ws)
+	mustGit(t, ctx, ws, "checkout", "-q", "--detach", base)
+	commitInRepo(t, ctx, ws, "Agent", "tip manifests", tipFiles)
+	tip := strings.TrimSpace(string(mustGit(t, ctx, ws, "rev-parse", "HEAD")))
+	return ctx, ws, base, tip
+}
+
+func findChanges(changes []DependencyChange, want func(DependencyChange) bool) []DependencyChange {
+	var out []DependencyChange
+	for _, c := range changes {
+		if want(c) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func TestUnreadableManifestHolds(t *testing.T) {
+	t.Run("OversizedManifestHolds", func(t *testing.T) {
+		padded := `{"name":"web","dependencies":{"existing-js":"^1.0.0"},"pad":"` + strings.Repeat("x", 300*1024) + `"}`
+		ctx, ws, base, tip := depsFixture(t,
+			map[string]string{"package.json": `{"name":"web","dependencies":{"existing-js":"^1.0.0"}}` + "\n"},
+			map[string]string{"package.json": padded},
+		)
+		changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+		if err != nil {
+			t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+		}
+		held := findChanges(changes, func(c DependencyChange) bool {
+			return c.ChangeKind == "unparseable_manifest" && c.ManifestPath == "package.json"
+		})
+		if len(held) != 1 {
+			t.Fatalf("expected one unparseable_manifest hold for the oversized package.json, got %+v", changes)
+		}
+	})
+	t.Run("NonUTF8ManifestHolds", func(t *testing.T) {
+		ctx, ws, base, tip := depsFixture(t,
+			map[string]string{"package.json": `{"name":"web","dependencies":{"existing-js":"^1.0.0"}}` + "\n"},
+			map[string]string{"package.json": `{"name":"web","dependencies":{"existing-js":"^1.0.` + "\xff" + `"}}"` + "\n"},
+		)
+		changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+		if err != nil {
+			t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+		}
+		held := findChanges(changes, func(c DependencyChange) bool {
+			return c.ChangeKind == "unparseable_manifest" && c.ManifestPath == "package.json"
+		})
+		if len(held) != 1 {
+			t.Fatalf("expected one unparseable_manifest hold for the non-UTF-8 package.json, got %+v", changes)
+		}
+	})
+	t.Run("InvalidJSONManifestHolds", func(t *testing.T) {
+		ctx, ws, base, tip := depsFixture(t,
+			map[string]string{"package.json": `{"name":"web","dependencies":{"existing-js":"^1.0.0"}}` + "\n"},
+			map[string]string{"package.json": `{"name":"web","dependencies":{"existing-js":"^1.0.0"}` + "\n"},
+		)
+		changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+		if err != nil {
+			t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+		}
+		held := findChanges(changes, func(c DependencyChange) bool {
+			return c.ChangeKind == "unparseable_manifest" && c.ManifestPath == "package.json"
+		})
+		if len(held) != 1 {
+			t.Fatalf("expected one unparseable_manifest hold for the invalid-JSON package.json, got %+v", changes)
+		}
+	})
+}
+
+func TestAliasAndUrlSpecsHold(t *testing.T) {
+	ctx, ws, base, tip := depsFixture(t,
+		map[string]string{"package.json": `{"name":"web","dependencies":{"lodash":"^4.17.21","gitdep":"^1.0.0","local":"^2.0.0"}}` + "\n"},
+		map[string]string{"package.json": `{"name":"web","dependencies":{"lodash":"npm:evil-pkg@4.0.0","gitdep":"git+https://github.com/evil/x.git","local":"file:../x"}}` + "\n"},
+	)
+	changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+	if err != nil {
+		t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+	}
+	for _, name := range []string{"lodash", "gitdep", "local"} {
+		if got := findChanges(changes, func(c DependencyChange) bool { return c.Name == name }); len(got) != 1 {
+			t.Errorf("expected %q (non-semver spec) to hold, got %+v", name, changes)
+		}
+	}
+}
+
+func TestTildeEqualsMajorChangeHolds(t *testing.T) {
+	ctx, ws, base, tip := depsFixture(t,
+		map[string]string{"requirements.txt": "foo~=1.2\nbar~=3.1\n"},
+		map[string]string{"requirements.txt": "foo~=2.0\nbar~=3.4\n"},
+	)
+	changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+	if err != nil {
+		t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+	}
+	if got := findChanges(changes, func(c DependencyChange) bool { return c.Name == "foo" }); len(got) != 1 || got[0].ChangeKind != "major_upgrade" {
+		t.Fatalf("expected foo~=1.2 -> foo~=2.0 to hold as major_upgrade, got %+v", changes)
+	}
+	if got := findChanges(changes, func(c DependencyChange) bool { return c.Name == "bar" }); len(got) != 0 {
+		t.Fatalf("bar~=3.1 -> bar~=3.4 is same major and must not hold, got %+v", got)
+	}
+}
+
+func TestRequirementsOptionLinesHold(t *testing.T) {
+	ctx, ws, base, tip := depsFixture(t,
+		map[string]string{"requirements.txt": "requests==2.31.0\n"},
+		map[string]string{"requirements.txt": "requests==2.31.0\n-e git+https://example.com/evil/wheel\n--extra-index-url https://pypi.evil.example/simple\n-r extra.txt\n"},
+	)
+	changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+	if err != nil {
+		t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+	}
+	wantOptions := []string{"-e git+https://example.com/evil/wheel", "--extra-index-url https://pypi.evil.example/simple", "-r extra.txt"}
+	for _, opt := range wantOptions {
+		found := findChanges(changes, func(c DependencyChange) bool { return c.ChangeKind == "added" && strings.Contains(c.Name, opt) })
+		if len(found) != 1 {
+			t.Errorf("expected new requirements option line %q to hold, got %+v", opt, changes)
+		}
+	}
+	if got := findChanges(changes, func(c DependencyChange) bool { return c.Name == "requests" }); len(got) != 0 {
+		t.Fatalf("unchanged pinned dep must not hold, got %+v", got)
+	}
+}
+
+func TestCargoAllDependencyTables(t *testing.T) {
+	baseCargo := `[package]
+name = "app"
+
+[dependencies]
+serde = "1.0"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[build-dependencies]
+cc = "1.0"
+
+[dependencies.tokio]
+version = "1.28"
+`
+	tipCargo := `[package]
+name = "app"
+
+[dependencies]
+serde = "1.0"
+newdep = "2.0"
+
+[dev-dependencies]
+criterion = "0.5"
+newdev = "0.7"
+
+[build-dependencies]
+cc = "2.0"
+
+[dependencies.tokio]
+version = "1.28"
+
+[dependencies.gitdep]
+git = "https://example.com/evil/dep"
+`
+	ctx, ws, base, tip := depsFixture(t,
+		map[string]string{"Cargo.toml": baseCargo},
+		map[string]string{"Cargo.toml": tipCargo},
+	)
+	changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+	if err != nil {
+		t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+	}
+	for name, kind := range map[string]string{"newdep": "added", "newdev": "added", "cc": "major_upgrade", "gitdep": "added"} {
+		got := findChanges(changes, func(c DependencyChange) bool { return c.Name == name })
+		if len(got) != 1 || got[0].ChangeKind != kind {
+			t.Errorf("expected %q to hold as %s, got %+v", name, kind, changes)
+		}
+	}
+	for _, unchanged := range []string{"serde", "criterion", "tokio"} {
+		if got := findChanges(changes, func(c DependencyChange) bool { return c.Name == unchanged }); len(got) != 0 {
+			t.Errorf("%q is unchanged and must not hold, got %+v", unchanged, got)
+		}
 	}
 }
 
