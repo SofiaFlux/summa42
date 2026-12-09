@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -341,5 +342,58 @@ func TestPipelineFlagsAndManifestAreEquivalent(t *testing.T) {
 	}
 	if len(pipelineArgs) == 0 {
 		t.Fatal("pipelineArgs empty")
+	}
+}
+
+func manifestArgsFixture(fallbackFile string) (project.Project, project.Manifest) {
+	proj := project.Project{Slug: "daas", EnvelopeID: domain.ID("env-1")}
+	m := project.Manifest{
+		Project:       "daas",
+		DataClass:     project.DataClassPublic,
+		WorkspaceRoot: "/var/lib/summa42/ws/daas",
+		Repositories: []project.RepositorySpec{{
+			ID:             "summa-gh",
+			Host:           project.HostGitHub,
+			Repository:     "SofiaFlux/summa42",
+			LocalPath:      "/var/lib/summa42/repos/summa42",
+			BaseBranch:     "main",
+			CredentialFile: "/etc/summa42/creds/github_token",
+		}},
+		Models: project.ModelSetSpec{
+			Producer: project.ModelSpec{Binary: "cmd", User: "summa42-model"},
+			Reviewer: project.ModelSpec{Binary: "cmd", User: "summa42-review"},
+		},
+		Limits: project.LimitsSpec{MaxSteps: 3, RemainingBudget: 10, MaxRepairs: 2},
+	}
+	m.Models.FallbackReviewersFile = fallbackFile
+	return proj, m
+}
+
+func TestManifestModeNeverUsesDefaultFallbackFile(t *testing.T) {
+	// Manifest mode with no fallback list must pass an explicit empty
+	// --fallback-reviewers flag, so run-gh-pipeline never falls back to
+	// the ~/.summa42/fallback-reviewers.json default.
+	proj, m := manifestArgsFixture("")
+	_, pipeline, _, err := buildManifestArgs(proj, m, domain.ID("mission-1"), true)
+	if err != nil {
+		t.Fatalf("buildManifestArgs: %v", err)
+	}
+	if !slices.Contains(pipeline, "--fallback-reviewers=") {
+		t.Fatalf("pipeline argv must explicitly pass an empty --fallback-reviewers flag, got: %v", pipeline)
+	}
+	for _, a := range pipeline {
+		if a == "--fallback-reviewers="+defaultFallbackReviewers() {
+			t.Fatalf("pipeline argv must not use the default fallback file, got: %v", pipeline)
+		}
+	}
+
+	// A manifest that names a fallback list passes that path through.
+	proj, m = manifestArgsFixture("/etc/summa42/fallback-reviewers.json")
+	_, pipeline, _, err = buildManifestArgs(proj, m, domain.ID("mission-1"), true)
+	if err != nil {
+		t.Fatalf("buildManifestArgs: %v", err)
+	}
+	if !slices.Contains(pipeline, "--fallback-reviewers=/etc/summa42/fallback-reviewers.json") {
+		t.Fatalf("pipeline argv must pass the manifest fallback file, got: %v", pipeline)
 	}
 }
