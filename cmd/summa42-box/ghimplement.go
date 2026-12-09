@@ -174,7 +174,7 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 					MaxDiffBytes:         r.Sandbox.MaxDiffBytes,
 					MaxParallelSandboxes: r.Sandbox.MaxParallelSandboxes,
 					Fetch: &teb.MediatedFetchConfig{
-						DataClass:        string(m.DataClass),
+						DataClass:        r.EffectiveDataClass(m.DataClass),
 						Allowlist:        append([]string(nil), r.Sandbox.FetchAllowlist...),
 						EvidenceRecorder: evRec,
 					},
