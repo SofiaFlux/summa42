@@ -2,15 +2,23 @@ package ghtriage
 
 // F49 fan-out tests, in-package.
 //
-// F49 (decision F00(b)) refuses plans carrying sub_tasks at the production
-// fan-out dispatch in agentic_implement.go, so a stored plan that reached the
-// implementer before F49 must not fan out on resume. These tests exercise the
-// fan-out executor by constructing the ImplementationInput directly and
-// calling runFanOutAttempt (the card's "construct input directly"), rather
-// than driving it through Implementer.Prepare, which now refuses. The fixture
+// F49 (decision F00(b)) refuses plans carrying sub_tasks in production until
+// F02 (scope intersection) lands. The refusal lives in the shared plan
+// loader (PlanReviewer.loadPlan, reached by the plan reviewer and by
+// Implementer.loadInput), so Prepare refuses a stored sub_tasks plan before
+// any attempt is started, and the planner refuses a model-returned one as a
+// validation failure. These tests exercise the fan-out executor by
+// constructing the ImplementationInput directly and calling
+// runFanOutAttempt (the card's "construct input directly"), rather than
+// driving it through Implementer.Prepare, which now refuses. The fixture
 // is an in-package mirror of the black-box driver fixture because the
-// executor is unexported. When F02 removes the refusal, these tests can move
-// back to the external package.
+// executor is unexported.
+//
+// TODO(F02): when the refusal is removed, restore end-to-end Prepare
+// fan-out tests: drive these scenarios through Implementer.Prepare
+// (loadInput -> stored plan -> fan-out) instead of calling
+// runFanOutAttempt directly, and delete the direct-call scaffolding
+// (fanoutStage.input, startParentAttempt) that skips the binding checks.
 
 import (
 	"bytes"
@@ -788,56 +796,11 @@ func TestOverlappingChildEditsFailClosed(t *testing.T) {
 	}
 }
 
-// TestImplementerRefusesStoredSubTasksPlan is the F49 consumption-point test:
-// a plan carrying sub_tasks that reached the implementer (the shape a
-// pre-F49 stored plan has) must fail the attempt before any sandbox is
-// created and no child task is materialized.
-func TestImplementerRefusesStoredSubTasksPlan(t *testing.T) {
-	subTasks := []PlanSubTask{
-		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
-		{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
-	}
-	s := readyFanOutStage(t, subTasks, `true`)
-	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
-
-	res, err := impl.runAgenticAttempt(s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask,
-		s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState)
-	if err == nil {
-		t.Fatal("expected the implementation to refuse a plan carrying sub_tasks (F49)")
-	}
-	for _, want := range []string{"sub_tasks", "F49"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("refusal must name %q, got: %v", want, err)
-		}
-	}
-	if res.Record != nil {
-		t.Fatalf("refusal must not produce an implementation record, got %+v", res.Record)
-	}
-	if n := s.containerCount(t); n != 0 {
-		t.Fatalf("refusal must not start any sandbox, mock Docker created %d containers", n)
-	}
-	var childCount int
-	if err := s.f.store.DB().QueryRowContext(s.f.ctx,
-		`SELECT count(*) FROM tasks WHERE parent_task_id = ?`, s.parentTask.ID).Scan(&childCount); err != nil {
-		t.Fatal(err)
-	}
-	if childCount != 0 {
-		t.Fatalf("refusal must not materialize child tasks, found %d", childCount)
-	}
-	var attemptState string
-	if err := s.f.store.DB().QueryRowContext(s.f.ctx,
-		`SELECT state FROM attempts WHERE task_id = ? ORDER BY rowid DESC LIMIT 1`, s.parentTask.ID).Scan(&attemptState); err != nil {
-		t.Fatal(err)
-	}
-	if attemptState != "FAILED" {
-		t.Fatalf("refused attempt state = %q, want FAILED", attemptState)
-	}
-}
-
-// TestPrepareRefusesStoredSubTasksPlan drives the full production resume chain
-// (Prepare -> loadInput -> loadPlan -> runAgenticAttempt) against a stored
-// sub_tasks plan - the exact path named in the F49 review finding - and locks
-// the refusal end to end.
+// TestPrepareRefusesStoredSubTasksPlan drives the full production chain
+// (Prepare -> loadInput -> loadPlan) against a stored sub_tasks plan - the
+// exact path named in the F49 review finding - and locks the refusal end
+// to end. The refusal happens before MaterializeTask/StartAttempt, so no
+// attempt is consumed: no sandbox, no child tasks, no attempt row.
 func TestPrepareRefusesStoredSubTasksPlan(t *testing.T) {
 	subTasks := []PlanSubTask{
 		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
@@ -850,10 +813,8 @@ func TestPrepareRefusesStoredSubTasksPlan(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected Prepare to refuse a stored sub_tasks plan (F49)")
 	}
-	for _, want := range []string{"sub_tasks", "F49"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("refusal must name %q, got: %v", want, err)
-		}
+	if !errors.Is(err, ErrSubTasksRefused) {
+		t.Fatalf("refusal must be ErrSubTasksRefused, got: %v", err)
 	}
 	if res.Record != nil {
 		t.Fatalf("refusal must not produce an implementation record, got %+v", res.Record)
@@ -869,12 +830,32 @@ func TestPrepareRefusesStoredSubTasksPlan(t *testing.T) {
 	if childCount != 0 {
 		t.Fatalf("refusal must not materialize child tasks, found %d", childCount)
 	}
-	var attemptState string
+	var attemptCount int
 	if err := s.f.store.DB().QueryRowContext(s.f.ctx,
-		`SELECT state FROM attempts WHERE task_id = ? ORDER BY rowid DESC LIMIT 1`, s.parentTask.ID).Scan(&attemptState); err != nil {
+		`SELECT count(*) FROM attempts WHERE task_id = ?`, s.parentTask.ID).Scan(&attemptCount); err != nil {
 		t.Fatal(err)
 	}
-	if attemptState != "FAILED" {
-		t.Fatalf("refused attempt state = %q, want FAILED", attemptState)
+	if attemptCount != 0 {
+		t.Fatalf("refusal before StartAttempt must not start any attempt, found %d", attemptCount)
+	}
+}
+
+// TestPathInOwnerScopeIgnoresSubTaskScope pins the F49 review fix in
+// pathInOwnerScope: sub_task AllowedPaths/AllowedPrefixes are model-written
+// scope, not owner scope, so a path covered only by a sub_task must not
+// validate a stored implementation record until F02 intersects the scopes.
+func TestPathInOwnerScopeIgnoresSubTaskScope(t *testing.T) {
+	impl := NewImplementer(nil, nil, nil, nil, nil)
+	plan := Plan{
+		Source: &PlanSource{AllowedPaths: []string{"README.md"}},
+		PlanOutput: PlanOutput{
+			SubTasks: []PlanSubTask{{Objective: "Write pkg/alpha", DoneWhen: "done", AllowedPrefixes: []string{"pkg/alpha/"}}},
+		},
+	}
+	if !impl.pathInOwnerScope(plan, "README.md") {
+		t.Fatal("owner allowed_paths must stay in scope")
+	}
+	if impl.pathInOwnerScope(plan, "pkg/alpha/a.go") {
+		t.Fatal("a path covered only by a sub_task prefix must not be in owner scope (F49; requires F02)")
 	}
 }

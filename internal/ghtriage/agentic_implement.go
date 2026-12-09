@@ -158,14 +158,11 @@ func (i *Implementer) runAgenticAttempt(
 	runCtx, cancel := context.WithTimeout(ctx, wallTime)
 	defer cancel()
 
-	if len(input.Plan.SubTasks) > 0 {
-		// F49/F00(b): production refuses plans carrying sub_tasks until F02
-		// (scope intersection) lands. The refusal is at the consumption point,
-		// not only in plan validation: a plan stored before F49 that reaches
-		// the implementer on resume must not fan out. F02 removes this refusal.
-		return fail(&planFailure{class: "validation", err: errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")})
-	}
-
+	// F49 note: plans carrying sub_tasks never reach this dispatch in
+	// production. The single refusal lives in the shared plan loader
+	// (PlanReviewer.loadPlan, reached by Implementer.loadInput in prepare),
+	// before MaterializeTask/StartAttempt, so every mode refuses alike and
+	// no attempt is consumed. F02 removes that refusal.
 	boxRepo, collected, err := i.executeSandboxBundleAttempt(runCtx, sandboxBundleParams{
 		c:                 c,
 		task:              task,

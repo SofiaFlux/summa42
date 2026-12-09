@@ -223,6 +223,51 @@ func TestPlanReviewRejectsContextHashDriftBeforeModel(t *testing.T) {
 	}
 }
 
+// TestPlanReviewRefusesStoredSubTasksPlanBeforeModel is the F49 review fix
+// for the plan-review stage: a stored plan carrying sub_tasks (the shape a
+// pre-F49 plan has) must be refused while loading it, before any paid model
+// call and before an ACCEPT verdict can be recorded for it.
+func TestPlanReviewRefusesStoredSubTasksPlanBeforeModel(t *testing.T) {
+	f, model := readyPlanReview(t, true)
+	plan, _ := storedPlan(t, f)
+	plan.SubTasks = []ghtriage.PlanSubTask{{Objective: "Implement the fix", DoneWhen: "The fix is committed", AllowedPrefixes: []string{"internal/"}}}
+	raw, err := plan.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := f.evidenceStore.Put(f.ctx, strings.NewReader(string(raw)), evidence.Metadata{Kind: ghtriage.KindPlan, MediaType: "application/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, _ := f.cases.ListAssessments(f.ctx, plan.CaseID)
+	var req workflowcase.AssessmentRequest
+	json.Unmarshal([]byte(records[0].RequestJSON), &req)
+	req.Assessment.EvidenceIDs = []string{string(object.ID)}
+	changed, _ := json.Marshal(req)
+	if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE workflow_assessments SET request_json=? WHERE assessment_id=?`, string(changed), records[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ghtriage.NewPlanReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model).Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Failures) != 1 || out.Reviewed != 0 {
+		t.Fatalf("sub_tasks plan must fail review without a verdict: %+v", out)
+	}
+	if model.calls != 0 {
+		t.Fatalf("refused plan paid for %d model calls, want 0", model.calls)
+	}
+	for _, want := range []string{"sub_tasks", "F49"} {
+		if !strings.Contains(out.Failures[0], want) {
+			t.Fatalf("refusal must name %q, got: %v", want, out.Failures[0])
+		}
+	}
+	c, _ := f.cases.Get(f.ctx, f.casesByRev[fixtureRevision].ID)
+	if c.NextWork.Kind != ghtriage.PlanReviewWorkKind {
+		t.Fatalf("refused plan advanced the case to %s", c.NextWork.Kind)
+	}
+}
+
 func TestPlanReviewCompletionFailureResumesWithoutSecondModelCall(t *testing.T) {
 	f, model := readyPlanReview(t, true)
 	if _, err := f.store.DB().ExecContext(f.ctx, `CREATE TRIGGER interrupt_review_completion BEFORE INSERT ON attempt_completion_records BEGIN SELECT RAISE(ABORT,'injected completion interruption'); END`); err != nil {

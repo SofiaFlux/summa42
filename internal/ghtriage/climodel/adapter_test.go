@@ -458,6 +458,49 @@ func TestRunLaunchesAsTheModelUserWithACleanEnvironment(t *testing.T) {
 	}
 }
 
+// TestPlanWithSubTasksIsNotRepaired is the F49 review fix for the adapter
+// path: a model answer carrying sub_tasks is a policy refusal, not a parse
+// failure, so Adapter.Plan must return it after exactly one invocation
+// instead of spending up to two JSON-repair prompts on an answer the
+// planner refuses anyway. The planner (TestPlannerRefusesSubTasksFromModel)
+// is the single place that refuses it, as a validation failure.
+func TestPlanWithSubTasksIsNotRepaired(t *testing.T) {
+	temp := t.TempDir()
+	countFile := filepath.Join(temp, "count.txt")
+	scriptPath := filepath.Join(temp, "subtasks.sh")
+	script := fmt.Sprintf(`#!/bin/sh
+cnt=0
+if [ -f "%s" ]; then
+    cnt=$(cat "%s")
+fi
+cnt=$((cnt + 1))
+echo "$cnt" > "%s"
+cat > /dev/null
+echo '{"summary":"Fix the crash","steps":[{"objective":"Fix save","done_when":"The regression test passes"}],"sub_tasks":[{"objective":"Implement the fix","done_when":"The fix is committed","allowed_prefixes":["internal/"]}]}'
+`, countFile, countFile, countFile)
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	adapter, err := New(Config{RunAsUser: testUser, Binary: scriptPath, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := adapter.Plan(context.Background(), ghtriage.PlanInput{Schema: ghtriage.PlanSchema, Question: ghtriage.PlanQuestion})
+	if err != nil {
+		t.Fatalf("a structurally valid plan with sub_tasks must reach the planner, got error: %v", err)
+	}
+	if len(plan.SubTasks) != 1 {
+		t.Fatalf("plan lost its sub_tasks: %+v", plan)
+	}
+	cntBytes, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(cntBytes)) != "1" {
+		t.Fatalf("expected exactly 1 model invocation (no repair prompts), got %s", string(cntBytes))
+	}
+}
+
 func TestAdapterJSONRepairLoop(t *testing.T) {
 	temp := t.TempDir()
 	countFile := filepath.Join(temp, "count.txt")

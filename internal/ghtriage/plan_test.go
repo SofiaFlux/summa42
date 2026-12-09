@@ -31,17 +31,18 @@ func TestParsePlanOutputRequiresAConcreteBoundedPlan(t *testing.T) {
 	}
 }
 
-func TestPlanWithSubTasksRefusedInProduction(t *testing.T) {
+func TestParsePlanOutputKeepsSubTasksForPlannerRefusal(t *testing.T) {
+	// F49 review fix: the parser is structural only. A plan carrying
+	// sub_tasks parses, and the single production refusal lives in the
+	// planner (TestPlannerRefusesSubTasksFromModel), so the adapter never
+	// spends repair prompts on a plan the planner would refuse anyway.
 	raw := `{"summary":"Fix","steps":[{"objective":"Do it","done_when":"Done"}],"sub_tasks":[{"objective":"part","done_when":"done"}]}`
-	_, err := ghtriage.ParsePlanOutput([]byte(raw))
-	if err == nil {
-		t.Fatal("expected plan with sub_tasks to be refused (F49/F00(b))")
+	got, err := ghtriage.ParsePlanOutput([]byte(raw))
+	if err != nil {
+		t.Fatalf("structurally valid plan with sub_tasks must parse (refusal lives in the planner): %v", err)
 	}
-	if !strings.Contains(err.Error(), "sub_tasks") {
-		t.Fatalf("error should name sub_tasks, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "F49") {
-		t.Fatalf("error should name the card (F49), got: %v", err)
+	if len(got.SubTasks) != 1 || got.SubTasks[0].Objective != "part" {
+		t.Fatalf("parsed plan lost its sub_tasks: %+v", got)
 	}
 }
 
@@ -72,5 +73,19 @@ func TestPlannerRefusesSubTasksFromModel(t *testing.T) {
 	}
 	if n := f.assessmentCount(t, fixtureRevision); n != 0 {
 		t.Fatalf("refused plan must not advance the case: assessments=%d", n)
+	}
+	// The refusal must land as a validation failure, not a transient
+	// model-exit: a transient class would be retried and could be mistaken
+	// for a flaky model instead of a policy refusal.
+	c := f.casesByRev[fixtureRevision]
+	_, raw, found, err := f.evidenceStore.FindBySubject(f.ctx, ghtriage.KindPlanFailure, string(c.CurrentWorkID)+"#1")
+	if err != nil || !found {
+		t.Fatalf("plan failure record not found: %v", err)
+	}
+	if !strings.Contains(string(raw), `"class":"validation"`) {
+		t.Fatalf("expected validation failure class, got: %s", raw)
+	}
+	if !strings.Contains(string(raw), "sub_tasks") || !strings.Contains(string(raw), "F49") {
+		t.Fatalf("failure record must name sub_tasks and F49, got: %s", raw)
 	}
 }

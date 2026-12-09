@@ -191,6 +191,13 @@ func textLength(value string, min, max int) error {
 	return nil
 }
 
+// ErrSubTasksRefused is the single F49 production refusal for plans
+// carrying sub_tasks (decision F00(b)): fan-out sub_tasks are model-written
+// scope, not yet intersected with the Owner/plan scope (F02). Every refusal
+// site returns this sentinel so callers can assert on it with errors.Is
+// instead of matching message substrings. F02 removes the refusal.
+var ErrSubTasksRefused = errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")
+
 func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	var output PlanOutput
 	if err := decodeExactlyOne(raw, &output); err != nil {
@@ -199,12 +206,13 @@ func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	if err := output.Validate(); err != nil {
 		return PlanOutput{}, err
 	}
-	// F49/F00(b): fan-out sub_tasks are model-written scope and are not yet
-	// intersected with the Owner/plan scope (F02). Refuse them in production
-	// parsing until F02 lands. F02 removes this refusal.
-	if len(output.SubTasks) > 0 {
-		return PlanOutput{}, errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")
-	}
+	// F49 review fix: the parser is structural only and no longer refuses
+	// sub_tasks. The single production refusal for a model-produced plan
+	// lives in the planner, which returns it as a validation failure:
+	// refusing here made the adapter spend up to two JSON-repair prompts
+	// on an answer the planner would refuse anyway, and a model that kept
+	// sub_tasks came back as a transient model-exit. F02 removes the
+	// planner refusal.
 	return output, nil
 }
 

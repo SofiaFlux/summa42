@@ -399,17 +399,10 @@ func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
 	if contains(plan.Source.AllowedPaths, p) {
 		return true
 	}
-	for _, st := range plan.SubTasks {
-		if contains(st.AllowedPaths, p) {
-			return true
-		}
-		for _, pref := range st.AllowedPrefixes {
-			clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
-			if clean != "" && (p == clean || strings.HasPrefix(p, clean+"/")) {
-				return true
-			}
-		}
-	}
+	// F49/F00(b): plan.SubTasks carry model-written scope, not owner scope,
+	// so they must not widen what a stored implementation record may touch
+	// until F02 intersects them with the Owner/plan scope. A record whose
+	// paths are covered only by a sub_task fails as exceeding owner scope.
 	if i == nil || i.agentic == nil {
 		return false
 	}

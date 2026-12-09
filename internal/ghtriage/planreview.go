@@ -245,6 +245,15 @@ func (r *PlanReviewer) loadPlan(ctx context.Context, c workflowcase.Case) (Plan,
 	if !bytes.Equal(canonical, raw) || plan.Schema != PlanSchemaV2 || plan.Source == nil || plan.CaseID != c.ID || plan.Repository != repo || plan.Issue != issue || plan.Revision != c.RevisionID || string(plan.SnapshotEvidenceID) != c.ObservationEvidenceID {
 		return fail(errors.New("plan is ungrounded or differs from current case"))
 	}
+	// F49/F00(b): the shared plan loader refuses plans carrying sub_tasks
+	// until F02 scope intersection lands. This is the single refusal for a
+	// stored plan: the plan reviewer hits it before any paid model call or
+	// ACCEPT verdict, and the implementer hits it in loadInput before
+	// MaterializeTask, StartAttempt, replay or resumeStaged, so a pre-F49
+	// stored plan can neither be reviewed nor implemented. F02 removes it.
+	if len(plan.SubTasks) > 0 {
+		return fail(ErrSubTasksRefused)
+	}
 	indexRaw, found, err := findAcceptedIndex(ctx, r.evidence, c)
 	if err != nil {
 		return fail(err)
