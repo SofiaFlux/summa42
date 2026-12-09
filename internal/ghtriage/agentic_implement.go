@@ -158,11 +158,19 @@ func (i *Implementer) runAgenticAttempt(
 	runCtx, cancel := context.WithTimeout(ctx, wallTime)
 	defer cancel()
 
-	// F49 note: plans carrying sub_tasks never reach this dispatch in
-	// production. The single refusal lives in the shared plan loader
-	// (PlanReviewer.loadPlan, reached by Implementer.loadInput in prepare),
-	// before MaterializeTask/StartAttempt, so every mode refuses alike and
-	// no attempt is consumed. F02 removes that refusal.
+	// F49/F00(b): plans carrying sub_tasks never reach this dispatch in
+	// production today — the single refusal lives in the shared plan
+	// loader (PlanReviewer.loadPlan, reached by Implementer.loadInput in
+	// prepare), before MaterializeTask/StartAttempt, so every mode
+	// refuses alike and no attempt is consumed. Keep this dispatch: it
+	// is the only production caller of runFanOutAttempt, and F02 removes
+	// only the two refusals (planner + shared loader), as its card says.
+	// Removing it would let a sub_tasks plan silently run in a single
+	// sandbox with its sub_tasks ignored once the refusals are gone.
+	if len(input.Plan.SubTasks) > 0 {
+		return i.runFanOutAttempt(runCtx, ctx, prov, c, task, attempt, lease, input, sourceRepo, root, expected, cfg, sourceState, fail)
+	}
+
 	boxRepo, collected, err := i.executeSandboxBundleAttempt(runCtx, sandboxBundleParams{
 		c:                 c,
 		task:              task,

@@ -730,6 +730,92 @@ func TestPlanFanOutRunsParallelSandboxes(t *testing.T) {
 	}
 }
 
+// TestRunAgenticAttemptDispatchesSubTasksPlanToFanOut guards the fan-out
+// dispatch in runAgenticAttempt (Opus re-review of #201, 2026-12-09): the
+// dispatch is the only production caller of runFanOutAttempt, and the F49
+// refusal in the shared plan loader (loadInput/loadPlan) sits upstream of
+// it, so a sub_tasks plan never reaches it in production today. The test
+// drives runAgenticAttempt directly with a sub_tasks plan — the input
+// loadInput would return once F02 removes the refusal — and asserts the
+// plan fans out into parallel child sandboxes instead of running in a
+// single sandbox. If F02 removes both refusals exactly as its card says,
+// this dispatch is what brings fan-out back; without it a sub_tasks plan
+// would silently run in one sandbox with its sub_tasks ignored, and the
+// direct-call fan-out tests would not catch it.
+//
+// TODO(F02): when the refusal is removed, drive this scenario through
+// Implementer.Prepare (loadInput -> stored plan -> fan-out) instead of
+// calling runAgenticAttempt directly.
+func TestRunAgenticAttemptDispatchesSubTasksPlanToFanOut(t *testing.T) {
+	subTasks := []PlanSubTask{
+		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
+		{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
+	}
+	// Same rendezvous proof as TestPlanFanOutRunsParallelSandboxes: subtask
+	// A creates started.A and waits for started.B (and vice versa), proving
+	// BOTH sandboxes actually execute concurrently in separate workspaces.
+	// A single-sandbox run has no SUMMA42_SUBTASK_INDEX, falls into the
+	// else branch, and times out waiting for started.0.
+	stepBody := `
+      child_obj=""
+      for a in $(cat "$argsfile"); do
+        case "$a" in SUMMA42_SUBTASK_INDEX=*) child_obj="${a#SUMMA42_SUBTASK_INDEX=}" ;; esac
+      done
+      if [ "$child_obj" = "0" ]; then
+        touch "$STATE/started.0"
+        i=0
+        while [ ! -f "$STATE/started.1" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+        [ -f "$STATE/started.1" ] || { echo "subtask 0 did not observe concurrent subtask 1"; exit 31; }
+        mkdir -p "$ws_src/pkg/alpha"
+        printf 'package alpha\nfunc A() int { return 1 }\n' > "$ws_src/pkg/alpha/a.go"
+        git -C "$ws_src" add pkg/alpha/a.go
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child 0 alpha"
+      else
+        touch "$STATE/started.1"
+        i=0
+        while [ ! -f "$STATE/started.0" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i+1)); done
+        [ -f "$STATE/started.0" ] || { echo "subtask 1 did not observe concurrent subtask 0"; exit 32; }
+        mkdir -p "$ws_src/pkg/beta"
+        printf 'package beta\nfunc B() int { return 2 }\n' > "$ws_src/pkg/beta/b.go"
+        git -C "$ws_src" add pkg/beta/b.go
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child 1 beta"
+      fi
+`
+	s := readyFanOutStage(t, subTasks, stepBody, []string{"test", "-f", "pkg/alpha/a.go"}, []string{"test", "-f", "pkg/beta/b.go"})
+	reg := teb.NewWatcherRegistry()
+	impl := s.implementer(t, reg, 50*time.Millisecond)
+
+	res, err := impl.runAgenticAttempt(s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask,
+		s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState)
+	if err != nil {
+		t.Fatalf("runAgenticAttempt with a sub_tasks plan failed: %v", err)
+	}
+	if res.Record == nil || !res.Record.AllPassed {
+		t.Fatalf("expected passing fanout record, got %+v", res.Record)
+	}
+	if strings.Join(res.Record.ChangedPaths, ",") != "pkg/alpha/a.go,pkg/beta/b.go" {
+		t.Fatalf("merged ChangedPaths = %v, want [pkg/alpha/a.go pkg/beta/b.go]", res.Record.ChangedPaths)
+	}
+	if len(res.ChildTaskIDs) != 2 {
+		t.Fatalf("expected 2 materialized child tasks (fan-out), got %v: a sub_tasks plan must not run in a single sandbox", res.ChildTaskIDs)
+	}
+	for _, cid := range res.ChildTaskIDs {
+		ct, err := s.f.execSvc.Task(s.f.ctx, cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ct.ParentTaskID != res.Record.TaskID || ct.State != domain.TaskSucceeded {
+			t.Fatalf("child task %s unexpected: parent=%s (want %s) state=%s", cid, ct.ParentTaskID, res.Record.TaskID, ct.State)
+		}
+	}
+	if n := s.containerCount(t); n < 2 {
+		t.Fatalf("expected at least 2 sandbox containers (one per child), mock Docker created %d", n)
+	}
+	if len(reg.ActiveAttempts()) != 0 {
+		t.Fatalf("WatcherRegistry leaked active attempts: %v", reg.ActiveAttempts())
+	}
+}
+
 func TestParentFreezeKillsAllChildSandboxes(t *testing.T) {
 	subTasks := []PlanSubTask{
 		{Objective: "Slow child 0", DoneWhen: "done", AllowedPrefixes: []string{"pkg/alpha/"}},

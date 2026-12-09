@@ -251,6 +251,15 @@ func (r *PlanReviewer) loadPlan(ctx context.Context, c workflowcase.Case) (Plan,
 	// ACCEPT verdict, and the implementer hits it in loadInput before
 	// MaterializeTask, StartAttempt, replay or resumeStaged, so a pre-F49
 	// stored plan can neither be reviewed nor implemented. F02 removes it.
+	// TODO(F02): unlike supersededError, which reviewCase assesses as
+	// Unknown and holds, this refusal is a plain error: a stored pre-F49
+	// sub_tasks plan therefore adds one Failures entry on every tick, in
+	// plan review and in the implementer, with no end. It fails closed
+	// and makes no model calls, and PlanQuestion never asked for
+	// sub_tasks, so such records most likely do not exist — but if F02
+	// wants the refusal to hold the case instead, handle
+	// ErrSubTasksRefused like supersededError in reviewCase (and the
+	// implementer's Prepare) rather than leaving the per-tick failure.
 	if len(plan.SubTasks) > 0 {
 		return fail(ErrSubTasksRefused)
 	}
