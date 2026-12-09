@@ -175,6 +175,15 @@ func TestSingleProjectServeScopesWorkerToProject(t *testing.T) {
 	f := setupMultiProjectServeFixture(t)
 	beta := f.addProjectWithManifest(t, "beta", true)
 
+	// The id must come from the manifest verification itself, not a second
+	// lookup: a slug colliding with another Project's id would resolve
+	// the worker to the wrong Project.
+	if _, _, _, projID, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "beta", true); err != nil {
+		t.Fatalf("manifestArgsForProject(beta): %v", err)
+	} else if projID != beta.ID {
+		t.Fatalf("manifestArgsForProject(beta) id = %s, want %s", projID, beta.ID)
+	}
+
 	sections, err := singleProjectSections(context.Background(), f.home, f.cfg, "beta")
 	if err != nil {
 		t.Fatalf("singleProjectSections(beta): %v", err)

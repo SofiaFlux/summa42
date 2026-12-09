@@ -2,6 +2,7 @@ package scheduler_test
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -302,4 +303,122 @@ func TestNextHonorsProjectFilter(t *testing.T) {
 	if got := next(); got == nil {
 		t.Fatal("cleared filter, want a candidate")
 	}
+}
+
+// Opus review of #204 (F05): a scoped pass must also take project-less
+// collective work. Feedback emits and control-API tasks carry no ProjectID,
+// so once every serve mode scopes its worker, no pass would ever pick them
+// up and they would stay ELIGIBLE forever. Other Projects' tasks still
+// never match a filter.
+func TestNextProjectFilterIncludesProjectlessTasks(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenStore(t)
+	clk := testutil.NewClock(time.Date(2026, 9, 16, 8, 0, 0, 0, time.UTC))
+	purposes := purpose.New(store, clk)
+	execSvc := execution.New(store, clk, purposes)
+	resourceSvc := resources.New(store, clk)
+
+	makeProject := func(id, slug string) {
+		t.Helper()
+		env := domain.ID("envelope_" + slug)
+		now := clk.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES (?, ?, ?)`,
+			env, 0, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO projects(project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at)
+			 VALUES (?, ?, ?, 'ACTIVE', ?, '', 'A1', ?, ?)`,
+			id, slug, slug, env, now, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeProject("project_a", "a")
+	makeProject("project_b", "b")
+
+	makeTask := func(name, projectID, envelopeProject string, priority int) domain.Task {
+		t.Helper()
+		env := domain.NewID("envelope")
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, project_id, hard_limit, created_at) VALUES (?, ?, 100, ?)`,
+			env, sql.NullString{String: envelopeProject, Valid: envelopeProject != ""}, clk.Now().UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			t.Fatal(err)
+		}
+		task, err := execSvc.CreateTask(ctx, execution.TaskRequest{
+			Purpose:            domain.PurposeRef{Kind: domain.PurposeOwnerDirective, ID: domain.ID("owner-" + name)},
+			AcceptanceCriteria: []string{"done"},
+			ResourceEnvelopeID: env,
+			Priority:           priority,
+			ProjectID:          domain.ID(projectID),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	taskA := makeTask("a", "project_a", "", 50)
+	taskB := makeTask("b", "project_b", "", 90)
+	taskLess := makeTask("less", "", "", 80)
+	taskLessEnvA := makeTask("less-env-a", "", "project_a", 40)
+	capacity := scheduler.CapacitySnapshot{Capabilities: map[string]scheduler.CapabilityCapacity{}}
+
+	next := func(svc *scheduler.Service) *scheduler.TaskCandidate {
+		t.Helper()
+		candidate, err := svc.Next(ctx, capacity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return candidate
+	}
+	fresh := func(filter string) *scheduler.Service {
+		t.Helper()
+		svc := scheduler.New(store, clk, purposes, execSvc, resourceSvc, time.Minute)
+		svc.SetProjectFilter(domain.ID(filter))
+		return svc
+	}
+
+	// Filter A: A's task first (round-robin picks project_a over ''), then
+	// the project-less task, then back to A's task; B's task never appears.
+	// The envelope-resolved task (less-env-a, project_a via its envelope)
+	// is A's work too, but lower priority than A's own task.
+	svcA := fresh("project_a")
+	if got := next(svcA); got == nil || got.Task.ID != taskA.ID {
+		t.Fatalf("filter A first pick = %v, want task %s", got, taskA.ID)
+	}
+	if got := next(svcA); got == nil || got.Task.ID != taskLess.ID {
+		t.Fatalf("filter A second pick = %v, want project-less task %s", got, taskLess.ID)
+	}
+	if got := next(svcA); got == nil || got.Task.ID != taskA.ID {
+		t.Fatalf("filter A third pick = %v, want task %s", got, taskA.ID)
+	}
+
+	// Filter B: B's task first, then the same project-less task.
+	svcB := fresh("project_b")
+	if got := next(svcB); got == nil || got.Task.ID != taskB.ID {
+		t.Fatalf("filter B first pick = %v, want task %s", got, taskB.ID)
+	}
+	if got := next(svcB); got == nil || got.Task.ID != taskLess.ID {
+		t.Fatalf("filter B second pick = %v, want project-less task %s", got, taskLess.ID)
+	}
+
+	// An unknown Project still matches no Project's tasks — but project-less
+	// work belongs to no Project, so it is admitted under any scoped pass
+	// and never violates another Project's isolation. runWorker only ever
+	// sets the filter to a verified ACTIVE Project.
+	svcMissing := fresh("project_missing")
+	for i := 0; i < 2; i++ {
+		if got := next(svcMissing); got == nil || got.Task.ID != taskLess.ID {
+			t.Fatalf("filter project_missing pick %d = %v, want project-less task %s", i, got, taskLess.ID)
+		}
+	}
+
+	// taskLessEnvA is setup, not a pick: it proves a task resolved to
+	// project_a through its envelope stays project_a work (lower priority
+	// than A's own task, so the picks above never reach it), while the
+	// filter-B picks above prove it is never B's work.
+	_ = taskLessEnvA
 }

@@ -53,25 +53,32 @@ func extractProjectFlag(args []string) (slug string, rest []string, err error) {
 
 // manifestArgsForProject verifies slug's signed manifest against disk and DB,
 // then builds equivalent run-gh-intake, run-gh-pipeline, and run-worker argv.
-func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Config, slug string, once bool) (intake, pipeline, worker []string, err error) {
+// It also returns the verified Project's id, so callers scope the worker to
+// exactly the Project whose manifest was verified — no second, independent
+// lookup that could resolve the slug to a different Project.
+func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Config, slug string, once bool) (intake, pipeline, worker []string, projID domain.ID, err error) {
 	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
 	defer store.DB().Close()
 	eng, _, err := project.LoadActivePolicyEngine(ctx, store)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
 	proj, m, _, err := project.New(store, clock.System{}).VerifyActiveManifest(ctx, home, slug, eng)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
 	missionID, _, err := purpose.New(store, clock.System{}).ActiveMission(ctx)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("read active Mission: %w", err)
+		return nil, nil, nil, "", fmt.Errorf("read active Mission: %w", err)
 	}
-	return buildManifestArgs(proj, m, missionID, once)
+	intake, pipeline, worker, err = buildManifestArgs(proj, m, missionID, once)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	return intake, pipeline, worker, proj.ID, nil
 }
 
 // resolveManifestFlagArgs expands --project <slug> into the argv for kind
@@ -108,7 +115,7 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 	if err != nil {
 		return nil, fmt.Errorf("load initialized Collective: %w", err)
 	}
-	intake, pipeline, worker, err := manifestArgsForProject(ctx, home, cfg, slug, once)
+	intake, pipeline, worker, _, err := manifestArgsForProject(ctx, home, cfg, slug, once)
 	if err != nil {
 		return nil, err
 	}

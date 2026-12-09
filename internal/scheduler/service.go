@@ -52,10 +52,13 @@ type Service struct {
 	mu          sync.Mutex
 	lastProject domain.ID
 	// projectFilter restricts Next to tasks whose resolved Project is this
-	// id. Empty means no restriction. A project pass (run-worker --project)
-	// sets it so one Project's pass can never lease another Project's task
-	// (F05); the filter is per-Service, and a worker Box builds one Service
-	// per process, so a pass cannot leak its scope into another pass.
+	// id, plus project-less collective work (no resolvable Project), which
+	// belongs to no Project and would otherwise never be picked up once
+	// every serve mode scopes its worker (F05). Empty means no
+	// restriction. A project pass (run-worker --project) sets it so one
+	// Project's pass can never lease another Project's task; the filter
+	// is per-Service, and a worker Box builds one Service per process, so
+	// a pass cannot leak its scope into another pass.
 	projectFilter domain.ID
 }
 
@@ -66,10 +69,11 @@ func New(store *state.Store, clk clock.Clock, purposes *purpose.Service, executi
 	}
 }
 
-// SetProjectFilter restricts Next to tasks whose resolved Project is id.
-// An empty id clears the filter. The caller must have resolved id to a real,
-// ACTIVE Project first (run-worker does); an unknown id simply matches
-// nothing, so the worker idles instead of running another Project's work.
+// SetProjectFilter restricts Next to tasks whose resolved Project is id,
+// plus project-less collective work (see loadEligibleTasks). An empty id
+// clears the filter. The caller must have resolved id to a real, ACTIVE
+// Project first (run-worker does); an unknown id matches no Project's tasks,
+// so the worker never runs another Project's work.
 func (s *Service) SetProjectFilter(id domain.ID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -242,12 +246,21 @@ func (s *Service) loadEligibleTasks(ctx context.Context, projectID domain.ID) ([
 		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '' OR p.state = 'ACTIVE')`
 	args := []any{domain.TaskEligible}
 	if strings.TrimSpace(string(projectID)) != "" {
-		// A project pass runs only that Project's tasks. The resolved id is
-		// the task's own project, falling back to its envelope's project, so
-		// a task with no resolvable Project ('' above) matches no filter and
-		// is never picked by a scoped pass.
+		// A project pass runs that Project's tasks plus project-less
+		// collective work. The resolved id is the task's own project,
+		// falling back to its envelope's project; a task with no
+		// resolvable Project ('') belongs to no Project, so admitting it
+		// cannot violate another Project's isolation — and no other pass
+		// would ever pick it up once every serve mode scopes its worker,
+		// so without this it would stay ELIGIBLE forever (feedback emits,
+		// control-API tasks). Other Projects' tasks still never match.
+		// Note: the filter is only ever set to a verified ACTIVE Project
+		// (run-worker resolves it first), so a filter naming an unknown
+		// Project still admits project-less work; it matches no Project's
+		// tasks.
 		query += `
-		  AND COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = ?`
+		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = ?
+		    OR COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '')`
 		args = append(args, projectID)
 	}
 	rows, err := s.store.DB().QueryContext(ctx, query, args...)

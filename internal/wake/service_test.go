@@ -2,6 +2,7 @@ package wake_test
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -244,4 +245,118 @@ func TestStrategicPulseConsumesCapabilityFreshnessSignal(t *testing.T) {
 	if result.Dormant {
 		t.Fatal("stale capability assessments are a meaningful orientation signal")
 	}
+}
+
+// Opus review of #204 (F05): startup recovery ran across the whole store, so
+// a scoped pass could expire and requeue another Project's attempt. Scoped
+// recovery must touch only its own Project's leases plus project-less work —
+// the same scope a project-filtered worker leases.
+func TestRecoverExpiredLeasesForProjectScopesToProjectAndProjectless(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenStore(t)
+	clk := testutil.NewClock(time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC))
+	purposes := purpose.New(store, clk)
+	execSvc := execution.New(store, clk, purposes)
+	resourceSvc := resources.New(store, clk)
+	schedulerSvc := scheduler.New(store, clk, purposes, execSvc, resourceSvc, time.Minute)
+	wakeSvc := wake.New(store, clk, schedulerSvc)
+
+	makeProject := func(id, slug string) {
+		t.Helper()
+		env := domain.ID("envelope_" + slug)
+		now := clk.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES (?, ?, ?)`,
+			env, 0, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO projects(project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at)
+			 VALUES (?, ?, ?, 'ACTIVE', ?, '', 'A1', ?, ?)`,
+			id, slug, slug, env, now, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeProject("project_a", "a")
+	makeProject("project_b", "b")
+
+	makeLeasedTask := func(name, projectID, envelopeProject string) (domain.Task, domain.Attempt) {
+		t.Helper()
+		env := domain.NewID("envelope")
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, project_id, hard_limit, created_at) VALUES (?, ?, 100, ?)`,
+			env, sql.NullString{String: envelopeProject, Valid: envelopeProject != ""}, clk.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		task, err := execSvc.CreateTask(ctx, execution.TaskRequest{
+			Purpose:              domain.PurposeRef{Kind: domain.PurposeOwnerDirective, ID: domain.ID("owner-" + name)},
+			AcceptanceCriteria:   []string{"done"},
+			RequiredCapabilities: []string{"shell"},
+			RequiredEnforcement:  domain.EnforcementEnforced,
+			AuthorityCeiling:     []string{"shell"},
+			ResourceEnvelopeID:   env,
+			ProjectID:            domain.ID(projectID),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := execSvc.StartAttempt(ctx, task.ID, "shell", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task, attempt
+	}
+	taskA, attemptA := makeLeasedTask("a", "project_a", "")
+	taskB, attemptB := makeLeasedTask("b", "project_b", "")
+	taskLess, attemptLess := makeLeasedTask("less", "", "")
+	taskLessEnv, attemptLessEnv := makeLeasedTask("less-env", "", "project_a")
+	clk.Advance(2 * time.Minute)
+
+	if _, err := wakeSvc.RecoverExpiredLeasesForProject(ctx, ""); err == nil {
+		t.Fatal("RecoverExpiredLeasesForProject(\"\") must fail, not recover everything")
+	}
+	recovered, err := wakeSvc.RecoverExpiredLeasesForProject(ctx, "project_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != 3 {
+		t.Fatalf("scoped recovery = %d, want 3 (project_a, project-less, envelope project_a)", recovered)
+	}
+	check := func(task domain.Task, attempt domain.Attempt, wantLease domain.LeaseState, wantTask domain.TaskState) {
+		t.Helper()
+		var leaseState domain.LeaseState
+		var attemptState domain.AttemptState
+		if err := store.DB().QueryRowContext(ctx,
+			`SELECT lease_state, state FROM attempts WHERE attempt_id = ?`, attempt.ID,
+		).Scan(&leaseState, &attemptState); err != nil {
+			t.Fatal(err)
+		}
+		if leaseState != wantLease {
+			t.Fatalf("task %s attempt lease = %s, want %s", task.ID, leaseState, wantLease)
+		}
+		var state domain.TaskState
+		if err := store.DB().QueryRowContext(ctx,
+			`SELECT state FROM tasks WHERE task_id = ?`, task.ID,
+		).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state != wantTask {
+			t.Fatalf("task %s state = %s, want %s", task.ID, state, wantTask)
+		}
+	}
+	check(taskA, attemptA, domain.LeaseExpired, domain.TaskEligible)
+	check(taskLess, attemptLess, domain.LeaseExpired, domain.TaskEligible)
+	check(taskLessEnv, attemptLessEnv, domain.LeaseExpired, domain.TaskEligible)
+	check(taskB, attemptB, domain.LeaseActive, domain.TaskExecuting)
+
+	recovered, err = wakeSvc.RecoverExpiredLeases(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != 1 {
+		t.Fatalf("unscoped recovery after scoped = %d, want 1 (project_b)", recovered)
+	}
+	check(taskB, attemptB, domain.LeaseExpired, domain.TaskEligible)
 }

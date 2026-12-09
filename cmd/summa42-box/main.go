@@ -1236,28 +1236,52 @@ func runWorker(ctx context.Context, args []string) error {
 		return err
 	}
 	defer box.Close()
+	var scopedProject domain.ID
 	if wf.projectSlug != "" || wf.projectID != "" {
 		// Scope this worker to one Project: resolve the slug or id against
-		// the store and refuse a missing or non-ACTIVE Project rather than
-		// running unfiltered (F05). The --project slug's manifest was
-		// already verified during flag parsing; this re-checks the live
-		// Project state at the moment the pass runs.
-		ref := wf.projectSlug
-		if ref == "" {
-			ref = string(wf.projectID)
-		}
-		proj, err := box.Projects.Get(ctx, ref)
-		if err != nil {
-			return fmt.Errorf("resolve run-worker project %q: %w", ref, err)
+		// the store and refuse a missing, non-ACTIVE, or manifest-less
+		// Project rather than running unfiltered (F05). Look up by id only
+		// when --project-id is set and by slug only when --project is set:
+		// Get matches `project_id = ? OR slug = ?`, so a slug equalling
+		// another Project's id could resolve to the wrong Project. The
+		// --project slug's manifest was already verified during flag
+		// parsing; this re-checks the live Project state at the moment the
+		// pass runs, and the --project-id path now requires an applied
+		// manifest too, like --project and listRunnableProjects.
+		var proj project.Project
+		var err error
+		switch {
+		case wf.projectID != "":
+			proj, err = box.Projects.GetByID(ctx, wf.projectID)
+			if err != nil {
+				return fmt.Errorf("resolve run-worker project id %q: %w", wf.projectID, err)
+			}
+		default:
+			proj, err = box.Projects.GetBySlug(ctx, wf.projectSlug)
+			if err != nil {
+				return fmt.Errorf("resolve run-worker project %q: %w", wf.projectSlug, err)
+			}
 		}
 		if proj.State != project.StateActive {
 			return fmt.Errorf("run-worker project %s is %s, not ACTIVE", proj.Slug, proj.State)
 		}
+		if strings.TrimSpace(proj.ManifestSHA256) == "" {
+			return fmt.Errorf("run-worker project %s has no applied manifest", proj.Slug)
+		}
 		box.Scheduler.SetProjectFilter(proj.ID)
+		scopedProject = proj.ID
 	}
 	var skippedLogged sync.Once
 	recoverBox := func(ctx context.Context) error {
-		report, err := box.Recover(ctx)
+		var report summa42runtime.RecoveryReport
+		var err error
+		if scopedProject != "" {
+			// Scoped recovery: a Project's pass must not expire or
+			// requeue another Project's attempts (F05).
+			report, err = box.RecoverForProject(ctx, scopedProject)
+		} else {
+			report, err = box.Recover(ctx)
+		}
 		if report.ExpiredLeases > 0 || report.ReconciledOperations > 0 {
 			fmt.Fprintf(os.Stderr, "recovered %d expired task lease(s), reconciled %d operation(s)\n", report.ExpiredLeases, report.ReconciledOperations)
 		}

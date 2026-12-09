@@ -196,7 +196,7 @@ func (s *Service) TransitionSigned(ctx context.Context, cmd TransitionCommand) (
 	if err != nil {
 		return Project{}, err
 	}
-	return s.Get(ctx, string(cmd.ProjectID))
+	return s.GetByID(ctx, cmd.ProjectID)
 }
 
 func ensureArchiveSafeTx(ctx context.Context, tx *sql.Tx, projectID domain.ID) error {

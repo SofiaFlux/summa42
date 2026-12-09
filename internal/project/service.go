@@ -242,10 +242,13 @@ func (s *Service) CreateSigned(ctx context.Context, cmd CreateCommand) (Project,
 	if err != nil {
 		return Project{}, err
 	}
-	return s.Get(ctx, string(projectID))
+	return s.GetByID(ctx, projectID)
 }
 
 // Get loads a Project by ID or slug. An empty ref resolves to the default Project.
+// The two columns are matched with OR, so when a slug equals another Project's
+// id the row returned is unspecified: callers that know which kind of ref they
+// hold must use GetByID or GetBySlug instead.
 func (s *Service) Get(ctx context.Context, ref string) (Project, error) {
 	if err := s.configured(); err != nil {
 		return Project{}, err
@@ -258,6 +261,36 @@ func (s *Service) Get(ctx context.Context, ref string) (Project, error) {
 		SELECT project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at, archived_at
 		FROM projects
 		WHERE project_id = ? OR slug = ?`, ref, ref))
+}
+
+// GetByID loads a Project by its id only. An empty id is an error: it never
+// resolves the default Project, so a missing flag fails closed instead of
+// silently scoping to the default.
+func (s *Service) GetByID(ctx context.Context, id domain.ID) (Project, error) {
+	if err := s.configured(); err != nil {
+		return Project{}, err
+	}
+	if strings.TrimSpace(string(id)) == "" {
+		return Project{}, errors.New("project id is required")
+	}
+	return scanProject(s.store.DB().QueryRowContext(ctx, `
+		SELECT project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at, archived_at
+		FROM projects
+		WHERE project_id = ?`, id))
+}
+
+// GetBySlug loads a Project by its slug only. An empty slug is an error.
+func (s *Service) GetBySlug(ctx context.Context, slug string) (Project, error) {
+	if err := s.configured(); err != nil {
+		return Project{}, err
+	}
+	if strings.TrimSpace(slug) == "" {
+		return Project{}, errors.New("project slug is required")
+	}
+	return scanProject(s.store.DB().QueryRowContext(ctx, `
+		SELECT project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at, archived_at
+		FROM projects
+		WHERE slug = ?`, strings.TrimSpace(slug)))
 }
 
 // List returns all Projects ordered deterministically by creation time and slug.

@@ -655,13 +655,13 @@ func (s *Service) ApplyManifestSigned(ctx context.Context, cmd ApplyCommand) (Pr
 	if err != nil {
 		return Project{}, err
 	}
-	return s.Get(ctx, string(cmd.ProjectID))
+	return s.GetByID(ctx, cmd.ProjectID)
 }
 
 // VerifyActiveManifest checks recorded signature hash, file digest equality,
 // strict schema validity, and active policy compliance.
 func (s *Service) VerifyActiveManifest(ctx context.Context, home, slug string, eng policy.PolicyEngine) (Project, Manifest, string, error) {
-	proj, err := s.Get(ctx, slug)
+	proj, err := s.GetBySlug(ctx, slug)
 	if err != nil {
 		return Project{}, Manifest{}, "", err
 	}

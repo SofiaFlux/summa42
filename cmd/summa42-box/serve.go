@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
-	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/notify"
 	"github.com/SofiaFlux/summa42/internal/project"
@@ -346,19 +345,18 @@ const defaultProjectPassTimeout = 10 * time.Minute
 // signed manifest (card M2-T3): the control daemon plus the intake, pipeline
 // and worker loops with that Project's manifest argv.
 func singleProjectSections(ctx context.Context, home string, cfg localconfig.Config, slug string) (map[string][]string, error) {
-	intake, pipeline, worker, err := manifestArgsForProject(ctx, home, cfg, slug, false)
+	intake, pipeline, worker, projID, err := manifestArgsForProject(ctx, home, cfg, slug, false)
 	if err != nil {
 		return nil, err
 	}
-	// The worker argv carries no Project scope of its own, so pass the
-	// resolved id explicitly: single-project serve must lease only this
-	// Project's tasks (F05). Same pattern as runRound: --project-id is a
-	// plain worker flag, not the --project slug, because the slug would
-	// re-expand the manifest argv and reject the flags already in it.
-	projID, err := lookupProjectID(ctx, cfg, slug)
-	if err != nil {
-		return nil, err
-	}
+	// The worker argv carries no Project scope of its own, so pass the id
+	// of the Project whose manifest was just verified explicitly:
+	// single-project serve must lease only this Project's tasks (F05).
+	// Same pattern as runRound: --project-id is a plain worker flag, not
+	// the --project slug, because the slug would re-expand the manifest
+	// argv and reject the flags already in it. The id comes from the
+	// verified manifest lookup, not a second lookup that could resolve
+	// the slug to a different Project.
 	worker = append(worker, "--project-id="+string(projID))
 	return map[string][]string{
 		"--control":  nil,
@@ -366,21 +364,6 @@ func singleProjectSections(ctx context.Context, home string, cfg localconfig.Con
 		"--pipeline": pipeline,
 		"--worker":   worker,
 	}, nil
-}
-
-// lookupProjectID resolves a Project slug to its id for the --project-id
-// worker flag.
-func lookupProjectID(ctx context.Context, cfg localconfig.Config, slug string) (domain.ID, error) {
-	store, err := state.Open(ctx, cfg.DatabasePath)
-	if err != nil {
-		return "", err
-	}
-	defer store.DB().Close()
-	proj, err := project.New(store, clock.System{}).Get(ctx, slug)
-	if err != nil {
-		return "", fmt.Errorf("resolve project %q: %w", slug, err)
-	}
-	return proj.ID, nil
 }
 
 type projectStepRunner func(ctx context.Context, slug string, intake, pipeline, worker []string) error
@@ -451,7 +434,7 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 		c.lastSlug = proj.Slug
 		c.mu.Unlock()
 
-		intake, pipeline, worker, err := manifestArgsForProject(ctx, c.home, c.cfg, proj.Slug, true)
+		intake, pipeline, worker, verifiedID, err := manifestArgsForProject(ctx, c.home, c.cfg, proj.Slug, true)
 		if err != nil {
 			if c.log != nil {
 				fmt.Fprintf(c.log, "serve: skip project %s: %v\n", proj.Slug, err)
@@ -459,11 +442,12 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 			continue
 		}
 		// The worker argv carries no Project scope of its own, so pass the
-		// resolved id explicitly: a pass for this Project must lease only
-		// this Project's tasks (F05). --project-id is a plain worker flag,
-		// not the --project slug, because the slug would re-expand the
-		// manifest argv and reject the flags already in it.
-		worker = append(worker, "--project-id="+string(proj.ID))
+		// id of the Project whose manifest was just verified explicitly: a
+		// pass for this Project must lease only this Project's tasks (F05).
+		// --project-id is a plain worker flag, not the --project slug,
+		// because the slug would re-expand the manifest argv and reject the
+		// flags already in it.
+		worker = append(worker, "--project-id="+string(verifiedID))
 		passCtx, cancel := context.WithTimeout(ctx, timeout)
 		err = stepRunner(passCtx, proj.Slug, intake, pipeline, worker)
 		cancel()

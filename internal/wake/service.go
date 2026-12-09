@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
@@ -198,16 +199,48 @@ func (s *Service) Acknowledge(ctx context.Context, wakeupID domain.ID) error {
 }
 
 func (s *Service) RecoverExpiredLeases(ctx context.Context) (int, error) {
+	return s.recoverExpiredLeases(ctx, "")
+}
+
+// RecoverExpiredLeasesForProject expires stale leases only for tasks whose
+// resolved Project is projectID, plus project-less collective work — the
+// same scope a project-filtered worker leases (F05). A scoped pass must not
+// expire or requeue another Project's attempts. An empty projectID is an
+// error: unscoped recovery goes through RecoverExpiredLeases.
+func (s *Service) RecoverExpiredLeasesForProject(ctx context.Context, projectID domain.ID) (int, error) {
+	if strings.TrimSpace(string(projectID)) == "" {
+		return 0, errors.New("project id is required for scoped lease recovery")
+	}
+	return s.recoverExpiredLeases(ctx, projectID)
+}
+
+func (s *Service) recoverExpiredLeases(ctx context.Context, projectID domain.ID) (int, error) {
 	if err := s.configured(); err != nil {
 		return 0, err
 	}
 	now := s.clock.Now().UTC()
 	recovered := 0
 	err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `
+		query := `
 			SELECT attempt_id, task_id, lease_expires_at
 			FROM attempts
-			WHERE lease_state = ?`, domain.LeaseActive)
+			WHERE lease_state = ?`
+		args := []any{domain.LeaseActive}
+		if strings.TrimSpace(string(projectID)) != "" {
+			// Join the task to resolve its Project the same way the
+			// scheduler does (own project, falling back to the
+			// envelope's), and admit project-less work alongside it.
+			query = `
+				SELECT a.attempt_id, a.task_id, a.lease_expires_at
+				FROM attempts a
+				JOIN tasks t ON t.task_id = a.task_id
+				LEFT JOIN resource_envelopes e ON e.envelope_id = t.resource_envelope_id
+				WHERE a.lease_state = ?
+				  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = ?
+				    OR COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '')`
+			args = append(args, projectID)
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}

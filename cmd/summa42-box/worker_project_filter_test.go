@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,6 +121,21 @@ func taskAttemptCount(t *testing.T, f multiProjectFixture, id domain.ID) int {
 	return count
 }
 
+func attemptLeaseState(t *testing.T, f multiProjectFixture, attemptID domain.ID) string {
+	t.Helper()
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	var leaseState string
+	if err := store.DB().QueryRowContext(ctx, `SELECT lease_state FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&leaseState); err != nil {
+		t.Fatal(err)
+	}
+	return leaseState
+}
+
 // F05: the --project-id seam runRound uses must scope a real worker pass.
 // The worker argv is built exactly as runRound builds it — the manifest argv
 // for beta plus --project-id=<beta id> — and driven through the real
@@ -138,7 +154,7 @@ func TestProjectPassViaProjectIDDoesNotLeaseOtherProjectsTask(t *testing.T) {
 	t.Setenv("SUMMA42_VALIDATION_USER", "")
 
 	// Exactly the argv runRound hands to the worker for beta's pass.
-	_, _, worker, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "beta", true)
+	_, _, worker, _, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "beta", true)
 	if err != nil {
 		t.Fatalf("manifestArgsForProject(beta): %v", err)
 	}
@@ -198,5 +214,87 @@ func TestProjectPassDoesNotLeaseOtherProjectsTask(t *testing.T) {
 	}
 	if got := taskState(t, f, taskBeta.ID); got == string(domain.TaskEligible) {
 		t.Fatalf("beta task state = ELIGIBLE, want it leased and executed, not left eligible")
+	}
+}
+
+// Opus review of #204 (F05): --project-id only checked State == ACTIVE,
+// while --project and listRunnableProjects require an applied manifest.
+// A Project whose manifest was never applied must not run a worker pass.
+func TestRunWorkerProjectIDRequiresAppliedManifest(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	gamma := f.addProjectWithManifest(t, "gamma", false) // created, manifest not applied
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	err := runWorker(context.Background(), []string{
+		"--once",
+		"--workspace-root=" + t.TempDir(),
+		"--project-id=" + string(gamma.ID),
+	})
+	if err == nil {
+		t.Fatal("runWorker --project-id with no applied manifest must fail")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "manifest") {
+		t.Fatalf("runWorker --project-id error = %v, want it to name the missing manifest", err)
+	}
+}
+
+// Opus review of #204 (F05): startup recovery ran across the whole store, so
+// beta's scoped pass could expire and requeue alpha's attempt. The pass must
+// recover only its own Project's leases (plus project-less work).
+func TestProjectPassRecoveryDoesNotTouchOtherProjectsExpiredLease(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	// Expire alpha's lease by hand: the attempt exists and its lease is
+	// stale, but the task is still EXECUTING under alpha's pass.
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	clk := clock.System{}
+	execSvc := execution.New(store, clk, purpose.New(store, clk))
+	attempt, err := execSvc.StartAttempt(ctx, taskAlpha.ID, "shell", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB().ExecContext(ctx,
+		`UPDATE attempts SET lease_expires_at = ? WHERE attempt_id = ?`,
+		"2020-01-01T00:00:00Z", attempt.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	// Exactly the argv runRound hands to the worker for beta's pass.
+	_, _, worker, _, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "beta", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(beta): %v", err)
+	}
+	worker = append(worker, "--project-id="+string(beta.ID))
+
+	if err := runWorker(context.Background(), worker); err != nil {
+		t.Fatalf("runWorker --once --project-id beta: %v", err)
+	}
+
+	if got := attemptLeaseState(t, f, attempt.ID); got != string(domain.LeaseActive) {
+		t.Fatalf("alpha attempt lease = %q, want ACTIVE (beta's pass must not recover it)", got)
+	}
+	if got := taskState(t, f, taskAlpha.ID); got != string(domain.TaskExecuting) {
+		t.Fatalf("alpha task state = %q, want EXECUTING (not requeued by beta's pass)", got)
+	}
+	if got := taskAttemptCount(t, f, taskBeta.ID); got != 1 {
+		t.Fatalf("attempts for beta task = %d, want exactly 1", got)
 	}
 }
