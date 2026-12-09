@@ -647,11 +647,14 @@ type workerFlags struct {
 	heartbeatInterval time.Duration
 	maxWallTime       time.Duration
 	modelConfig       climodel.Config
-	// projectSlug is the --project slug whose signed manifest the argv was
-	// expanded from, if any. projectID is the --project-id passed by
-	// multi-project serve, already resolved by the coordinator. At most one
-	// is set; runWorker resolves either to a Project id and scopes the
-	// scheduler to it (F05).
+	// projectSlug is the raw --project value whose signed manifest the argv
+	// was expanded from, if any (a slug or, since thread 9, an id).
+	// projectID is the verified id of that Project, carried out of the
+	// manifest expansion as --project-id, or the --project-id passed by
+	// multi-project serve. runWorker resolves projectID to a Project and
+	// scopes the scheduler to it (F05); there is no second lookup by
+	// slug, which could resolve the raw value to a different Project
+	// than the manifest was verified for.
 	projectSlug string
 	projectID   domain.ID
 }
@@ -668,9 +671,10 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	}
 	if slug != "" {
 		// --project expands through the signed manifest, which rewrites
-		// the argv; a --project-id in the same invocation is refused by
-		// resolveManifestFlagArgs instead of being silently dropped by
-		// that rewrite.
+		// the argv and appends --project-id=<verified id>, parsed into
+		// wf.projectID below; a --project-id in the same invocation is
+		// refused by resolveManifestFlagArgs instead of being silently
+		// dropped by that rewrite.
 		args, err = resolveManifestFlagArgs(ctx, slug, rest, "worker")
 		if err != nil {
 			return workerFlags{}, err
@@ -1236,29 +1240,21 @@ func runWorker(ctx context.Context, args []string) error {
 	defer box.Close()
 	var scopedProject domain.ID
 	if wf.projectSlug != "" || wf.projectID != "" {
-		// Scope this worker to one Project: resolve the slug or id against
-		// the store and refuse a missing, non-ACTIVE, or manifest-less
-		// Project rather than running unfiltered (F05). Look up by id only
-		// when --project-id is set and by slug only when --project is set:
-		// Get matches `project_id = ? OR slug = ?`, so a slug equalling
-		// another Project's id could resolve to the wrong Project. The
-		// --project slug's manifest was already verified during flag
-		// parsing; this re-checks the live Project state at the moment the
-		// pass runs, and the --project-id path now requires an applied
-		// manifest too, like --project and listRunnableProjects.
-		var proj project.Project
-		var err error
-		switch {
-		case wf.projectID != "":
-			proj, err = box.Projects.GetByID(ctx, wf.projectID)
-			if err != nil {
-				return fmt.Errorf("resolve run-worker project id %q: %w", wf.projectID, err)
-			}
-		default:
-			proj, err = box.Projects.GetBySlug(ctx, wf.projectSlug)
-			if err != nil {
-				return fmt.Errorf("resolve run-worker project %q: %w", wf.projectSlug, err)
-			}
+		// Scope this worker to one Project: resolve the id against the
+		// store and refuse a missing or manifest-less Project rather
+		// than running unfiltered (F05). The id is always the verified
+		// id from the manifest lookup (--project) or the coordinator
+		// (--project-id): there is no second lookup by slug, which
+		// failed outright when --project named an id and could resolve
+		// the raw value to a different Project than the manifest was
+		// verified for. The manifest was already verified during flag
+		// parsing; this re-checks the live Project state at the moment
+		// the pass runs, and the --project-id path now requires an
+		// applied manifest too, like --project and
+		// listRunnableProjects.
+		proj, err := box.Projects.GetByID(ctx, wf.projectID)
+		if err != nil {
+			return fmt.Errorf("resolve run-worker project id %q: %w", wf.projectID, err)
 		}
 		if proj.State != project.StateActive {
 			// A non-ACTIVE Project's pass must not fail: the supervised

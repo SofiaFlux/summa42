@@ -523,6 +523,58 @@ func TestPausedProjectWorkerRunsProjectlessWork(t *testing.T) {
 	}
 }
 
+// Opus re-review of #204 (F05), thread 12: run-worker --project <id>
+// regressed against main. VerifyActiveManifest resolves an id via its
+// GetByID fallback, so flag parsing and manifest expansion pass, but
+// runWorker then looked the raw value up by slug only and failed with
+// `resolve run-worker project "project_beta": project not found`. The
+// pass must resolve the verified id end to end, like --project <slug>.
+func TestProjectPassWithProjectIDValueDoesNotLeaseOtherProjectsTask(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	if err := runWorker(context.Background(), []string{"--once", "--project", string(beta.ID)}); err != nil {
+		t.Fatalf("runWorker --once --project beta-id: %v", err)
+	}
+
+	if got := taskAttemptCount(t, f, taskBeta.ID); got != 1 {
+		t.Fatalf("attempts for beta task = %d, want exactly 1 (the pass must lease it)", got)
+	}
+	if got := taskAttemptCount(t, f, taskAlpha.ID); got != 0 {
+		t.Fatalf("attempts for alpha task = %d, want 0 (the pass must not touch it)", got)
+	}
+	if got := taskState(t, f, taskAlpha.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("alpha task state = %q, want ELIGIBLE", got)
+	}
+	if got := taskState(t, f, taskBeta.ID); got == string(domain.TaskEligible) {
+		t.Fatalf("beta task state = ELIGIBLE, want it leased and executed, not left eligible")
+	}
+}
+
+// Opus re-review of #204 (F05), thread 12: parseWorkerFlagsCtx must carry
+// the verified Project id out of the --project manifest expansion, so
+// runWorker resolves by id instead of re-looking the raw value up by slug.
+func TestParseWorkerFlagsProjectIDValueSetsVerifiedProjectID(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+
+	wf, err := parseWorkerFlagsCtx(context.Background(), []string{"--once", "--project", string(beta.ID)})
+	if err != nil {
+		t.Fatalf("parseWorkerFlagsCtx(--project beta-id): %v", err)
+	}
+	if wf.projectID != beta.ID {
+		t.Fatalf("projectID = %q, want %q (the verified id from the manifest lookup)", wf.projectID, beta.ID)
+	}
+}
+
 // Opus re-review of #204 (F05), thread 9: --project used to accept a
 // Project id (Get matched project_id OR slug), but VerifyActiveManifest
 // became slug-only, so --project <id> failed with ErrProjectNotFound for

@@ -140,6 +140,13 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 		intervalFlag = "--interval"
 	case "worker":
 		argv = worker
+		// The worker argv carries no Project scope of its own, so carry
+		// the verified id explicitly (F05): without it runWorker would
+		// re-look the raw --project value up by slug, which fails when
+		// --project names an id and could resolve to a different
+		// Project than the manifest was verified for. Same pattern as
+		// the pipeline kind above and serve's single-project sections.
+		argv = append(argv, "--project-id="+string(projID))
 	default:
 		return nil, fmt.Errorf("unsupported project manifest loop kind %q", kind)
 	}

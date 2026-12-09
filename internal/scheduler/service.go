@@ -267,10 +267,13 @@ func (s *Service) loadEligibleTasks(ctx context.Context, projectID domain.ID) ([
 		// would ever pick it up once every serve mode scopes its worker,
 		// so without this it would stay ELIGIBLE forever (feedback emits,
 		// control-API tasks). Other Projects' tasks still never match.
-		// Note: the filter is only ever set to a verified ACTIVE Project
-		// (run-worker resolves it first), so a filter naming an unknown
-		// Project still admits project-less work; it matches no Project's
-		// tasks.
+		// Note: the filter is set to a resolved Project that need not be
+		// ACTIVE: run-worker keeps it for a PAUSED Project, and
+		// --project-id also passes it for an ARCHIVED one. The
+		// p.state = 'ACTIVE' clause above holds such a Project's tasks,
+		// so only project-less work runs in that pass. A filter naming
+		// an unknown Project still admits project-less work; it matches
+		// no Project's tasks.
 		query += `
 		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = ?
 		    OR COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '')`
