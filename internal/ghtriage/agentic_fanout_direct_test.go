@@ -620,9 +620,17 @@ func (s *fanoutStage) fail(parentAttempt domain.Attempt) func(error) (Implementa
 
 func (s *fanoutStage) implementer(t *testing.T, reg *teb.WatcherRegistry, watchInterval time.Duration) *Implementer {
 	t.Helper()
+	return s.implementerMode(t, reg, watchInterval, "required")
+}
+
+// implementerMode is implementer with an explicit agentic Mode, so refusal
+// tests can cover every mode (required / preferred / off) instead of only
+// the hardcoded "required".
+func (s *fanoutStage) implementerMode(t *testing.T, reg *teb.WatcherRegistry, watchInterval time.Duration, mode string) *Implementer {
+	t.Helper()
 	digest := strings.Repeat("d", 64)
 	return newFanoutImplementer(t, s.f).WithAgentic(AgenticConfig{
-		Mode:                 "required",
+		Mode:                 mode,
 		DockerBinary:         s.mockDocker,
 		Image:                "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
 		Entrypoint:           "/usr/local/bin/s42-entrypoint",
@@ -801,42 +809,66 @@ func TestOverlappingChildEditsFailClosed(t *testing.T) {
 // exact path named in the F49 review finding - and locks the refusal end
 // to end. The refusal happens before MaterializeTask/StartAttempt, so no
 // attempt is consumed: no sandbox, no child tasks, no attempt row.
+//
+// The refusal lives in loadInput, before any agentic-mode branching in
+// tryPrepareAgentic, so it must hold for every mode: required, preferred,
+// off, and no WithAgentic at all. Each mode is a subtest with its own
+// fixture, asserting the same refusal and the same zero side effects.
 func TestPrepareRefusesStoredSubTasksPlan(t *testing.T) {
-	subTasks := []PlanSubTask{
-		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
-		{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
+	modes := []struct {
+		name        string
+		mode        string // agentic Mode; ignored when withAgentic is false
+		withAgentic bool
+	}{
+		{name: "required", mode: "required", withAgentic: true},
+		{name: "preferred", mode: "preferred", withAgentic: true},
+		{name: "off", mode: "off", withAgentic: true},
+		{name: "no-agentic-config", withAgentic: false},
 	}
-	s := readyFanOutStage(t, subTasks, `true`)
-	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
+	for _, tc := range modes {
+		t.Run(tc.name, func(t *testing.T) {
+			subTasks := []PlanSubTask{
+				{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
+				{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
+			}
+			s := readyFanOutStage(t, subTasks, `true`)
+			var impl *Implementer
+			if tc.withAgentic {
+				impl = s.implementerMode(t, teb.NewWatcherRegistry(), 50*time.Millisecond, tc.mode)
+			} else {
+				impl = newFanoutImplementer(t, s.f)
+			}
 
-	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
-	if err == nil {
-		t.Fatal("expected Prepare to refuse a stored sub_tasks plan (F49)")
-	}
-	if !errors.Is(err, ErrSubTasksRefused) {
-		t.Fatalf("refusal must be ErrSubTasksRefused, got: %v", err)
-	}
-	if res.Record != nil {
-		t.Fatalf("refusal must not produce an implementation record, got %+v", res.Record)
-	}
-	if n := s.containerCount(t); n != 0 {
-		t.Fatalf("refusal must not start any sandbox, mock Docker created %d containers", n)
-	}
-	var childCount int
-	if err := s.f.store.DB().QueryRowContext(s.f.ctx,
-		`SELECT count(*) FROM tasks WHERE parent_task_id = ?`, s.parentTask.ID).Scan(&childCount); err != nil {
-		t.Fatal(err)
-	}
-	if childCount != 0 {
-		t.Fatalf("refusal must not materialize child tasks, found %d", childCount)
-	}
-	var attemptCount int
-	if err := s.f.store.DB().QueryRowContext(s.f.ctx,
-		`SELECT count(*) FROM attempts WHERE task_id = ?`, s.parentTask.ID).Scan(&attemptCount); err != nil {
-		t.Fatal(err)
-	}
-	if attemptCount != 0 {
-		t.Fatalf("refusal before StartAttempt must not start any attempt, found %d", attemptCount)
+			res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+			if err == nil {
+				t.Fatalf("expected Prepare to refuse a stored sub_tasks plan (F49) in mode %q", tc.name)
+			}
+			if !errors.Is(err, ErrSubTasksRefused) {
+				t.Fatalf("refusal must be ErrSubTasksRefused in mode %q, got: %v", tc.name, err)
+			}
+			if res.Record != nil {
+				t.Fatalf("refusal must not produce an implementation record in mode %q, got %+v", tc.name, res.Record)
+			}
+			if n := s.containerCount(t); n != 0 {
+				t.Fatalf("refusal must not start any sandbox in mode %q, mock Docker created %d containers", tc.name, n)
+			}
+			var childCount int
+			if err := s.f.store.DB().QueryRowContext(s.f.ctx,
+				`SELECT count(*) FROM tasks WHERE parent_task_id = ?`, s.parentTask.ID).Scan(&childCount); err != nil {
+				t.Fatal(err)
+			}
+			if childCount != 0 {
+				t.Fatalf("refusal must not materialize child tasks in mode %q, found %d", tc.name, childCount)
+			}
+			var attemptCount int
+			if err := s.f.store.DB().QueryRowContext(s.f.ctx,
+				`SELECT count(*) FROM attempts WHERE task_id = ?`, s.parentTask.ID).Scan(&attemptCount); err != nil {
+				t.Fatal(err)
+			}
+			if attemptCount != 0 {
+				t.Fatalf("refusal before StartAttempt must not start any attempt in mode %q, found %d", tc.name, attemptCount)
+			}
+		})
 	}
 }
 
