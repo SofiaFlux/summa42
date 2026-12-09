@@ -191,12 +191,30 @@ func textLength(value string, min, max int) error {
 	return nil
 }
 
-// ErrSubTasksRefused is the single F49 production refusal for plans
-// carrying sub_tasks (decision F00(b)): fan-out sub_tasks are model-written
-// scope, not yet intersected with the Owner/plan scope (F02). Every refusal
-// site returns this sentinel so callers can assert on it with errors.Is
-// instead of matching message substrings. F02 removes the refusal.
+// ErrSubTasksRefused is the F49 production refusal for plans carrying
+// sub_tasks (decision F00(b)): fan-out sub_tasks are model-written scope,
+// not yet intersected with the Owner/plan scope (F02). There are four
+// refusal sites, and F02 must remove all of them:
+//   - planner.go: a model-produced plan with sub_tasks fails validation;
+//   - planreview.go reviewCase: a stored plan with sub_tasks is held
+//     (SubTasksRefusedPlanReviewReason) before any model call;
+//   - implementation.go Prepare: a stored plan with sub_tasks is held
+//     (SubTasksRefusedImplementationReason) before MaterializeTask, unless
+//     its implementation task already finished;
+//   - agentic_fanout.go runFanOutAttempt: a sub_task whose scope is not
+//     inside the owner scope is refused before any child task starts.
+//
+// The shared plan loader does not refuse, so code review and publication
+// still handle a pre-F49 fan-out whose work is already done.
 var ErrSubTasksRefused = errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")
+
+// Assessment reasons that hold a case whose stored plan carries sub_tasks.
+// Their heads ("plan-review", "implementation-failed:") are post-plan
+// reasons for the triage reviewer (postPlanReason).
+const (
+	SubTasksRefusedPlanReviewReason     = "plan-review:sub-tasks-refused: F49 requires F02 scope intersection"
+	SubTasksRefusedImplementationReason = "implementation-failed:sub-tasks-refused: F49 requires F02 scope intersection"
+)
 
 func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	var output PlanOutput

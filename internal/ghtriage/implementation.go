@@ -206,6 +206,12 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 	if err != nil {
 		return ImplementationResult{}, err
 	}
+	if len(input.Plan.SubTasks) > 0 {
+		held, err := i.holdSubTasksPlan(ctx, c, planID)
+		if err != nil || held {
+			return ImplementationResult{Held: held, EvidenceID: planID}, err
+		}
+	}
 	paths := make([]string, len(input.Context.Files))
 	for n, f := range input.Context.Files {
 		paths[n] = f.Path
@@ -381,6 +387,37 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 
 	return ImplementationResult{EvidenceID: object.ID, Record: &expected}, nil
 }
+
+// holdSubTasksPlan is the F49/F00(b) refusal in Prepare for a stored plan
+// carrying sub_tasks (see ErrSubTasksRefused). It runs before
+// MaterializeTask, so no task, attempt or sandbox is started. A pre-F49
+// implementation task that already finished is not held: replay only
+// re-reads its record, and code review and publication handle it. Anything
+// else holds the case with one assessment instead of failing every tick.
+func (i *Implementer) holdSubTasksPlan(ctx context.Context, c workflowcase.Case, planID domain.ID) (bool, error) {
+	task, found, err := i.exec.FindByIdempotencyKey(ctx, string(c.CurrentWorkID))
+	if err != nil {
+		return false, err
+	}
+	if found && (task.State == domain.TaskAwaitingVerification || task.State == domain.TaskSucceeded) {
+		return false, nil
+	}
+	if _, err := i.cases.Assess(ctx, workflowcase.AssessmentRequest{
+		CaseID:                c.ID,
+		WorkID:                c.CurrentWorkID,
+		RemainingBudget:       c.RemainingBudget,
+		RequireLatestRevision: true,
+		Assessment: workflow.Assessment{
+			Verdict:     workflow.Unknown,
+			Reason:      SubTasksRefusedImplementationReason,
+			EvidenceIDs: []string{string(planID)},
+		},
+	}); err != nil {
+		return false, fmt.Errorf("hold sub_tasks plan: %w (%w)", err, ErrSubTasksRefused)
+	}
+	return true, nil
+}
+
 func (i *Implementer) replay(ctx context.Context, task domain.Task, expected ImplementationRecord, plan Plan) (ImplementationResult, error) {
 	ids, err := i.verify.CompletionEvidence(ctx, task.ID, task.CurrentAttemptID)
 	if err != nil {

@@ -295,8 +295,8 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 		}
 	}
 	// F49/F00(b): refuse model-produced sub_tasks until F02 scope intersection lands.
-	// This is the single production refusal for a model-produced plan: the
-	// parser (ParsePlanOutput) accepts sub_tasks structurally, so the
+	// This is the refusal for a model-produced plan (stored plans are held
+	// in plan review and Prepare; see ErrSubTasksRefused): the parser (ParsePlanOutput) accepts sub_tasks structurally, so the
 	// adapter never spends repair prompts on them and the refusal lands
 	// here as a validation failure, never as a transient model-exit.
 	if len(output.SubTasks) > 0 {
