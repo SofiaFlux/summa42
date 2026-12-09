@@ -548,6 +548,17 @@ printf 'HTTP/2 200\\r\\nX-OAuth-Scopes: read:user, user:email\\r\\n\\r\\n'
         self.assertFalse(os.path.exists(stale))
         self.assertFalse(os.path.exists(stale_hosts))
 
+    def test_purge_overscoped_logins_can_be_called_from_function_under_set_u(self):
+        # F08/C3: a RETURN trap leaks past the function under set -u and aborts
+        # the caller (main) after a successful setup.
+        r = bash(f"""
+            MODEL_HOME={self.model}
+            run_as_model() {{ env HOME="$MODEL_HOME" "$@"; }}
+            wrapper() {{ purge_overscoped_logins model "$MODEL_HOME"; return 0; }}
+            wrapper
+        """)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+
     def test_cross_home_unreadability_verifies_model_and_review_roles(self):
         for model_ret, review_ret, val_ret, want in (
             (1, 1, 1, "fail=0"),
