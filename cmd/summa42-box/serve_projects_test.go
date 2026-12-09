@@ -171,6 +171,25 @@ func (f multiProjectFixture) addProjectWithManifestBinary(t *testing.T, slug str
 	return proj
 }
 
+func TestSingleProjectServeScopesWorkerToProject(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	beta := f.addProjectWithManifest(t, "beta", true)
+
+	sections, err := singleProjectSections(context.Background(), f.home, f.cfg, "beta")
+	if err != nil {
+		t.Fatalf("singleProjectSections(beta): %v", err)
+	}
+	for _, marker := range []string{"--control", "--intake", "--pipeline", "--worker"} {
+		if _, ok := sections[marker]; !ok {
+			t.Fatalf("single-project serve sections missing %s: %v", marker, sections)
+		}
+	}
+	worker := sections["--worker"]
+	if !slices.Contains(worker, "--project-id="+string(beta.ID)) {
+		t.Fatalf("single-project serve worker args missing --project-id=%s: %v", beta.ID, worker)
+	}
+}
+
 func TestTwoProjectsBothAdvance(t *testing.T) {
 	f := setupMultiProjectServeFixture(t)
 	alpha := f.addProjectWithManifest(t, "alpha", true)

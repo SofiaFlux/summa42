@@ -120,6 +120,48 @@ func taskAttemptCount(t *testing.T, f multiProjectFixture, id domain.ID) int {
 	return count
 }
 
+// F05: the --project-id seam runRound uses must scope a real worker pass.
+// The worker argv is built exactly as runRound builds it — the manifest argv
+// for beta plus --project-id=<beta id> — and driven through the real
+// runWorker, so the chain runRound -> runWorker --project-id -> resolve ->
+// filter is covered end to end, not only in pieces.
+func TestProjectPassViaProjectIDDoesNotLeaseOtherProjectsTask(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	// Exactly the argv runRound hands to the worker for beta's pass.
+	_, _, worker, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "beta", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(beta): %v", err)
+	}
+	worker = append(worker, "--project-id="+string(beta.ID))
+
+	if err := runWorker(context.Background(), worker); err != nil {
+		t.Fatalf("runWorker --once --project-id beta: %v", err)
+	}
+
+	if got := taskAttemptCount(t, f, taskBeta.ID); got != 1 {
+		t.Fatalf("attempts for beta task = %d, want exactly 1 (the pass must lease it)", got)
+	}
+	if got := taskAttemptCount(t, f, taskAlpha.ID); got != 0 {
+		t.Fatalf("attempts for alpha task = %d, want 0 (the pass must not touch it)", got)
+	}
+	if got := taskState(t, f, taskAlpha.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("alpha task state = %q, want ELIGIBLE", got)
+	}
+	if got := taskState(t, f, taskBeta.ID); got == string(domain.TaskEligible) {
+		t.Fatalf("beta task state = ELIGIBLE, want it leased and executed, not left eligible")
+	}
+}
+
 // F05: a Project pass runs only that Project's tasks. Project beta's pass
 // must lease beta's task and leave alpha's task ELIGIBLE. The pass targets
 // beta deliberately: a fresh scheduler's round-robin cursor starts empty and

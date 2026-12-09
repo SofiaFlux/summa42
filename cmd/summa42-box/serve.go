@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
+	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/notify"
 	"github.com/SofiaFlux/summa42/internal/project"
@@ -278,15 +279,9 @@ func runServe(ctx context.Context, args []string) error {
 			return err
 		}
 		cfgLoaded = true
-		intake, pipeline, worker, err := manifestArgsForProject(ctx, home, cfg, slug, false)
+		sections, err = singleProjectSections(ctx, home, cfg, slug)
 		if err != nil {
 			return err
-		}
-		sections = map[string][]string{
-			"--control":  nil,
-			"--intake":   intake,
-			"--pipeline": pipeline,
-			"--worker":   worker,
 		}
 	}
 	var loops []serveLoop
@@ -346,6 +341,47 @@ func reapOrphanSandboxesBestEffort(ctx context.Context) {
 }
 
 const defaultProjectPassTimeout = 10 * time.Minute
+
+// singleProjectSections builds the serve sections for one Project from its
+// signed manifest (card M2-T3): the control daemon plus the intake, pipeline
+// and worker loops with that Project's manifest argv.
+func singleProjectSections(ctx context.Context, home string, cfg localconfig.Config, slug string) (map[string][]string, error) {
+	intake, pipeline, worker, err := manifestArgsForProject(ctx, home, cfg, slug, false)
+	if err != nil {
+		return nil, err
+	}
+	// The worker argv carries no Project scope of its own, so pass the
+	// resolved id explicitly: single-project serve must lease only this
+	// Project's tasks (F05). Same pattern as runRound: --project-id is a
+	// plain worker flag, not the --project slug, because the slug would
+	// re-expand the manifest argv and reject the flags already in it.
+	projID, err := lookupProjectID(ctx, cfg, slug)
+	if err != nil {
+		return nil, err
+	}
+	worker = append(worker, "--project-id="+string(projID))
+	return map[string][]string{
+		"--control":  nil,
+		"--intake":   intake,
+		"--pipeline": pipeline,
+		"--worker":   worker,
+	}, nil
+}
+
+// lookupProjectID resolves a Project slug to its id for the --project-id
+// worker flag.
+func lookupProjectID(ctx context.Context, cfg localconfig.Config, slug string) (domain.ID, error) {
+	store, err := state.Open(ctx, cfg.DatabasePath)
+	if err != nil {
+		return "", err
+	}
+	defer store.DB().Close()
+	proj, err := project.New(store, clock.System{}).Get(ctx, slug)
+	if err != nil {
+		return "", fmt.Errorf("resolve project %q: %w", slug, err)
+	}
+	return proj.ID, nil
+}
 
 type projectStepRunner func(ctx context.Context, slug string, intake, pipeline, worker []string) error
 
