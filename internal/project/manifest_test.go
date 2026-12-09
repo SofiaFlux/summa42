@@ -205,6 +205,28 @@ func TestPrivateDataClassRefusesNonZDRRemoteModel(t *testing.T) {
 	}
 }
 
+func TestPrivateProjectRejectsFallbackReviewers(t *testing.T) {
+	withFallback := func(s string) string {
+		return strings.Replace(s, `"models": {`, `"models": {
+    "fallback_reviewers_file": "/etc/summa42/fallback-reviewers.json",`, 1)
+	}
+	// sampleManifestJSON has one private repo (daas-ado), so a fallback list must be refused.
+	if _, err := ParseManifest(sampleManifestJSON(withFallback)); err == nil {
+		t.Fatal("expected fallback_reviewers_file to be refused for manifest with private repo")
+	} else if !strings.Contains(err.Error(), "fallback_reviewers_file") {
+		t.Fatalf("refusal must name fallback_reviewers_file, got: %v", err)
+	}
+
+	// A fully public manifest may still name a fallback list.
+	public := sampleManifestJSON(func(s string) string {
+		s = strings.Replace(s, `"data_class": "private"`, `"data_class": "public"`, 1)
+		return withFallback(s)
+	})
+	if _, err := ParseManifest(public); err != nil {
+		t.Fatalf("expected fallback_reviewers_file to be permitted for fully public manifest: %v", err)
+	}
+}
+
 func TestUnsignedManifestRefusedAndEditedRefusedUntilReapplied(t *testing.T) {
 	svc, _, collectiveID, owner, clk := setupCollective(t)
 	ctx := context.Background()

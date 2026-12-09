@@ -242,9 +242,10 @@ func buildManifestArgs(proj project.Project, m project.Manifest, missionID domai
 	if gh.Validation.Timeout != "" {
 		pipeline = append(pipeline, "--validation-timeout="+gh.Validation.Timeout)
 	}
-	if m.Models.FallbackReviewersFile != "" {
-		pipeline = append(pipeline, "--fallback-reviewers="+m.Models.FallbackReviewersFile)
-	}
+	// F07: manifest mode never falls back to the ~/.summa42/fallback-reviewers.json
+	// default. An empty value means no fallback list; loadFallbackReviewers
+	// treats a missing file as none, and an empty path as missing.
+	pipeline = append(pipeline, "--fallback-reviewers="+m.Models.FallbackReviewersFile)
 
 	worker = slices.Concat([]string{
 		"--workspace-root=" + m.WorkspaceRoot,
