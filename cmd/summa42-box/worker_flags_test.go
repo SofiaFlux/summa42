@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,32 @@ func TestParseWorkerFlagsDefaults(t *testing.T) {
 func TestParseWorkerFlagsRejectsNonPositivePoll(t *testing.T) {
 	if _, _, _, err := parseWorkerFlags([]string{"--poll-interval=0"}); err == nil {
 		t.Fatal("expected error for zero poll interval")
+	}
+}
+
+// F05: multi-project serve scopes a pass with --project-id, which the worker
+// carries to the scheduler; --project (manifest expansion) and --project-id
+// together are refused before the expansion can drop the id.
+func TestParseWorkerFlagsAcceptsProjectID(t *testing.T) {
+	wf, err := parseWorkerFlagsCtx(context.Background(), []string{"--workspace-root=/tmp/ws", "--project-id=project_alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.projectID != "project_alpha" {
+		t.Fatalf("projectID = %q, want project_alpha", wf.projectID)
+	}
+	if wf.projectSlug != "" {
+		t.Fatalf("projectSlug = %q, want empty", wf.projectSlug)
+	}
+}
+
+func TestParseWorkerFlagsRejectsProjectWithProjectID(t *testing.T) {
+	_, err := parseWorkerFlagsCtx(context.Background(), []string{"--project", "alpha", "--project-id=project_alpha", "--once"})
+	if err == nil {
+		t.Fatal("expected an error for --project combined with --project-id")
+	}
+	if !strings.Contains(err.Error(), "--project-id") {
+		t.Fatalf("error = %q, want it to name --project-id", err)
 	}
 }
 

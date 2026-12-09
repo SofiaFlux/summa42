@@ -422,6 +422,12 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 			}
 			continue
 		}
+		// The worker argv carries no Project scope of its own, so pass the
+		// resolved id explicitly: a pass for this Project must lease only
+		// this Project's tasks (F05). --project-id is a plain worker flag,
+		// not the --project slug, because the slug would re-expand the
+		// manifest argv and reject the flags already in it.
+		worker = append(worker, "--project-id="+string(proj.ID))
 		passCtx, cancel := context.WithTimeout(ctx, timeout)
 		err = stepRunner(passCtx, proj.Slug, intake, pipeline, worker)
 		cancel()

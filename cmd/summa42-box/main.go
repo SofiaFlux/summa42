@@ -39,6 +39,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/modelrun"
 	"github.com/SofiaFlux/summa42/internal/operations"
 	"github.com/SofiaFlux/summa42/internal/policy"
+	"github.com/SofiaFlux/summa42/internal/project"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 	"github.com/SofiaFlux/summa42/internal/scheduler"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
@@ -646,6 +647,13 @@ type workerFlags struct {
 	heartbeatInterval time.Duration
 	maxWallTime       time.Duration
 	modelConfig       climodel.Config
+	// projectSlug is the --project slug whose signed manifest the argv was
+	// expanded from, if any. projectID is the --project-id passed by
+	// multi-project serve, already resolved by the coordinator. At most one
+	// is set; runWorker resolves either to a Project id and scopes the
+	// scheduler to it (F05).
+	projectSlug string
+	projectID   domain.ID
 }
 
 func parseWorkerArgs(args []string) (once bool, workspaceRoot, credentialFile string, pollInterval, leaseDuration time.Duration, modelConfig climodel.Config, err error) {
@@ -653,20 +661,44 @@ func parseWorkerArgs(args []string) (once bool, workspaceRoot, credentialFile st
 	return wf.once, wf.workspaceRoot, wf.credentialFile, wf.pollInterval, wf.leaseDuration, wf.modelConfig, err
 }
 
+// hasProjectIDFlag reports whether args carry --project-id in either
+// spelling, so --project can refuse the combination before manifest
+// expansion rewrites the argv and would silently drop the id.
+func hasProjectIDFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--project-id" || strings.HasPrefix(a, "--project-id=") {
+			return true
+		}
+	}
+	return false
+}
+
 func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error) {
-	if slug, rest, err := extractProjectFlag(args); err != nil {
+	slug, rest, err := extractProjectFlag(args)
+	if err != nil {
 		return workerFlags{}, err
-	} else if slug != "" {
+	}
+	if slug != "" {
+		// --project expands through the signed manifest, which rewrites
+		// the argv; a --project-id in the same invocation would be
+		// silently dropped by that rewrite, so refuse the combination
+		// here instead of running with an ambiguous scope.
+		if hasProjectIDFlag(rest) {
+			return workerFlags{}, errors.New("run-worker --project cannot be combined with --project-id")
+		}
 		args, err = resolveManifestFlagArgs(ctx, slug, rest, "worker")
 		if err != nil {
 			return workerFlags{}, err
 		}
 	}
 	var wf workerFlags
+	wf.projectSlug = slug
+	var projectID string
 	flags := flag.NewFlagSet("run-worker", flag.ContinueOnError)
 	flags.BoolVar(&wf.once, "once", false, "run one scheduler pass and exit")
 	flags.StringVar(&wf.workspaceRoot, "workspace-root", "", "absolute directory for attempt workspaces")
 	flags.StringVar(&wf.credentialFile, "credential-file", "", "private GitHub token file for feedback export (preferred over SUMMA42_FEEDBACK_GITHUB_TOKEN_FILE)")
+	flags.StringVar(&projectID, "project-id", "", "restrict this worker to one Project id (set by multi-project serve; cannot be combined with --project)")
 	flags.DurationVar(&wf.pollInterval, "poll-interval", 30*time.Second, "interval between scheduler polls")
 	flags.DurationVar(&wf.leaseDuration, "lease-duration", 0, "attempt lease duration (0 uses Box default)")
 	flags.DurationVar(&wf.heartbeatInterval, "heartbeat-interval", 0, "attempt lease-renewal heartbeat interval (0 disables renewal)")
@@ -674,6 +706,9 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	registerTriageModelFlags(flags, "model binary classifying a triage issue")
 	if err := flags.Parse(args); err != nil {
 		return workerFlags{}, err
+	}
+	if strings.TrimSpace(projectID) != "" {
+		wf.projectID = domain.ID(strings.TrimSpace(projectID))
 	}
 	if wf.pollInterval <= 0 {
 		return workerFlags{}, errors.New("run-worker requires a positive --poll-interval")
@@ -690,7 +725,6 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	if strings.TrimSpace(wf.workspaceRoot) == "" {
 		return workerFlags{}, errors.New("run-worker requires --workspace-root")
 	}
-	var err error
 	if wf.modelConfig, err = triageModelConfig(flags); err != nil {
 		return workerFlags{}, err
 	}
@@ -1202,6 +1236,25 @@ func runWorker(ctx context.Context, args []string) error {
 		return err
 	}
 	defer box.Close()
+	if wf.projectSlug != "" || wf.projectID != "" {
+		// Scope this worker to one Project: resolve the slug or id against
+		// the store and refuse a missing or non-ACTIVE Project rather than
+		// running unfiltered (F05). The --project slug's manifest was
+		// already verified during flag parsing; this re-checks the live
+		// Project state at the moment the pass runs.
+		ref := wf.projectSlug
+		if ref == "" {
+			ref = string(wf.projectID)
+		}
+		proj, err := box.Projects.Get(ctx, ref)
+		if err != nil {
+			return fmt.Errorf("resolve run-worker project %q: %w", ref, err)
+		}
+		if proj.State != project.StateActive {
+			return fmt.Errorf("run-worker project %s is %s, not ACTIVE", proj.Slug, proj.State)
+		}
+		box.Scheduler.SetProjectFilter(proj.ID)
+	}
 	var skippedLogged sync.Once
 	recoverBox := func(ctx context.Context) error {
 		report, err := box.Recover(ctx)

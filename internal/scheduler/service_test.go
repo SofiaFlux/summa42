@@ -217,3 +217,89 @@ func TestSchedulerExpiresPastDeadline(t *testing.T) {
 		t.Fatalf("task state = %q, want EXPIRED", got)
 	}
 }
+
+// F05: a project filter on the scheduler restricts Next to that Project's
+// tasks, and an unknown Project matches nothing instead of falling back to
+// the unfiltered pool.
+func TestNextHonorsProjectFilter(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenStore(t)
+	clk := testutil.NewClock(time.Date(2026, 9, 16, 8, 0, 0, 0, time.UTC))
+	purposes := purpose.New(store, clk)
+	execSvc := execution.New(store, clk, purposes)
+	svc := scheduler.New(store, clk, purposes, execSvc, resources.New(store, clk), time.Minute)
+
+	makeProject := func(id, slug string) {
+		t.Helper()
+		env := domain.ID("envelope_" + slug)
+		now := clk.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES (?, ?, ?)`,
+			env, 0, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO projects(project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at)
+			 VALUES (?, ?, ?, 'ACTIVE', ?, '', 'A1', ?, ?)`,
+			id, slug, slug, env, now, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeProject("project_a", "a")
+	makeProject("project_b", "b")
+
+	makeTask := func(name, projectID string, priority int) domain.Task {
+		t.Helper()
+		env := domain.NewID("envelope")
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES (?, ?, ?)`,
+			env, 100, clk.Now().UTC().Format(time.RFC3339Nano),
+		); err != nil {
+			t.Fatal(err)
+		}
+		task, err := execSvc.CreateTask(ctx, execution.TaskRequest{
+			Purpose:            domain.PurposeRef{Kind: domain.PurposeOwnerDirective, ID: domain.ID("owner-" + name)},
+			AcceptanceCriteria: []string{"done"},
+			ResourceEnvelopeID: env,
+			Priority:           priority,
+			ProjectID:          domain.ID(projectID),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	// Beta outranks alpha, so an unfiltered Next takes beta: the filter, not
+	// the ranking, must decide.
+	taskA := makeTask("a", "project_a", 50)
+	taskB := makeTask("b", "project_b", 90)
+	capacity := scheduler.CapacitySnapshot{Capabilities: map[string]scheduler.CapabilityCapacity{}}
+
+	next := func() *scheduler.TaskCandidate {
+		t.Helper()
+		candidate, err := svc.Next(ctx, capacity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return candidate
+	}
+
+	svc.SetProjectFilter("project_a")
+	if got := next(); got == nil || got.Task.ID != taskA.ID {
+		t.Fatalf("filtered to project_a, candidate = %v, want task %s", got, taskA.ID)
+	}
+	svc.SetProjectFilter("project_b")
+	if got := next(); got == nil || got.Task.ID != taskB.ID {
+		t.Fatalf("filtered to project_b, candidate = %v, want task %s", got, taskB.ID)
+	}
+	svc.SetProjectFilter("project_missing")
+	if got := next(); got != nil {
+		t.Fatalf("filtered to an unknown project, candidate = %v, want none", got)
+	}
+	svc.SetProjectFilter("")
+	if got := next(); got == nil {
+		t.Fatal("cleared filter, want a candidate")
+	}
+}

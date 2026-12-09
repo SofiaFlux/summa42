@@ -97,6 +97,11 @@ func setupMultiProjectServeFixture(t *testing.T) multiProjectFixture {
 
 func (f multiProjectFixture) addProjectWithManifest(t *testing.T, slug string, apply bool) project.Project {
 	t.Helper()
+	return f.addProjectWithManifestBinary(t, slug, apply, "codex")
+}
+
+func (f multiProjectFixture) addProjectWithManifestBinary(t *testing.T, slug string, apply bool, modelBinary string) project.Project {
+	t.Helper()
 	ctx := context.Background()
 	cmd, err := project.NewCreateCommand(f.owner, domain.ID(f.collectiveID), slug, slug, "create "+slug, time.Now().UTC())
 	if err != nil {
@@ -139,7 +144,7 @@ func (f multiProjectFixture) addProjectWithManifest(t *testing.T, slug string, a
 			},
 		}},
 		"models": map[string]any{
-			"producer": map[string]any{"binary": "codex", "user": "nobody", "timeout": "10m"},
+			"producer": map[string]any{"binary": modelBinary, "user": "nobody", "timeout": "10m"},
 			"reviewer": map[string]any{"binary": "claude", "user": "daemon", "timeout": "10m"},
 		},
 		"limits": map[string]any{"max_steps": 3, "remaining_budget": 10, "max_repairs": 1},
@@ -168,8 +173,9 @@ func (f multiProjectFixture) addProjectWithManifest(t *testing.T, slug string, a
 
 func TestTwoProjectsBothAdvance(t *testing.T) {
 	f := setupMultiProjectServeFixture(t)
-	f.addProjectWithManifest(t, "alpha", true)
-	f.addProjectWithManifest(t, "beta", true)
+	alpha := f.addProjectWithManifest(t, "alpha", true)
+	beta := f.addProjectWithManifest(t, "beta", true)
+	wantWorkerProject := map[string]string{"alpha": string(alpha.ID), "beta": string(beta.ID)}
 
 	var mu sync.Mutex
 	var order []string
@@ -181,6 +187,10 @@ func TestTwoProjectsBothAdvance(t *testing.T) {
 			}
 			if len(pipeline) == 0 || len(worker) == 0 {
 				t.Errorf("%s empty pipeline/worker args", slug)
+			}
+			// F05: each pass scopes its worker to its own Project id.
+			if !slices.Contains(worker, "--project-id="+wantWorkerProject[slug]) {
+				t.Errorf("%s worker missing --project-id=%s: %v", slug, wantWorkerProject[slug], worker)
 			}
 			mu.Lock()
 			order = append(order, slug)

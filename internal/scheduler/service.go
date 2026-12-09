@@ -51,6 +51,12 @@ type Service struct {
 
 	mu          sync.Mutex
 	lastProject domain.ID
+	// projectFilter restricts Next to tasks whose resolved Project is this
+	// id. Empty means no restriction. A project pass (run-worker --project)
+	// sets it so one Project's pass can never lease another Project's task
+	// (F05); the filter is per-Service, and a worker Box builds one Service
+	// per process, so a pass cannot leak its scope into another pass.
+	projectFilter domain.ID
 }
 
 func New(store *state.Store, clk clock.Clock, purposes *purpose.Service, executionSvc *execution.Service, resourceSvc *resources.Service, leaseDuration time.Duration, preferences ...ExecutorPreference) *Service {
@@ -60,11 +66,24 @@ func New(store *state.Store, clk clock.Clock, purposes *purpose.Service, executi
 	}
 }
 
+// SetProjectFilter restricts Next to tasks whose resolved Project is id.
+// An empty id clears the filter. The caller must have resolved id to a real,
+// ACTIVE Project first (run-worker does); an unknown id simply matches
+// nothing, so the worker idles instead of running another Project's work.
+func (s *Service) SetProjectFilter(id domain.ID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.projectFilter = id
+}
+
 func (s *Service) Next(ctx context.Context, capacity CapacitySnapshot) (*TaskCandidate, error) {
 	if err := s.configured(); err != nil {
 		return nil, err
 	}
-	tasks, err := s.loadEligibleTasks(ctx)
+	s.mu.Lock()
+	filter := s.projectFilter
+	s.mu.Unlock()
+	tasks, err := s.loadEligibleTasks(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -207,8 +226,8 @@ func (s *Service) Lease(ctx context.Context, taskID domain.ID, executorKind stri
 	return s.execution.StartAttempt(ctx, taskID, executorKind, s.leaseDuration)
 }
 
-func (s *Service) loadEligibleTasks(ctx context.Context) ([]domain.Task, error) {
-	rows, err := s.store.DB().QueryContext(ctx, `
+func (s *Service) loadEligibleTasks(ctx context.Context, projectID domain.ID) ([]domain.Task, error) {
+	query := `
 		SELECT t.task_id, COALESCE(t.parent_task_id, ''),
 		       COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), ''),
 		       t.purpose_kind, t.purpose_id, t.task_class,
@@ -220,7 +239,18 @@ func (s *Service) loadEligibleTasks(ctx context.Context) ([]domain.Task, error) 
 		LEFT JOIN resource_envelopes e ON e.envelope_id = t.resource_envelope_id
 		LEFT JOIN projects p ON p.project_id = COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''))
 		WHERE t.state = ?
-		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '' OR p.state = 'ACTIVE')`, domain.TaskEligible)
+		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '' OR p.state = 'ACTIVE')`
+	args := []any{domain.TaskEligible}
+	if strings.TrimSpace(string(projectID)) != "" {
+		// A project pass runs only that Project's tasks. The resolved id is
+		// the task's own project, falling back to its envelope's project, so
+		// a task with no resolvable Project ('' above) matches no filter and
+		// is never picked by a scoped pass.
+		query += `
+		  AND COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = ?`
+		args = append(args, projectID)
+	}
+	rows, err := s.store.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
