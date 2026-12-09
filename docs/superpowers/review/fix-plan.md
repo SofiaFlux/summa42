@@ -580,7 +580,7 @@ Tier `S`.
 | F45 | S | todo |
 | F46 | S | todo |
 | F47 | S | todo |
-| F48 | S | todo |
+| F48 | S | done |
 | F49 | S | todo |
 
 Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
