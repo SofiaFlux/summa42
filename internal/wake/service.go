@@ -219,8 +219,8 @@ func (s *Service) RecoverExpiredLeasesForProject(ctx context.Context, projectID 
 // this round (F05, thread 16). A Project no pass serves (failed manifest
 // verification, or a project_id with no Project row) would otherwise keep
 // an ACTIVE lease forever and block `project archive` in
-// ensureArchiveSafeTx. Project-less work (”) is excluded: every pass
-// already recovers it, so it is never orphaned. A served Project's leases
+// ensureArchiveSafeTx. Project-less work (an empty resolved project id) is
+// excluded: every pass already recovers it, so it is never orphaned. A served Project's leases
 // are excluded too: its own pass owns them, and the sweep must not expire
 // or requeue another pass's work. With served empty, every non-empty
 // resolved Project is unserved, so the sweep covers the whole store minus

@@ -670,3 +670,87 @@ func TestPinnedCoordinatorServesCollectiveWorkAndSweepsOrphans(t *testing.T) {
 		t.Fatalf("beta task state = %q, want ELIGIBLE (requeued by the sweep)", got)
 	}
 }
+
+// Review of #204: a pass that fails — possibly before run-worker reached
+// its own scoped recovery — must not count as served, or its Project's
+// expired leases would stay ACTIVE forever and block `project archive`.
+// The orphan sweep covers it; a successful pass's leases stay its own.
+func TestCoordinatorRoundSweepsLeasesOfFailedPass(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	clk := clock.System{}
+	execSvc := execution.New(store, clk, purpose.New(store, clk))
+	expire := func(taskID domain.ID) domain.Attempt {
+		t.Helper()
+		attempt, err := execSvc.StartAttempt(ctx, taskID, "shell", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`UPDATE attempts SET lease_expires_at = ? WHERE attempt_id = ?`,
+			"2020-01-01T00:00:00Z", attempt.ID); err != nil {
+			t.Fatal(err)
+		}
+		return attempt
+	}
+	attemptAlpha := expire(taskAlpha.ID)
+	attemptBeta := expire(taskBeta.ID)
+
+	coord := &multiProjectCoordinator{
+		home: f.home, cfg: f.cfg,
+		runner: func(_ context.Context, slug string, _, _, _ []string) error {
+			if slug == "beta" {
+				return errors.New("run-worker: open box: boom")
+			}
+			return nil
+		},
+	}
+	if err := coord.runRound(ctx); err != nil {
+		t.Fatalf("runRound: %v", err)
+	}
+	if got := attemptLeaseState(t, f, attemptAlpha.ID); got != string(domain.LeaseActive) {
+		t.Fatalf("alpha attempt lease = %q, want ACTIVE (alpha's pass succeeded and owns its leases)", got)
+	}
+	if got := attemptLeaseState(t, f, attemptBeta.ID); got != string(domain.LeaseExpired) {
+		t.Fatalf("beta attempt lease = %q, want EXPIRED (beta's pass failed, so the sweep must recover it)", got)
+	}
+	if got := taskState(t, f, taskBeta.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("beta task state = %q, want ELIGIBLE (requeued by the sweep)", got)
+	}
+}
+
+// Review of #204: single-project serve runs no other manifest Project's
+// work, so it must say so once per Project instead of stalling silently.
+func TestPinnedCoordinatorLogsUnservedManifestProjectsOnce(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+
+	var logBuf bytes.Buffer
+	coord := &multiProjectCoordinator{
+		home: f.home, cfg: f.cfg, pinned: alpha.ID, log: &logBuf,
+		runner: func(context.Context, string, []string, []string, []string) error { return nil },
+	}
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := coord.runRound(ctx); err != nil {
+			t.Fatalf("runRound: %v", err)
+		}
+	}
+	if n := strings.Count(logBuf.String(), "project beta is ACTIVE but not served"); n != 1 {
+		t.Fatalf("beta unserved notices = %d, want 1; log:\n%s", n, logBuf.String())
+	}
+	if strings.Contains(logBuf.String(), "project alpha is ACTIVE but not served") {
+		t.Fatalf("pinned alpha reported as unserved; log:\n%s", logBuf.String())
+	}
+}

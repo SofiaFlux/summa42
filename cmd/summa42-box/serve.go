@@ -457,11 +457,20 @@ type multiProjectCoordinator struct {
 
 	mu       sync.Mutex
 	lastSlug string
-	// skipLogged holds the slugs whose manifest-less pass was already
-	// reported as skipped for want of a model user, so a 30s round does
-	// not repeat the same line forever.
-	skipLogged map[string]bool
+	// skipLogged holds, per slug, when its manifest-less pass was last
+	// reported as skipped for want of a model user. The line repeats at
+	// most every skipLogInterval: often enough that a stalled Project is
+	// not a single line lost in the log, rarely enough that a 30s round
+	// does not flood it.
+	skipLogged map[string]time.Time
+	// unservedLogged holds the slugs of manifest Projects single-project
+	// serve already reported as not served by this process.
+	unservedLogged map[string]bool
 }
+
+// skipLogInterval is how often a still-skipped manifest-less pass is
+// reported again.
+const skipLogInterval = 10 * time.Minute
 
 func (c *multiProjectCoordinator) run(ctx context.Context) error {
 	interval := c.interval
@@ -499,7 +508,13 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 	if c.pinned != "" {
 		// The pinned Project is served by serve's own loops; no other
 		// manifest Project runs here (F05: its work needs its own
-		// verified manifest pass).
+		// verified manifest pass). Say so once per Project, so its
+		// stalled tasks are not a silent mystery to the operator.
+		for _, p := range runnable {
+			if p.ID != c.pinned {
+				c.logUnservedOnce(p.Slug)
+			}
+		}
 		runnable = nil
 		manifestless = slices.DeleteFunc(manifestless, func(p project.Project) bool { return p.ID == c.pinned })
 	}
@@ -520,9 +535,14 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 	// worker-only pass (thread 15), so a busy Project cannot starve
 	// the collective's own work.
 	ordered := roundRobinProjects(append(slices.Clone(runnable), manifestless...), last)
-	// served is the set of Projects this round actually ran a pass
-	// for. A Project whose manifest verification failed is not in it:
-	// the orphan sweep below recovers its expired leases (thread 16).
+	// served is the set of Projects whose pass this round completed
+	// without error, and so ran its own scoped lease recovery. A
+	// Project whose manifest verification failed, or whose pass failed
+	// (possibly before run-worker reached recovery), is not in it: the
+	// orphan sweep below recovers its expired leases (thread 16).
+	// Passes run one after another, so a failed pass holds no live
+	// lease the sweep could steal, and the sweep only touches expired
+	// leases anyway.
 	served := make([]domain.ID, 0, len(ordered)+1)
 	if c.pinned != "" {
 		served = append(served, c.pinned)
@@ -537,6 +557,7 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 
 		var intake, pipeline, worker []string
 		var passErr error
+		var passID domain.ID
 		passParent := ctx
 		if strings.TrimSpace(proj.ManifestSHA256) != "" {
 			var verifiedID domain.ID
@@ -556,7 +577,7 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 			// worker and recovery stages would otherwise run unscoped.
 			worker = append(worker, "--project-id="+string(verifiedID))
 			pipeline = append(pipeline, "--project-id="+string(verifiedID))
-			served = append(served, verifiedID)
+			passID = verifiedID
 		} else {
 			// No manifest, so no intake or pipeline: a worker-only
 			// pass under the collective defaults.
@@ -570,12 +591,14 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 			// The coordinator's explicit, non-CLI opt-in to run a
 			// manifest-less Project (thread 23).
 			passParent = withManifestlessOptIn(ctx)
-			served = append(served, proj.ID)
+			passID = proj.ID
 		}
 		passCtx, cancel := context.WithTimeout(passParent, timeout)
 		passErr = stepRunner(passCtx, proj.Slug, intake, pipeline, worker)
 		cancel()
-		if passErr != nil && ctx.Err() == nil && c.log != nil {
+		if passErr == nil {
+			served = append(served, passID)
+		} else if ctx.Err() == nil && c.log != nil {
 			fmt.Fprintf(c.log, "serve: project %s pass error: %v\n", proj.Slug, passErr)
 		}
 	}
@@ -593,18 +616,40 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 	return nil
 }
 
-// logSkipOnce reports a skipped manifest-less pass once per slug.
+// logSkipOnce reports a skipped manifest-less pass, at most once per
+// skipLogInterval per slug: the Project's tasks stay ELIGIBLE while it is
+// skipped, so the operator must keep seeing why.
 func (c *multiProjectCoordinator) logSkipOnce(slug string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.skipLogged[slug] || c.log == nil {
+	if c.log == nil {
+		return
+	}
+	now := time.Now()
+	if last, ok := c.skipLogged[slug]; ok && now.Sub(last) < skipLogInterval {
 		return
 	}
 	if c.skipLogged == nil {
-		c.skipLogged = map[string]bool{}
+		c.skipLogged = map[string]time.Time{}
 	}
-	c.skipLogged[slug] = true
-	fmt.Fprintf(c.log, "serve: skip project %s: %v\n", slug, err)
+	c.skipLogged[slug] = now
+	fmt.Fprintf(c.log, "serve: skip project %s: %v (its tasks are not run until this is fixed)\n", slug, err)
+}
+
+// logUnservedOnce reports, once per slug, a manifest Project that
+// single-project serve does not serve: its tasks are neither leased nor
+// expired by this process, only its expired leases are swept.
+func (c *multiProjectCoordinator) logUnservedOnce(slug string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.log == nil || c.unservedLogged[slug] {
+		return
+	}
+	if c.unservedLogged == nil {
+		c.unservedLogged = map[string]bool{}
+	}
+	c.unservedLogged[slug] = true
+	fmt.Fprintf(c.log, "serve: project %s is ACTIVE but not served by single-project serve; its tasks are not run here (serve it with its own `serve --project %s` or with multi-project serve)\n", slug, slug)
 }
 
 // recoverOrphanLeases expires the stale leases of Projects no pass served
