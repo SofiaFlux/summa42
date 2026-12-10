@@ -723,6 +723,10 @@ func TestManifestArgsForProjectAcceptsProjectID(t *testing.T) {
 // after creation from the id order, which is exactly the order the
 // scheduler's round-robin uses. Five tasks on the busy Project mean it
 // cannot run out within 2 passes, so only a surviving cursor lets B in.
+// The two in-process unscoped passes are the production shape of
+// run-gh-pipeline --interval without --project-id, whose worker stage calls
+// runWorker --once on every pass (ghpipeline.go: workerArgs, loop in
+// runGHPipeline); section-marker serve --pipeline runs it that way.
 func TestBusyProjectDoesNotStarveQuietOneAcrossPasses(t *testing.T) {
 	f := setupMultiProjectServeFixture(t)
 	first := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))

@@ -688,7 +688,10 @@ func manifestlessOptIn(ctx context.Context) bool {
 // indefinitely behind a busy Project. Keyed by the state database and the
 // scope's Project id, so two Collectives in one process never share one.
 // An unscoped pass uses scope "" (F06), so a quiet Project is not starved
-// by a busy one across unscoped passes either.
+// by a busy one across unscoped passes either: run-gh-pipeline --interval
+// without --project-id (as section-marker serve --pipeline runs it, the
+// deploy/summa42-serve.sh setup) calls an unscoped run-worker --once in
+// this process on every pass.
 type scopedCursorKey struct {
 	statePath string
 	scope     domain.ID
