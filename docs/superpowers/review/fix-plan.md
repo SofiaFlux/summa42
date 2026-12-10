@@ -554,7 +554,7 @@ Tier `S`.
 | F03 | S | todo |
 | F04 | S | todo |
 | F05 | S+ | todo |
-| F06 | S+ | todo |
+| F06 | S+ | needs Opus (S6) |
 | F07 | S | todo |
 | F08 | S | todo |
 | F09 | S | todo |
