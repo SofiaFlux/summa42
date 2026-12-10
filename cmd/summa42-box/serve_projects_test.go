@@ -476,9 +476,9 @@ func TestManifestlessWorkerArgsModelUser(t *testing.T) {
 }
 
 // Thread 21: with SUMMA42_MODEL_USER unset the coordinator skips the
-// manifest-less pass (logged once, not every round) instead of running
-// the producer model as the shared nobody account; manifest Projects
-// still get their passes.
+// manifest-less pass (logged at most every skipLogInterval, not every
+// round) instead of running the producer model as the shared nobody
+// account; manifest Projects still get their passes.
 func TestCoordinatorSkipsManifestlessPassWithoutModelUser(t *testing.T) {
 	f := setupMultiProjectServeFixture(t)
 	f.addProjectWithManifest(t, "alpha", true)
@@ -752,5 +752,29 @@ func TestPinnedCoordinatorLogsUnservedManifestProjectsOnce(t *testing.T) {
 	}
 	if strings.Contains(logBuf.String(), "project alpha is ACTIVE but not served") {
 		t.Fatalf("pinned alpha reported as unserved; log:\n%s", logBuf.String())
+	}
+}
+
+// Review of #204: serve must not start when an ACTIVE manifest-less
+// Project (the seeded project_default) would get no worker pass for want
+// of SUMMA42_MODEL_USER — its tasks would stall while serve looks healthy.
+func TestCoordinatorPreflightRequiresModelUserForManifestlessProjects(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifest(t, "alpha", true)
+	ctx := context.Background()
+
+	t.Setenv("SUMMA42_MODEL_USER", "")
+	for _, pinned := range []domain.ID{"", alpha.ID} {
+		coord := &multiProjectCoordinator{home: f.home, cfg: f.cfg, pinned: pinned}
+		err := coord.preflight(ctx)
+		if err == nil || !strings.Contains(err.Error(), "SUMMA42_MODEL_USER") || !strings.Contains(err.Error(), "default") {
+			t.Fatalf("preflight (pinned=%q) without SUMMA42_MODEL_USER = %v, want an error naming the variable and project default", pinned, err)
+		}
+	}
+
+	t.Setenv("SUMMA42_MODEL_USER", "producer1")
+	coord := &multiProjectCoordinator{home: f.home, cfg: f.cfg}
+	if err := coord.preflight(ctx); err != nil {
+		t.Fatalf("preflight with SUMMA42_MODEL_USER set = %v, want nil", err)
 	}
 }

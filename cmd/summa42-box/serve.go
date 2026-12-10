@@ -300,6 +300,9 @@ func runServe(ctx context.Context, args []string) error {
 			passTimeout: projectTimeout,
 			log:         os.Stderr,
 		}
+		if err := coord.preflight(ctx); err != nil {
+			return err
+		}
 		loops = append(serveLoops(map[string][]string{"--control": nil}), serveLoop{
 			name:     "projects",
 			validate: func([]string) error { return nil },
@@ -321,6 +324,9 @@ func runServe(ctx context.Context, args []string) error {
 				pinned:   pinnedID,
 				interval: defaultCollectiveInterval,
 				log:      os.Stderr,
+			}
+			if err := coord.preflight(ctx); err != nil {
+				return err
 			}
 			loops = append(loops, serveLoop{
 				name:     "collective",
@@ -614,6 +620,33 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 		fmt.Fprintf(c.log, "serve: orphan lease recovery: recovered %d expired lease(s) for Projects with no pass this round\n", recovered)
 	}
 	return nil
+}
+
+// preflight refuses to start serve when an ACTIVE manifest-less Project
+// (the seeded project_default, or one created but never applied) would get
+// no worker pass because SUMMA42_MODEL_USER is unset. Its tasks — Control
+// API and feedback work among them — would otherwise stay ELIGIBLE while
+// serve looks healthy. Failing at startup surfaces the misconfiguration
+// at once; the per-round skip in runRound stays as the fallback for a
+// Project that turns manifest-less while serve runs.
+func (c *multiProjectCoordinator) preflight(ctx context.Context) error {
+	if strings.TrimSpace(os.Getenv("SUMMA42_MODEL_USER")) != "" {
+		return nil
+	}
+	_, manifestless, err := c.listServableProjects(ctx)
+	if err != nil {
+		return err
+	}
+	var slugs []string
+	for _, p := range manifestless {
+		if p.ID != c.pinned {
+			slugs = append(slugs, p.Slug)
+		}
+	}
+	if len(slugs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("serve: SUMMA42_MODEL_USER is not set, so the tasks of ACTIVE Projects without a manifest (%s) would never run; set SUMMA42_MODEL_USER to the model user that runs collective work, or pause those Projects", strings.Join(slugs, ", "))
 }
 
 // logSkipOnce reports a skipped manifest-less pass, at most once per
