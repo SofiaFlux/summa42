@@ -232,12 +232,24 @@ func TestRunGHImplementBusyExitsThree(t *testing.T) {
 // A held case (F49: stored plan carries sub_tasks) was not implemented, so the
 // command must not exit 0 as if it had been.
 func TestRunGHImplementHeldFails(t *testing.T) {
-	err := implementOutcome(ghtriage.ImplementationResult{Held: true, EvidenceID: "plan-1"})
+	err := implementOutcome(ghtriage.ImplementationResult{Held: true, HeldReason: ghtriage.SubTasksRefusedImplementationReason, EvidenceID: "plan-1"})
 	if !errors.Is(err, ghtriage.ErrSubTasksRefused) {
 		t.Fatalf("held implement err = %v, want ErrSubTasksRefused", err)
 	}
 	if code := exitStatus(err, &bytes.Buffer{}); code != 1 {
 		t.Fatalf("held implement exit = %d, want 1", code)
+	}
+}
+
+// A dependency-gate hold waits for the Owner; it was a normal exit before
+// F49 and must stay one, not be reported as a sub_tasks refusal.
+func TestRunGHImplementDependencyHoldSucceeds(t *testing.T) {
+	err := implementOutcome(ghtriage.ImplementationResult{Held: true, HeldReason: "implementation-held:new-dependency (1 new dependency packets)", EvidenceID: "gate-1"})
+	if err != nil {
+		t.Fatalf("dependency hold err = %v, want nil", err)
+	}
+	if code := exitStatus(err, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("dependency hold exit = %d, want 0", code)
 	}
 }
 

@@ -226,6 +226,7 @@ func (i *Implementer) enforceDependencyGate(
 	if fErr := i.exec.FailAttempt(ctx, attempt.ID, domain.FailureExecution, "implementation:dependency-gate", nil); fErr != nil {
 		return ImplementationResult{}, true, fErr
 	}
+	reason := fmt.Sprintf("implementation-held:new-dependency (%d new dependency packets)", len(entries))
 	if _, aErr := i.cases.Assess(ctx, workflowcase.AssessmentRequest{
 		CaseID:                c.ID,
 		WorkID:                c.CurrentWorkID,
@@ -233,7 +234,7 @@ func (i *Implementer) enforceDependencyGate(
 		RequireLatestRevision: true,
 		Assessment: workflow.Assessment{
 			Verdict:     workflow.Unknown,
-			Reason:      fmt.Sprintf("implementation-held:new-dependency (%d new dependency packets)", len(entries)),
+			Reason:      reason,
 			EvidenceIDs: []string{string(gateObj.ID)},
 		},
 	}); aErr != nil {
@@ -242,6 +243,7 @@ func (i *Implementer) enforceDependencyGate(
 
 	return ImplementationResult{
 		Held:              true,
+		HeldReason:        reason,
 		EvidenceID:        gateObj.ID,
 		DependencyPackets: packetIDs,
 	}, true, nil

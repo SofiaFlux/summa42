@@ -930,7 +930,7 @@ func TestPrepareRefusesStoredSubTasksPlan(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Prepare must hold a stored sub_tasks plan without an error in mode %q, got: %v", tc.name, err)
 			}
-			if !res.Held || res.EvidenceID != s.planObj {
+			if !res.Held || res.EvidenceID != s.planObj || res.HeldReason != SubTasksRefusedImplementationReason {
 				t.Fatalf("Prepare must report the case held on the plan in mode %q, got %+v", tc.name, res)
 			}
 			if res.Record != nil {

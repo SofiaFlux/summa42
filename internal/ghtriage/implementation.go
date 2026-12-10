@@ -97,9 +97,12 @@ type ImplementationRecord struct {
 	AllPassed bool                          `json:"all_passed"`
 }
 type ImplementationResult struct {
-	Busy              bool                  `json:"busy"`
-	Reused            bool                  `json:"reused"`
-	Held              bool                  `json:"held,omitempty"`
+	Busy   bool `json:"busy"`
+	Reused bool `json:"reused"`
+	Held   bool `json:"held,omitempty"`
+	// HeldReason is the assessment reason of a hold, so callers can tell a
+	// F49 sub_tasks hold from the dependency gate's hold.
+	HeldReason        string                `json:"held_reason,omitempty"`
 	EvidenceID        domain.ID             `json:"evidence_id,omitempty"`
 	DependencyPackets []domain.ID           `json:"dependency_packets,omitempty"`
 	ChildTaskIDs      []domain.ID           `json:"child_task_ids,omitempty"`
@@ -209,7 +212,11 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 	if len(input.Plan.SubTasks) > 0 {
 		held, err := i.holdSubTasksPlan(ctx, c, planID)
 		if err != nil || held {
-			return ImplementationResult{Held: held, EvidenceID: planID}, err
+			result := ImplementationResult{Held: held, EvidenceID: planID}
+			if held {
+				result.HeldReason = SubTasksRefusedImplementationReason
+			}
+			return result, err
 		}
 	}
 	paths := make([]string, len(input.Context.Files))
