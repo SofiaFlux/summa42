@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -572,6 +573,98 @@ func TestParseWorkerFlagsProjectIDValueSetsVerifiedProjectID(t *testing.T) {
 	}
 	if wf.projectID != beta.ID {
 		t.Fatalf("projectID = %q, want %q (the verified id from the manifest lookup)", wf.projectID, beta.ID)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 19: VerifyActiveManifest's GetByID
+// fallback passed the raw --project value, so an id with surrounding
+// whitespace returned ErrProjectNotFound where Get used to resolve it
+// (Get trims its ref). The padded id must resolve end to end.
+func TestManifestArgsForProjectTrimsPaddedProjectID(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	beta := f.addProjectWithManifest(t, "beta", true)
+
+	_, _, _, projID, err := manifestArgsForProject(context.Background(), f.home, f.cfg, " "+string(beta.ID)+" ", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(padded beta id): %v", err)
+	}
+	if projID != beta.ID {
+		t.Fatalf("manifestArgsForProject(padded beta id) id = %s, want %s", projID, beta.ID)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 17: --project-id was not validated,
+// so an unknown id silently narrowed the recover stage to project-less
+// leases while the worker stage failed GetByID on every pass. The
+// pipeline must resolve the id against the store at parse time, like
+// runWorker does, and fail fast naming the id.
+func TestParsePipelineFlagsRejectsUnknownProjectID(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifest(t, "alpha", true)
+	gamma := f.addProjectWithManifest(t, "gamma", false) // created, manifest not applied
+
+	_, pipeline, _, _, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "alpha", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(alpha): %v", err)
+	}
+
+	bad := append(slices.Clone(pipeline), "--project-id=project_typo")
+	if _, _, err := parsePipelineFlags(bad); err == nil || !strings.Contains(err.Error(), "project_typo") {
+		t.Fatalf("parsePipelineFlags(--project-id=project_typo) err = %v, want it to name the unknown id", err)
+	}
+
+	// A manifest-less Project fails fast too: the pipeline's worker stage
+	// would refuse it on every pass, so there is no point starting it.
+	manifestless := append(slices.Clone(pipeline), "--project-id="+string(gamma.ID))
+	if _, _, err := parsePipelineFlags(manifestless); err == nil || !strings.Contains(strings.ToLower(err.Error()), "manifest") {
+		t.Fatalf("parsePipelineFlags(--project-id gamma, no manifest) err = %v, want it to name the missing manifest", err)
+	}
+
+	good := append(slices.Clone(pipeline), "--project-id="+string(alpha.ID))
+	if _, _, err := parsePipelineFlags(good); err != nil {
+		t.Fatalf("parsePipelineFlags(--project-id alpha): %v", err)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 15: a manifest-less ACTIVE Project
+// (the seeded project_default above all) never got a pass, so its tasks
+// stayed ELIGIBLE forever. runProjectOncePass with no intake or pipeline
+// argv runs just the worker for it; the worker must lease only that
+// Project's tasks, never another Project's.
+func TestManifestlessWorkerOnlyPassLeasesOnlyItsTasks(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	def := project.Project{ID: project.DefaultProjectID, Slug: project.DefaultProjectSlug}
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskDef := addProjectTriageTask(t, f, def, 90)
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+	t.Setenv("SUMMA42_MODEL_USER", "")
+
+	// Exactly the argv the coordinator builds for a manifest-less
+	// Project, except the model binary: the coordinator leaves the
+	// default (codex), and the test pins a fake binary instead so the
+	// test does not couple to the ambient PATH.
+	worker := manifestlessWorkerArgs(f.home, def)
+	worker = append(worker, "--model-binary="+usableModelBinary(t))
+	if err := runProjectOncePass(context.Background(), def.Slug, nil, nil, worker); err != nil {
+		t.Fatalf("runProjectOncePass worker-only (default): %v", err)
+	}
+
+	if got := taskAttemptCount(t, f, taskDef.ID); got != 1 {
+		t.Fatalf("attempts for default task = %d, want exactly 1 (the pass must lease it)", got)
+	}
+	if got := taskAttemptCount(t, f, taskAlpha.ID); got != 0 {
+		t.Fatalf("attempts for alpha task = %d, want 0 (the pass must not touch it)", got)
+	}
+	if got := taskState(t, f, taskAlpha.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("alpha task state = %q, want ELIGIBLE", got)
+	}
+	if got := taskState(t, f, taskDef.ID); got == string(domain.TaskEligible) {
+		t.Fatalf("default task state = ELIGIBLE, want it leased and executed, not left eligible")
 	}
 }
 

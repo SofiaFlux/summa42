@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
+	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/notify"
 	"github.com/SofiaFlux/summa42/internal/project"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 	"github.com/SofiaFlux/summa42/internal/teb"
+	"github.com/SofiaFlux/summa42/internal/wake"
 )
 
 // summa42-box serve runs the control daemon, intake, the pipeline and the worker in one process
@@ -368,10 +370,41 @@ func singleProjectSections(ctx context.Context, home string, cfg localconfig.Con
 	}, nil
 }
 
+// projectStepRunner runs one Project's pass. intake and pipeline are nil
+// for a manifest-less Project's worker-only pass (thread 15); the worker
+// argv is always set.
 type projectStepRunner func(ctx context.Context, slug string, intake, pipeline, worker []string) error
 
-// multiProjectCoordinator serves every ACTIVE Project with an applied manifest
-// in fair round-robin order so one busy or failing Project cannot starve peers.
+// manifestlessWorkerArgs builds the worker argv for a manifest-less ACTIVE
+// Project's worker-only pass (thread 15). There is no manifest to supply a
+// workspace root, a model user, or a mission, so the pass uses the
+// collective defaults: attempt workspaces under <home>/ws/<slug> (created
+// on demand by the worker), the operator's SUMMA42_MODEL_USER when set and
+// otherwise the unprivileged nobody producer user, and the worker's
+// default model (codex exec). --allow-manifest-less is the explicit
+// opt-in: runWorker still refuses a manifest-less Project on a bare
+// --project-id. No intake or pipeline argv exists for such a Project —
+// both need a manifest — so the caller passes nil for those stages and
+// runProjectOncePass runs the worker alone. A Project that later gets a
+// manifest applied joins the full passes automatically.
+func manifestlessWorkerArgs(home string, proj project.Project) []string {
+	user := strings.TrimSpace(os.Getenv("SUMMA42_MODEL_USER"))
+	if user == "" {
+		user = "nobody"
+	}
+	return []string{
+		"--once",
+		"--workspace-root=" + filepath.Join(home, "ws", proj.Slug),
+		"--model-user=" + user,
+		"--project-id=" + string(proj.ID),
+		"--allow-manifest-less",
+	}
+}
+
+// multiProjectCoordinator serves every ACTIVE Project in fair round-robin
+// order so one busy or failing Project cannot starve peers. Projects with
+// an applied manifest get a full pass (intake, pipeline, worker);
+// manifest-less ACTIVE ones get a worker-only pass (thread 15).
 type multiProjectCoordinator struct {
 	home        string
 	cfg         localconfig.Config
@@ -408,18 +441,14 @@ func (c *multiProjectCoordinator) run(ctx context.Context) error {
 
 func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 	reapOrphanSandboxesBestEffort(ctx)
-	runnable, err := c.listRunnableProjects(ctx)
+	runnable, manifestless, err := c.listServableProjects(ctx)
 	if err != nil {
 		return err
-	}
-	if len(runnable) == 0 {
-		return nil
 	}
 	c.mu.Lock()
 	last := c.lastSlug
 	c.mu.Unlock()
 
-	ordered := roundRobinProjects(runnable, last)
 	stepRunner := c.runner
 	if stepRunner == nil {
 		stepRunner = runProjectOncePass
@@ -428,6 +457,15 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 	if timeout <= 0 {
 		timeout = defaultProjectPassTimeout
 	}
+	// One round-robin rotation over every Project this round serves:
+	// manifest Projects get a full pass, manifest-less ACTIVE ones a
+	// worker-only pass (thread 15), so a busy Project cannot starve
+	// the collective's own work.
+	ordered := roundRobinProjects(append(slices.Clone(runnable), manifestless...), last)
+	// served is the set of Projects this round actually ran a pass
+	// for. A Project whose manifest verification failed is not in it:
+	// the orphan sweep below recovers its expired leases (thread 16).
+	served := make([]domain.ID, 0, len(ordered))
 	for _, proj := range ordered {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -436,49 +474,95 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 		c.lastSlug = proj.Slug
 		c.mu.Unlock()
 
-		intake, pipeline, worker, verifiedID, err := manifestArgsForProject(ctx, c.home, c.cfg, proj.Slug, true)
-		if err != nil {
-			if c.log != nil {
-				fmt.Fprintf(c.log, "serve: skip project %s: %v\n", proj.Slug, err)
+		var intake, pipeline, worker []string
+		var passErr error
+		if strings.TrimSpace(proj.ManifestSHA256) != "" {
+			var verifiedID domain.ID
+			intake, pipeline, worker, verifiedID, passErr = manifestArgsForProject(ctx, c.home, c.cfg, proj.Slug, true)
+			if passErr != nil {
+				if c.log != nil {
+					fmt.Fprintf(c.log, "serve: skip project %s: %v\n", proj.Slug, passErr)
+				}
+				continue
 			}
-			continue
+			// The worker argv carries no Project scope of its own, so pass the
+			// id of the Project whose manifest was just verified explicitly: a
+			// pass for this Project must lease only this Project's tasks (F05).
+			// --project-id is a plain worker flag, not the --project slug,
+			// because the slug would re-expand the manifest argv and reject the
+			// flags already in it. The pipeline argv gets the same id: its
+			// worker and recovery stages would otherwise run unscoped.
+			worker = append(worker, "--project-id="+string(verifiedID))
+			pipeline = append(pipeline, "--project-id="+string(verifiedID))
+			served = append(served, verifiedID)
+		} else {
+			// No manifest, so no intake or pipeline: a worker-only
+			// pass under the collective defaults.
+			worker = manifestlessWorkerArgs(c.home, proj)
+			served = append(served, proj.ID)
 		}
-		// The worker argv carries no Project scope of its own, so pass the
-		// id of the Project whose manifest was just verified explicitly: a
-		// pass for this Project must lease only this Project's tasks (F05).
-		// --project-id is a plain worker flag, not the --project slug,
-		// because the slug would re-expand the manifest argv and reject the
-		// flags already in it. The pipeline argv gets the same id: its
-		// worker and recovery stages would otherwise run unscoped.
-		worker = append(worker, "--project-id="+string(verifiedID))
-		pipeline = append(pipeline, "--project-id="+string(verifiedID))
 		passCtx, cancel := context.WithTimeout(ctx, timeout)
-		err = stepRunner(passCtx, proj.Slug, intake, pipeline, worker)
+		passErr = stepRunner(passCtx, proj.Slug, intake, pipeline, worker)
 		cancel()
-		if err != nil && ctx.Err() == nil && c.log != nil {
-			fmt.Fprintf(c.log, "serve: project %s pass error: %v\n", proj.Slug, err)
+		if passErr != nil && ctx.Err() == nil && c.log != nil {
+			fmt.Fprintf(c.log, "serve: project %s pass error: %v\n", proj.Slug, passErr)
 		}
+	}
+	// Orphan recovery (thread 16): one sweep per round for the expired
+	// leases no pass served. A failing sweep is logged, not fatal —
+	// the next round retries it, and the served Projects' work is
+	// already done.
+	if recovered, err := c.recoverOrphanLeases(ctx, served); err != nil {
+		if c.log != nil && ctx.Err() == nil {
+			fmt.Fprintf(c.log, "serve: orphan lease recovery error: %v\n", err)
+		}
+	} else if recovered > 0 && c.log != nil {
+		fmt.Fprintf(c.log, "serve: orphan lease recovery: recovered %d expired lease(s) for Projects with no pass this round\n", recovered)
 	}
 	return nil
 }
 
-func (c *multiProjectCoordinator) listRunnableProjects(ctx context.Context) ([]project.Project, error) {
+// recoverOrphanLeases expires the stale leases of Projects no pass served
+// this round: manifest verification failed, or the task's project_id names
+// a Project row that no longer exists (thread 16). It never touches a
+// served Project's leases — those belong to that Project's own pass —
+// nor project-less work, which every pass already recovers. Single-project
+// serve has no coordinator round, so it has no sweep: its leases wait for
+// multi-project serve.
+func (c *multiProjectCoordinator) recoverOrphanLeases(ctx context.Context, served []domain.ID) (int, error) {
 	store, err := state.Open(ctx, c.cfg.DatabasePath)
 	if err != nil {
-		return nil, err
+		return 0, err
+	}
+	defer store.DB().Close()
+	return wake.New(store, clock.System{}, nil).RecoverExpiredLeasesForUnserved(ctx, served)
+}
+
+func (c *multiProjectCoordinator) listServableProjects(ctx context.Context) (runnable, manifestless []project.Project, err error) {
+	store, err := state.Open(ctx, c.cfg.DatabasePath)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer store.DB().Close()
 	all, err := project.New(store, clock.System{}).List(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var out []project.Project
 	for _, p := range all {
-		if p.State == project.StateActive && strings.TrimSpace(p.ManifestSHA256) != "" {
-			out = append(out, p)
+		if p.State != project.StateActive {
+			continue
+		}
+		if strings.TrimSpace(p.ManifestSHA256) != "" {
+			runnable = append(runnable, p)
+		} else {
+			// ACTIVE with no applied manifest: the seeded
+			// project_default, or a Project created but never
+			// applied. It gets a worker-only pass (thread 15),
+			// not a full one — intake and pipeline need a manifest.
+			manifestless = append(manifestless, p)
 		}
 	}
-	return out, nil
+	return runnable, manifestless, nil
 }
 
 func roundRobinProjects(projects []project.Project, lastSlug string) []project.Project {
@@ -507,8 +591,14 @@ func roundRobinProjects(projects []project.Project, lastSlug string) []project.P
 
 func runProjectOncePass(ctx context.Context, slug string, intake, pipeline, worker []string) error {
 	var errs []error
-	if err := observeProjectInboxOnce(ctx, slug); err != nil {
-		errs = append(errs, fmt.Errorf("inbox(%s): %w", slug, err))
+	// A nil stage argv means the stage does not apply to this pass: a
+	// manifest-less Project's worker-only pass has no intake or
+	// pipeline (both need a manifest), so the inbox observation —
+	// which also needs one — is skipped with them (thread 15).
+	if intake != nil {
+		if err := observeProjectInboxOnce(ctx, slug); err != nil {
+			errs = append(errs, fmt.Errorf("inbox(%s): %w", slug, err))
+		}
 	}
 	for _, stage := range []struct {
 		name string
@@ -519,6 +609,9 @@ func runProjectOncePass(ctx context.Context, slug string, intake, pipeline, work
 		{"pipeline", runGHPipeline, pipeline},
 		{"worker", runWorker, worker},
 	} {
+		if stage.args == nil {
+			continue
+		}
 		if ctx.Err() != nil {
 			return errors.Join(append(errs, ctx.Err())...)
 		}

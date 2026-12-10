@@ -199,7 +199,7 @@ func (s *Service) Acknowledge(ctx context.Context, wakeupID domain.ID) error {
 }
 
 func (s *Service) RecoverExpiredLeases(ctx context.Context) (int, error) {
-	return s.recoverExpiredLeases(ctx, "")
+	return s.recoverExpiredLeases(ctx, leaseScope{})
 }
 
 // RecoverExpiredLeasesForProject expires stale leases only for tasks whose
@@ -211,10 +211,38 @@ func (s *Service) RecoverExpiredLeasesForProject(ctx context.Context, projectID 
 	if strings.TrimSpace(string(projectID)) == "" {
 		return 0, errors.New("project id is required for scoped lease recovery")
 	}
-	return s.recoverExpiredLeases(ctx, projectID)
+	return s.recoverExpiredLeases(ctx, leaseScope{project: projectID})
 }
 
-func (s *Service) recoverExpiredLeases(ctx context.Context, projectID domain.ID) (int, error) {
+// RecoverExpiredLeasesForUnserved expires stale leases only for tasks whose
+// resolved Project is not in served — the complement of the passes that ran
+// this round (F05, thread 16). A Project no pass serves (failed manifest
+// verification, or a project_id with no Project row) would otherwise keep
+// an ACTIVE lease forever and block `project archive` in
+// ensureArchiveSafeTx. Project-less work (”) is excluded: every pass
+// already recovers it, so it is never orphaned. A served Project's leases
+// are excluded too: its own pass owns them, and the sweep must not expire
+// or requeue another pass's work. With served empty, every non-empty
+// resolved Project is unserved, so the sweep covers the whole store minus
+// project-less work — correct, because no pass ran at all.
+func (s *Service) RecoverExpiredLeasesForUnserved(ctx context.Context, served []domain.ID) (int, error) {
+	if served == nil {
+		served = []domain.ID{}
+	}
+	return s.recoverExpiredLeases(ctx, leaseScope{exclude: served})
+}
+
+// leaseScope says which expired leases a recovery pass may touch. project
+// limits the pass to one Project (plus project-less work); exclude, when
+// non-nil, limits it to the complement — every resolved Project except
+// the listed ones, never project-less work. project and exclude are
+// mutually exclusive; both unset means the whole store.
+type leaseScope struct {
+	project domain.ID
+	exclude []domain.ID
+}
+
+func (s *Service) recoverExpiredLeases(ctx context.Context, scope leaseScope) (int, error) {
 	if err := s.configured(); err != nil {
 		return 0, err
 	}
@@ -226,19 +254,38 @@ func (s *Service) recoverExpiredLeases(ctx context.Context, projectID domain.ID)
 			FROM attempts
 			WHERE lease_state = ?`
 		args := []any{domain.LeaseActive}
-		if strings.TrimSpace(string(projectID)) != "" {
+		if strings.TrimSpace(string(scope.project)) != "" || scope.exclude != nil {
 			// Join the task to resolve its Project the same way the
 			// scheduler does (own project, falling back to the
 			// envelope's), and admit project-less work alongside it.
+			resolved := `COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '')`
 			query = `
 				SELECT a.attempt_id, a.task_id, a.lease_expires_at
 				FROM attempts a
 				JOIN tasks t ON t.task_id = a.task_id
 				LEFT JOIN resource_envelopes e ON e.envelope_id = t.resource_envelope_id
-				WHERE a.lease_state = ?
-				  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = ?
-				    OR COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '')`
-			args = append(args, projectID)
+				WHERE a.lease_state = ?`
+			switch {
+			case strings.TrimSpace(string(scope.project)) != "":
+				query += `
+				  AND (` + resolved + ` = ?
+				    OR ` + resolved + ` = '')`
+				args = append(args, scope.project)
+			default:
+				// The orphan sweep: every resolved Project except
+				// the served ones, never project-less work.
+				query += `
+				  AND ` + resolved + ` <> ''`
+				if len(scope.exclude) > 0 {
+					marks := make([]string, len(scope.exclude))
+					for i, id := range scope.exclude {
+						marks[i] = "?"
+						args = append(args, id)
+					}
+					query += `
+				  AND ` + resolved + ` NOT IN (` + strings.Join(marks, ", ") + `)`
+				}
+			}
 		}
 		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {

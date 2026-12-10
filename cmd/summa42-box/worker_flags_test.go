@@ -26,6 +26,21 @@ func TestParseWorkerFlagsDefaults(t *testing.T) {
 	}
 }
 
+// Opus re-review of #204 (F05), thread 15: the coordinator's worker-only
+// pass for a manifest-less Project must be able to say so explicitly.
+// Plain --project-id of a manifest-less Project still fails (pinned by
+// TestRunWorkerProjectIDRequiresAppliedManifest), so the opt-in is a
+// separate flag the coordinator sets, not a relaxation of the default.
+func TestParseWorkerFlagsAcceptsAllowManifestless(t *testing.T) {
+	wf, err := parseWorkerFlagsCtx(context.Background(), []string{"--workspace-root=/tmp/ws", "--project-id=project_default", "--allow-manifest-less"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wf.allowManifestless {
+		t.Fatal("allowManifestless = false, want true")
+	}
+}
+
 func TestParseWorkerFlagsRejectsNonPositivePoll(t *testing.T) {
 	if _, _, _, err := parseWorkerFlags([]string{"--poll-interval=0"}); err == nil {
 		t.Fatal("expected error for zero poll interval")

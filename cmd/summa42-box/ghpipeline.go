@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/capacity"
+	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/ghissue"
@@ -24,6 +25,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/ghtriage/climodel"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/modelrun"
+	"github.com/SofiaFlux/summa42/internal/project"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 	statesqlite "github.com/SofiaFlux/summa42/internal/state/sqlite"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
@@ -158,6 +160,19 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 		return nil, 0, errors.New("run-gh-pipeline --project-id cannot be blank")
 	}
 	projectID = strings.TrimSpace(projectID)
+	if projectID != "" {
+		// An unknown --project-id must fail here, at parse time, not
+		// silently narrow the recover stage to project-less leases
+		// while the worker stage fails GetByID on every pass
+		// (thread 17). Resolved against the store like runWorker
+		// does: the id must name a real Project with an applied
+		// manifest. A non-ACTIVE Project is allowed through — the
+		// worker stage holds its tasks and still runs project-less
+		// work, exactly as a direct run-worker would.
+		if err := validatePipelineProjectID(projectID); err != nil {
+			return nil, 0, err
+		}
+	}
 	mission = strings.TrimSpace(mission)
 	if mission == "" || flags.NArg() != 0 {
 		return nil, 0, errors.New("run-gh-pipeline requires --mission and no positional arguments")
@@ -287,6 +302,36 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 		return implementationCases(ctx, box.WorkflowCases(), box.Evidence, domain.ID(mission))
 	}
 	return p, interval, nil
+}
+
+// validatePipelineProjectID resolves a --project-id against the store, the
+// way runWorker resolves its own: the id must name a real Project with an
+// applied manifest. Only the fail-fast cases live here — a missing Project
+// or a missing manifest, both of which would fail the pass on every tick
+// anyway. State is left to the worker stage: a PAUSED Project's pass
+// holds its tasks and still runs project-less work.
+func validatePipelineProjectID(id string) error {
+	home, err := localconfig.ResolveHome("")
+	if err != nil {
+		return err
+	}
+	cfg, err := localconfig.Load(home)
+	if err != nil {
+		return fmt.Errorf("load initialized Collective: %w", err)
+	}
+	store, err := statesqlite.Open(context.Background(), cfg.DatabasePath)
+	if err != nil {
+		return err
+	}
+	defer store.DB().Close()
+	proj, err := project.New(store, clock.System{}).GetByID(context.Background(), domain.ID(id))
+	if err != nil {
+		return fmt.Errorf("resolve run-gh-pipeline project id %q: %w", id, err)
+	}
+	if strings.TrimSpace(proj.ManifestSHA256) == "" {
+		return fmt.Errorf("run-gh-pipeline project %s has no applied manifest", proj.Slug)
+	}
+	return nil
 }
 
 // modelFlagArgv renders cfg as the --model-* flags every run-gh-* stage takes.
@@ -591,13 +636,16 @@ func recoverExpiredLeases(ctx context.Context, args []string) error {
 // projectIDFromArgs reads --project-id=<id> or --project-id <id> out of a
 // stage's argv, "" when absent. It is the pipeline stages' shared scope
 // carrier: the worker stage passes it to run-worker, the recover stage to
-// RecoverForProject.
+// RecoverForProject. Both dash forms count, with or without "=" (a
+// single-dash -project-id=x used to fall through and silently un-scope
+// the recover stage; strip the dashes before matching).
 func projectIDFromArgs(args []string) domain.ID {
 	for i, a := range args {
+		name := strings.TrimLeft(a, "-")
 		switch {
-		case strings.HasPrefix(a, "--project-id="):
-			return domain.ID(strings.TrimSpace(strings.TrimPrefix(a, "--project-id=")))
-		case a == "--project-id" || a == "-project-id":
+		case strings.HasPrefix(name, "project-id="):
+			return domain.ID(strings.TrimSpace(strings.TrimPrefix(name, "project-id=")))
+		case name == "project-id":
 			if i+1 < len(args) {
 				return domain.ID(strings.TrimSpace(args[i+1]))
 			}

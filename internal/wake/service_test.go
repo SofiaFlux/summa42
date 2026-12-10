@@ -360,3 +360,134 @@ func TestRecoverExpiredLeasesForProjectScopesToProjectAndProjectless(t *testing.
 	}
 	check(taskB, attemptB, domain.LeaseExpired, domain.TaskEligible)
 }
+
+// Opus re-review of #204 (F05), thread 16: every serve mode recovers only
+// its own Project's leases, so expired leases of Projects no pass serves
+// — manifest-less, failed manifest verification, or a project_id with no
+// Project row — were never recovered, and ensureArchiveSafeTx then refuses
+// the archive while an ACTIVE lease remains. The coordinator's orphan
+// sweep must recover exactly those leases: never a served Project's,
+// never project-less work (every pass already recovers that).
+func TestRecoverExpiredLeasesForUnservedRecoversOnlyUnserved(t *testing.T) {
+	ctx := context.Background()
+	store := testutil.OpenStore(t)
+	clk := testutil.NewClock(time.Date(2026, 9, 16, 10, 0, 0, 0, time.UTC))
+	purposes := purpose.New(store, clk)
+	execSvc := execution.New(store, clk, purposes)
+	resourceSvc := resources.New(store, clk)
+	schedulerSvc := scheduler.New(store, clk, purposes, execSvc, resourceSvc, time.Minute)
+	wakeSvc := wake.New(store, clk, schedulerSvc)
+
+	makeProject := func(id, slug string) {
+		t.Helper()
+		env := domain.ID("envelope_" + slug)
+		now := clk.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES (?, ?, ?)`,
+			env, 0, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO projects(project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at)
+			 VALUES (?, ?, ?, 'ACTIVE', ?, '', 'A1', ?, ?)`,
+			id, slug, slug, env, now, now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeProject("project_a", "a")
+	makeProject("project_b", "b")
+
+	makeLeasedTask := func(name, projectID, envelopeProject string) (domain.Task, domain.Attempt) {
+		t.Helper()
+		env := domain.NewID("envelope")
+		if _, err := store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, project_id, hard_limit, created_at) VALUES (?, ?, 100, ?)`,
+			env, sql.NullString{String: envelopeProject, Valid: envelopeProject != ""}, clk.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+		task, err := execSvc.CreateTask(ctx, execution.TaskRequest{
+			Purpose:              domain.PurposeRef{Kind: domain.PurposeOwnerDirective, ID: domain.ID("owner-" + name)},
+			AcceptanceCriteria:   []string{"done"},
+			RequiredCapabilities: []string{"shell"},
+			RequiredEnforcement:  domain.EnforcementEnforced,
+			AuthorityCeiling:     []string{"shell"},
+			ResourceEnvelopeID:   env,
+			ProjectID:            domain.ID(projectID),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := execSvc.StartAttempt(ctx, task.ID, "shell", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task, attempt
+	}
+	taskA, attemptA := makeLeasedTask("a", "project_a", "")
+	taskB, attemptB := makeLeasedTask("b", "project_b", "")
+	// A task whose project_id names no Project row cannot be built
+	// here: tasks.project_id has a FOREIGN KEY and there is no project
+	// deletion, so no current code path can dangle it. The sweep still
+	// covers that case by construction (its query never joins
+	// projects, so a dangling id is simply "not in served"); only the
+	// reachable orphan — a Project no pass served — is pinned here.
+	taskLess, attemptLess := makeLeasedTask("less", "", "")
+	clk.Advance(2 * time.Minute)
+
+	check := func(task domain.Task, attempt domain.Attempt, wantLease domain.LeaseState, wantTask domain.TaskState) {
+		t.Helper()
+		var leaseState domain.LeaseState
+		var attemptState domain.AttemptState
+		if err := store.DB().QueryRowContext(ctx,
+			`SELECT lease_state, state FROM attempts WHERE attempt_id = ?`, attempt.ID,
+		).Scan(&leaseState, &attemptState); err != nil {
+			t.Fatal(err)
+		}
+		if leaseState != wantLease {
+			t.Fatalf("task %s attempt lease = %s, want %s", task.ID, leaseState, wantLease)
+		}
+		var state domain.TaskState
+		if err := store.DB().QueryRowContext(ctx,
+			`SELECT state FROM tasks WHERE task_id = ?`, task.ID,
+		).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state != wantTask {
+			t.Fatalf("task %s state = %s, want %s", task.ID, state, wantTask)
+		}
+	}
+
+	recovered, err := wakeSvc.RecoverExpiredLeasesForUnserved(ctx, []domain.ID{"project_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != 1 {
+		t.Fatalf("unserved recovery = %d, want 1 (project_b)", recovered)
+	}
+	check(taskA, attemptA, domain.LeaseActive, domain.TaskExecuting)
+	check(taskLess, attemptLess, domain.LeaseActive, domain.TaskExecuting)
+	check(taskB, attemptB, domain.LeaseExpired, domain.TaskEligible)
+
+	// A second sweep finds nothing left for the unserved Projects.
+	recovered, err = wakeSvc.RecoverExpiredLeasesForUnserved(ctx, []domain.ID{"project_a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != 0 {
+		t.Fatalf("second unserved recovery = %d, want 0", recovered)
+	}
+
+	// The served Project's own scoped recovery still picks up its lease
+	// plus the project-less one the sweep deliberately left alone.
+	recovered, err = wakeSvc.RecoverExpiredLeasesForProject(ctx, "project_a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != 2 {
+		t.Fatalf("scoped recovery after sweep = %d, want 2 (project_a and project-less)", recovered)
+	}
+	check(taskA, attemptA, domain.LeaseExpired, domain.TaskEligible)
+	check(taskLess, attemptLess, domain.LeaseExpired, domain.TaskEligible)
+}

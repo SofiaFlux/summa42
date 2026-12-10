@@ -3,12 +3,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/bootstrap"
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/execution"
 	"github.com/SofiaFlux/summa42/internal/identity"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/project"
@@ -197,24 +200,47 @@ func TestSingleProjectServeScopesWorkerToProject(t *testing.T) {
 	if !slices.Contains(worker, "--project-id="+string(beta.ID)) {
 		t.Fatalf("single-project serve worker args missing --project-id=%s: %v", beta.ID, worker)
 	}
+	// Opus re-review of #204 (F05), thread 20: pipeline scoping was
+	// never asserted — only the worker args were. singleProjectSections
+	// scopes the pipeline argv too; dropping that line must fail here.
+	pipeline := sections["--pipeline"]
+	if !slices.Contains(pipeline, "--project-id="+string(beta.ID)) {
+		t.Fatalf("single-project serve pipeline args missing --project-id=%s: %v", beta.ID, pipeline)
+	}
 }
 
 func TestTwoProjectsBothAdvance(t *testing.T) {
 	f := setupMultiProjectServeFixture(t)
 	alpha := f.addProjectWithManifest(t, "alpha", true)
 	beta := f.addProjectWithManifest(t, "beta", true)
-	wantWorkerProject := map[string]string{"alpha": string(alpha.ID), "beta": string(beta.ID)}
+	wantWorkerProject := map[string]string{"alpha": string(alpha.ID), "beta": string(beta.ID), "default": string(project.DefaultProjectID)}
 
 	var mu sync.Mutex
 	var order []string
 	coord := &multiProjectCoordinator{
 		home: f.home, cfg: f.cfg,
 		runner: func(_ context.Context, slug string, intake, pipeline, worker []string) error {
-			if !slices.Contains(intake, "--envelope=envelope_project_"+slug) {
-				t.Errorf("%s intake missing project envelope: %v", slug, intake)
-			}
-			if len(pipeline) == 0 || len(worker) == 0 {
-				t.Errorf("%s empty pipeline/worker args", slug)
+			if intake == nil || pipeline == nil {
+				// Worker-only pass for a manifest-less Project
+				// (thread 15): no intake or pipeline, just the
+				// scoped worker. Only the seeded default is
+				// manifest-less here.
+				if slug != "default" {
+					t.Errorf("%s has no intake/pipeline, want only the manifest-less default to be worker-only: %v / %v", slug, intake, pipeline)
+				}
+			} else {
+				if !slices.Contains(intake, "--envelope=envelope_project_"+slug) {
+					t.Errorf("%s intake missing project envelope: %v", slug, intake)
+				}
+				if len(pipeline) == 0 || len(worker) == 0 {
+					t.Errorf("%s empty pipeline/worker args", slug)
+				}
+				// Opus re-review of #204 (F05), thread 20: the pipeline
+				// argv is scoped the same way, and was never asserted —
+				// dropping its --project-id line left both tests green.
+				if !slices.Contains(pipeline, "--project-id="+wantWorkerProject[slug]) {
+					t.Errorf("%s pipeline missing --project-id=%s: %v", slug, wantWorkerProject[slug], pipeline)
+				}
 			}
 			// F05: each pass scopes its worker to its own Project id.
 			if !slices.Contains(worker, "--project-id="+wantWorkerProject[slug]) {
@@ -233,7 +259,7 @@ func TestTwoProjectsBothAdvance(t *testing.T) {
 	if err := coord.runRound(context.Background()); err != nil {
 		t.Fatalf("round 2: %v", err)
 	}
-	want := []string{"alpha", "beta", "alpha", "beta"}
+	want := []string{"alpha", "beta", "default", "alpha", "beta", "default"}
 	if !slices.Equal(order, want) {
 		t.Fatalf("round-robin order = %v, want %v", order, want)
 	}
@@ -275,7 +301,9 @@ func TestBusyProjectDoesNotStarveQuietOne(t *testing.T) {
 	if counts["busy"] != 3 || counts["quiet"] != 3 {
 		t.Fatalf("counts = %v, want busy=3 and quiet=3", counts)
 	}
-	want := []string{"busy", "quiet", "busy", "quiet", "busy", "quiet"}
+	// Sorted rotation is busy, default, quiet: the seeded default
+	// joins every round with its worker-only pass (thread 15).
+	want := []string{"busy", "default", "quiet", "busy", "default", "quiet", "busy", "default", "quiet"}
 	if !slices.Equal(order, want) {
 		t.Fatalf("order = %v, want %v", order, want)
 	}
@@ -315,7 +343,200 @@ func TestArchivedProjectIsNotServed(t *testing.T) {
 	if err := coord.runRound(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(served, []string{"active-proj"}) {
-		t.Fatalf("served = %v, want only [active-proj] (paused, archived, and unapplied must not run)", served)
+	// Paused and archived Projects get no pass. The unapplied one is
+	// ACTIVE with no manifest, so it gets a worker-only pass like the
+	// seeded default (thread 15); only paused/archived stay out.
+	if !slices.Equal(served, []string{"active-proj", "default", "unapplied-proj"}) {
+		t.Fatalf("served = %v, want [active-proj default unapplied-proj] (paused and archived must not run)", served)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 15: a manifest-less ACTIVE Project
+// never got a pass — listRunnableProjects only lists Projects with an
+// applied manifest — so its tasks stayed ELIGIBLE forever. That includes
+// the seeded project_default (migration 00040: ACTIVE, no manifest), which
+// owns the collective's own work. The coordinator must give it a
+// worker-only pass (no intake or pipeline: both need a manifest), in the
+// same round-robin rotation as the manifest Projects.
+func TestManifestlessProjectGetsWorkerOnlyPass(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifest(t, "alpha", true)
+
+	ctx := context.Background()
+	var def project.Project
+	all, err := f.projects.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range all {
+		if p.ID == project.DefaultProjectID {
+			def = p
+		}
+	}
+	if def.ID == "" {
+		t.Fatal("seeded project_default not found in the store")
+	}
+	if def.State != project.StateActive || strings.TrimSpace(def.ManifestSHA256) != "" {
+		t.Fatalf("project_default = state %s manifest %q, want ACTIVE with no manifest", def.State, def.ManifestSHA256)
+	}
+
+	type pass struct {
+		slug                     string
+		intake, pipeline, worker []string
+	}
+	var mu sync.Mutex
+	var passes []pass
+	coord := &multiProjectCoordinator{
+		home: f.home, cfg: f.cfg,
+		runner: func(_ context.Context, slug string, intake, pipeline, worker []string) error {
+			mu.Lock()
+			passes = append(passes, pass{slug, intake, pipeline, worker})
+			mu.Unlock()
+			return nil
+		},
+	}
+	if err := coord.runRound(ctx); err != nil {
+		t.Fatalf("runRound: %v", err)
+	}
+	var order []string
+	for _, p := range passes {
+		order = append(order, p.slug)
+	}
+	if !slices.Equal(order, []string{"alpha", "default"}) {
+		t.Fatalf("pass order = %v, want [alpha default] (the manifest-less default joins the rotation)", order)
+	}
+	var defPass pass
+	for _, p := range passes {
+		if p.slug == "default" {
+			defPass = p
+		}
+	}
+	if defPass.intake != nil || defPass.pipeline != nil {
+		t.Fatalf("default pass intake/pipeline = %v / %v, want nil (worker-only: both need a manifest)", defPass.intake, defPass.pipeline)
+	}
+	for _, want := range []string{
+		"--once",
+		"--project-id=" + string(project.DefaultProjectID),
+		"--allow-manifest-less",
+		"--workspace-root=" + filepath.Join(f.home, "ws", "default"),
+		"--model-user=nobody",
+	} {
+		if !slices.Contains(defPass.worker, want) {
+			t.Fatalf("default worker args missing %s: %v", want, defPass.worker)
+		}
+	}
+	var alphaPass pass
+	for _, p := range passes {
+		if p.slug == "alpha" {
+			alphaPass = p
+		}
+	}
+	if alphaPass.intake == nil || alphaPass.pipeline == nil {
+		t.Fatalf("alpha pass intake/pipeline = %v / %v, want a full pass (manifest Projects are unchanged)", alphaPass.intake, alphaPass.pipeline)
+	}
+	if !slices.Contains(alphaPass.worker, "--project-id="+string(alpha.ID)) {
+		t.Fatalf("alpha worker args missing --project-id=%s: %v", alpha.ID, alphaPass.worker)
+	}
+}
+
+// The manifest-less pass respects the operator's SUMMA42_MODEL_USER when
+// set and falls back to the unprivileged nobody producer user otherwise;
+// it never silently runs as a user the operator configured away.
+func TestManifestlessWorkerArgsModelUser(t *testing.T) {
+	proj := project.Project{ID: project.DefaultProjectID, Slug: project.DefaultProjectSlug}
+	t.Setenv("SUMMA42_MODEL_USER", "")
+	if args := manifestlessWorkerArgs("/home/x", proj); !slices.Contains(args, "--model-user=nobody") {
+		t.Fatalf("worker args with SUMMA42_MODEL_USER unset missing --model-user=nobody: %v", args)
+	}
+	t.Setenv("SUMMA42_MODEL_USER", "producer1")
+	args := manifestlessWorkerArgs("/home/x", proj)
+	if !slices.Contains(args, "--model-user=producer1") {
+		t.Fatalf("worker args with SUMMA42_MODEL_USER=producer1 missing --model-user=producer1: %v", args)
+	}
+	if slices.Contains(args, "--model-user=nobody") {
+		t.Fatalf("worker args with SUMMA42_MODEL_USER=producer1 must not fall back to nobody: %v", args)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 16: every serve mode recovers only
+// its own Project's expired leases, so a lease belonging to a Project no
+// pass serves was never recovered. Here beta's manifest is corrupted after
+// applying, so its pass is skipped. One coordinator round must recover
+// beta's lease — while leaving the served alpha's expired lease alone
+// (its own pass owns it; the stub runner never runs it).
+func TestCoordinatorRoundRecoversOrphanLeases(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	// Corrupt beta's manifest file after applying it: same schema, a
+	// different digest, so this round's verification fails and beta gets
+	// no pass.
+	manifestPath := filepath.Join(f.home, "projects", "beta", "project.json")
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.Replace(raw, []byte("Serve beta"), []byte("Serve beta!"), 1)
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expire one lease per Project by hand: the attempt exists and its
+	// lease is stale, but the task is still EXECUTING under its Project.
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	clk := clock.System{}
+	execSvc := execution.New(store, clk, purpose.New(store, clk))
+	expire := func(taskID domain.ID) domain.Attempt {
+		t.Helper()
+		attempt, err := execSvc.StartAttempt(ctx, taskID, "shell", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`UPDATE attempts SET lease_expires_at = ? WHERE attempt_id = ?`,
+			"2020-01-01T00:00:00Z", attempt.ID); err != nil {
+			t.Fatal(err)
+		}
+		return attempt
+	}
+	attemptAlpha := expire(taskAlpha.ID)
+	attemptBeta := expire(taskBeta.ID)
+
+	var mu sync.Mutex
+	var served []string
+	coord := &multiProjectCoordinator{
+		home: f.home, cfg: f.cfg,
+		runner: func(_ context.Context, slug string, _, _, _ []string) error {
+			mu.Lock()
+			served = append(served, slug)
+			mu.Unlock()
+			return nil
+		},
+	}
+	if err := coord.runRound(ctx); err != nil {
+		t.Fatalf("runRound: %v", err)
+	}
+	if !slices.Equal(served, []string{"alpha", "default"}) {
+		t.Fatalf("served = %v, want [alpha default] (beta skipped: bad manifest)", served)
+	}
+	if got := attemptLeaseState(t, f, attemptAlpha.ID); got != string(domain.LeaseActive) {
+		t.Fatalf("alpha attempt lease = %q, want ACTIVE (the sweep must not touch a served Project's lease)", got)
+	}
+	if got := taskState(t, f, taskAlpha.ID); got != string(domain.TaskExecuting) {
+		t.Fatalf("alpha task state = %q, want EXECUTING", got)
+	}
+	if got := attemptLeaseState(t, f, attemptBeta.ID); got != string(domain.LeaseExpired) {
+		t.Fatalf("beta attempt lease = %q, want EXPIRED (no pass served beta, so the sweep must recover it)", got)
+	}
+	if got := taskState(t, f, taskBeta.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("beta task state = %q, want ELIGIBLE (requeued by the sweep)", got)
 	}
 }

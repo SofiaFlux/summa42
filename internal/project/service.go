@@ -265,12 +265,16 @@ func (s *Service) Get(ctx context.Context, ref string) (Project, error) {
 
 // GetByID loads a Project by its id only. An empty id is an error: it never
 // resolves the default Project, so a missing flag fails closed instead of
-// silently scoping to the default.
+// silently scoping to the default. The id is trimmed, like GetBySlug trims
+// its slug and Get trims its ref: VerifyActiveManifest's GetByID fallback
+// passes the raw --project value, so an id with surrounding whitespace
+// must resolve instead of returning ErrProjectNotFound.
 func (s *Service) GetByID(ctx context.Context, id domain.ID) (Project, error) {
 	if err := s.configured(); err != nil {
 		return Project{}, err
 	}
-	if strings.TrimSpace(string(id)) == "" {
+	id = domain.ID(strings.TrimSpace(string(id)))
+	if id == "" {
 		return Project{}, errors.New("project id is required")
 	}
 	return scanProject(s.store.DB().QueryRowContext(ctx, `

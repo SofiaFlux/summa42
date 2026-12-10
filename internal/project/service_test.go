@@ -205,6 +205,12 @@ func TestGetByIDAndGetBySlugResolveExactly(t *testing.T) {
 	if got, err := svc.GetBySlug(ctx, "alpha"); err != nil || got.ID != "project_alpha" {
 		t.Fatalf("GetBySlug(alpha) = %+v, %v, want id project_alpha", got, err)
 	}
+	if got, err := svc.GetByID(ctx, "  project_alpha\t"); err != nil || got.Slug != "alpha" {
+		t.Fatalf("GetByID(padded project_alpha) = %+v, %v, want slug alpha", got, err)
+	}
+	if got, err := svc.GetBySlug(ctx, "  alpha  "); err != nil || got.ID != "project_alpha" {
+		t.Fatalf("GetBySlug(padded alpha) = %+v, %v, want id project_alpha", got, err)
+	}
 	if _, err := svc.GetByID(ctx, ""); err == nil {
 		t.Fatal("GetByID(\"\") must fail, not resolve the default Project")
 	}

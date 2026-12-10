@@ -654,9 +654,14 @@ type workerFlags struct {
 	// multi-project serve. runWorker resolves projectID to a Project and
 	// scopes the scheduler to it (F05); there is no second lookup by
 	// slug, which could resolve the raw value to a different Project
-	// than the manifest was verified for.
-	projectSlug string
-	projectID   domain.ID
+	// than the manifest was verified for. allowManifestless is the
+	// coordinator's explicit opt-in to run a manifest-less Project
+	// (thread 15): a bare --project-id still refuses one, so an
+	// operator typo fails closed instead of running a Project whose
+	// mission and model were never verified.
+	projectSlug       string
+	projectID         domain.ID
+	allowManifestless bool
 }
 
 func parseWorkerArgs(args []string) (once bool, workspaceRoot, credentialFile string, pollInterval, leaseDuration time.Duration, modelConfig climodel.Config, err error) {
@@ -688,6 +693,7 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	flags.StringVar(&wf.workspaceRoot, "workspace-root", "", "absolute directory for attempt workspaces")
 	flags.StringVar(&wf.credentialFile, "credential-file", "", "private GitHub token file for feedback export (preferred over SUMMA42_FEEDBACK_GITHUB_TOKEN_FILE)")
 	flags.StringVar(&projectID, "project-id", "", "restrict this worker to one Project id (set by multi-project serve; cannot be combined with --project)")
+	flags.BoolVar(&wf.allowManifestless, "allow-manifest-less", false, "run a Project with no applied manifest (set only by multi-project serve for its worker-only pass; a bare --project-id still refuses a manifest-less Project)")
 	flags.DurationVar(&wf.pollInterval, "poll-interval", 30*time.Second, "interval between scheduler polls")
 	flags.DurationVar(&wf.leaseDuration, "lease-duration", 0, "attempt lease duration (0 uses Box default)")
 	flags.DurationVar(&wf.heartbeatInterval, "heartbeat-interval", 0, "attempt lease-renewal heartbeat interval (0 disables renewal)")
@@ -1251,7 +1257,13 @@ func runWorker(ctx context.Context, args []string) error {
 		// parsing; this re-checks the live Project state at the moment
 		// the pass runs, and the --project-id path now requires an
 		// applied manifest too, like --project and
-		// listRunnableProjects.
+		// listServableProjects — unless the coordinator explicitly
+		// opted in with --allow-manifest-less for its worker-only
+		// pass of a manifest-less ACTIVE Project (thread 15). The
+		// opt-in is deliberate and auditable: the coordinator lists
+		// the Project from the store itself, so no operator typo can
+		// smuggle a mistyped id into it, while a bare --project-id
+		// from an operator still fails closed.
 		proj, err := box.Projects.GetByID(ctx, wf.projectID)
 		if err != nil {
 			return fmt.Errorf("resolve run-worker project id %q: %w", wf.projectID, err)
@@ -1266,8 +1278,15 @@ func runWorker(ctx context.Context, args []string) error {
 			// hard error.
 			fmt.Fprintf(os.Stderr, "run-worker project %s is %s, not ACTIVE: its tasks stay held, project-less work continues\n", proj.Slug, proj.State)
 		}
-		if strings.TrimSpace(proj.ManifestSHA256) == "" {
+		if strings.TrimSpace(proj.ManifestSHA256) == "" && !wf.allowManifestless {
 			return fmt.Errorf("run-worker project %s has no applied manifest", proj.Slug)
+		}
+		if strings.TrimSpace(proj.ManifestSHA256) == "" {
+			// Worker-only pass for a manifest-less Project: no
+			// manifest means no verified mission or model, so this
+			// pass runs the coordinator's collective defaults (see
+			// manifestlessWorkerArgs) and no intake or pipeline.
+			fmt.Fprintf(os.Stderr, "run-worker project %s has no applied manifest: worker-only pass, collective defaults\n", proj.Slug)
 		}
 		box.Scheduler.SetProjectFilter(proj.ID)
 		scopedProject = proj.ID

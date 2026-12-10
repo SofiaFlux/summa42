@@ -68,6 +68,29 @@ func parsedPipeline(t *testing.T, args []string) (*pipeline, *bytes.Buffer) {
 	return p, &stderr
 }
 
+// Opus re-review of #204 (F05), thread 18: projectIDFromArgs did not
+// handle the single-dash -project-id=x form, so a recover stage with that
+// argv would silently run unscoped. Every dash form must resolve the id.
+func TestProjectIDFromArgsForms(t *testing.T) {
+	cases := []struct {
+		args []string
+		want domain.ID
+	}{
+		{[]string{"--project-id=project_alpha"}, "project_alpha"},
+		{[]string{"--project-id", "project_alpha"}, "project_alpha"},
+		{[]string{"-project-id=project_alpha"}, "project_alpha"},
+		{[]string{"-project-id", "project_alpha"}, "project_alpha"},
+		{[]string{"--project-id=  project_alpha  "}, "project_alpha"},
+		{[]string{"--once"}, ""},
+		{[]string{}, ""},
+	}
+	for _, c := range cases {
+		if got := projectIDFromArgs(c.args); got != c.want {
+			t.Fatalf("projectIDFromArgs(%v) = %q, want %q", c.args, got, c.want)
+		}
+	}
+}
+
 func TestPipelineStageErrorDoesNotSkipLaterStages(t *testing.T) {
 	p, stderr := parsedPipeline(t, validPipelineArgs(t))
 	f := &fakePipeline{fail: map[string]error{"plan": errors.New("model timed out\nsecond line")}}
