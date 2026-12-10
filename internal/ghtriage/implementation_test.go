@@ -39,6 +39,17 @@ func (m *implementationModel) Implement(ctx context.Context, in ghtriage.Impleme
 	return ghtriage.ImplementationOutput{Summary: "Apply bounded change", Edits: []repoworkspace.Edit{{Path: "code.go", Content: "package test\n// implemented\n"}}}, nil
 }
 
+// fixedEditModel is implementationModel with a configurable edit path, so a
+// test can have the model edit a path the plan names but the manifest does
+// not allow.
+type fixedEditModel struct {
+	path string
+}
+
+func (m fixedEditModel) Implement(ctx context.Context, in ghtriage.ImplementationInput) (ghtriage.ImplementationOutput, error) {
+	return ghtriage.ImplementationOutput{Summary: "Apply bounded change", Edits: []repoworkspace.Edit{{Path: m.path, Content: "package test\n// implemented\n"}}}, nil
+}
+
 // newImplementer wires the validator the way production does: validation
 // commands run through the model launcher (a fake sudo here).
 func newImplementer(t *testing.T, f *driverFixture, m ghtriage.ImplementationModel) *ghtriage.Implementer {
@@ -60,8 +71,21 @@ func newImplementer(t *testing.T, f *driverFixture, m ghtriage.ImplementationMod
 
 func readyImplementation(t *testing.T, commands ...[]string) (*driverFixture, ghtriage.GroundingConfig, domain.ID) {
 	t.Helper()
+	return readyImplementationWithPlanPaths(t, nil, commands...)
+}
+
+// readyImplementationWithPlanPaths is readyImplementation with an explicit
+// plan contract: the stored plan's Source.AllowedPaths is planPaths (nil
+// keeps the grounding fixture's contract), so a test whose agent writes
+// files beyond that contract can give the plan a contract that covers them
+// (F02: the unified owner scope is plan ∩ manifest).
+func readyImplementationWithPlanPaths(t *testing.T, planPaths []string, commands ...[]string) (*driverFixture, ghtriage.GroundingConfig, domain.ID) {
+	t.Helper()
 	f, plannerModel := readyPlannerFixture(t)
 	cfg := groundingFixture(t)
+	if planPaths != nil {
+		cfg.AllowedPaths = planPaths
+	}
 	cfg.ValidationCommands = [][]string{{"test", "-f", "code.go"}}
 	if len(commands) > 0 {
 		cfg.ValidationCommands = commands
@@ -112,6 +136,28 @@ func TestImplementationProducesBoundCandidateWithoutAcceptingTask(t *testing.T) 
 	data, _ := os.ReadFile(filepath.Join(cfg.Source.LocalPath, "code.go"))
 	if string(data) != "package test\n" {
 		t.Fatal("source changed")
+	}
+}
+
+// TestImplementationRefusesEditInPlanButOutsideManifest (F02 review round):
+// the JSON-stage candidate must use the same unified owner scope as replay
+// (pathInOwnerScope). An edit to a path the plan names but the manifest does
+// not allow is refused at collection, before any record is stored — it must
+// not pass validation, get stored, and only fail later at replay as
+// "record exceeds owner scope". Mode is unset, so the run takes the JSON
+// path (tryPrepareAgentic declines) while i.agentic still carries the
+// manifest scope.
+func TestImplementationRefusesEditInPlanButOutsideManifest(t *testing.T) {
+	f, cfg, id := readyImplementationWithPlanPaths(t, []string{"code.go", "other.go"})
+	impl := newImplementer(t, f, fixedEditModel{path: "other.go"}).WithAgentic(ghtriage.AgenticConfig{
+		AllowedPaths: []string{"code.go"},
+	})
+	got, err := impl.Prepare(f.ctx, id, cfg.Source.LocalPath, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "owner scope") {
+		t.Fatalf("expected a scope refusal at collection, got result=%+v err=%v", got, err)
+	}
+	if got.Record != nil {
+		t.Fatalf("refused candidate must not store a record, got %+v", got.Record)
 	}
 }
 func TestImplementationChecksGrantAndSourceBeforeModel(t *testing.T) {

@@ -183,6 +183,130 @@ func (p PlanOutput) pathOutside(allowed []string) (string, bool) {
 	return "", false
 }
 
+// subTaskOutside reports the first sub-task path or prefix outside allowed,
+// mirroring pathOutside for the plan's declared sub-task scope. A prefix is
+// outside when it is not an ancestor-or-equal of any allowed path: a
+// sub-task confined to it could name a file the plan never allowed.
+func (p PlanOutput) subTaskOutside(allowed []string) (string, bool) {
+	for _, st := range p.SubTasks {
+		for _, sp := range st.AllowedPaths {
+			if !contains(allowed, sp) {
+				return sp, true
+			}
+		}
+		for _, pref := range st.AllowedPrefixes {
+			if !(PathScope{Paths: allowed}.PrefixInside(pref)) {
+				return pref, true
+			}
+		}
+	}
+	return "", false
+}
+
+// PathScope is the exact set of paths an agentic run may write, in plan order.
+// It is the single owner scope for collection, replay and fan-out (F02):
+// the plan contract's AllowedPaths intersected with the manifest scope,
+// minus pipeline paths. An empty scope refuses everything.
+type PathScope struct {
+	Paths []string
+}
+
+// Empty reports whether the scope allows no path at all.
+func (s PathScope) Empty() bool { return len(s.Paths) == 0 }
+
+// Contains reports whether the exact path is inside the scope.
+func (s PathScope) Contains(p string) bool { return contains(s.Paths, p) }
+
+// PrefixInside reports whether prefix sits inside the scope: the prefix is
+// an ancestor-or-equal of at least one scope path, so a sub-task confined
+// to that prefix cannot name a file outside the scope.
+func (s PathScope) PrefixInside(prefix string) bool {
+	for _, p := range s.Paths {
+		if prefixCovers(prefix, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// ChildScope intersects a sub-task's declared scope with this scope and
+// returns the exact paths the child sandbox may write: the sub-task's
+// AllowedPaths that are in scope, plus the scope paths under its prefixes.
+// A sub-task without its own scope inherits the whole owner scope.
+func (s PathScope) ChildScope(st PlanSubTask) PathScope {
+	if len(st.AllowedPaths) == 0 && len(st.AllowedPrefixes) == 0 {
+		return s
+	}
+	var out []string
+	for _, p := range s.Paths {
+		if contains(st.AllowedPaths, p) {
+			out = append(out, p)
+			continue
+		}
+		for _, pref := range st.AllowedPrefixes {
+			if prefixCovers(pref, p) {
+				out = append(out, p)
+				break
+			}
+		}
+	}
+	return PathScope{Paths: out}
+}
+
+// OwnerScope returns the single owner scope for a plan (F02): the plan
+// contract's AllowedPaths intersected with the manifest scope
+// (allowed_paths ∪ allowed_prefixes; a greenfield manifest allows every
+// non-pipeline path), minus pipeline paths (built-in defaults plus the
+// manifest's PipelinePaths extras). A nil manifest applies no manifest
+// constraint; a plan without a source yields an empty scope.
+func OwnerScope(plan Plan, manifest *AgenticConfig) PathScope {
+	if plan.Source == nil {
+		return PathScope{}
+	}
+	var extras []string
+	if manifest != nil {
+		extras = manifest.PipelinePaths
+	}
+	var paths []string
+	seen := make(map[string]bool, len(plan.Source.AllowedPaths))
+	for _, p := range plan.Source.AllowedPaths {
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		if repoworkspace.IsProtectedPipelinePath(p, extras) {
+			continue
+		}
+		if manifest != nil && !inManifestScope(p, manifest) {
+			continue
+		}
+		paths = append(paths, p)
+	}
+	return PathScope{Paths: paths}
+}
+
+func inManifestScope(p string, manifest *AgenticConfig) bool {
+	if manifest.Greenfield {
+		return true
+	}
+	if contains(manifest.AllowedPaths, p) {
+		return true
+	}
+	for _, pref := range manifest.AllowedPrefixes {
+		if prefixCovers(pref, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// prefixCovers reports whether the (possibly slash-terminated) prefix
+// covers the exact path: equal to it, or an ancestor directory of it.
+func prefixCovers(prefix, p string) bool {
+	clean := strings.TrimSuffix(strings.TrimSpace(prefix), "/")
+	return clean != "" && (p == clean || strings.HasPrefix(p, clean+"/"))
+}
+
 func textLength(value string, min, max int) error {
 	n := utf8.RuneCountInString(strings.TrimSpace(value))
 	if n < min || n > max {
@@ -191,34 +315,14 @@ func textLength(value string, min, max int) error {
 	return nil
 }
 
-// ErrSubTasksRefused is the F49 production refusal for plans carrying
-// sub_tasks (decision F00(b)): fan-out sub_tasks are model-written scope,
-// not yet intersected with the Owner/plan scope (F02). There are four
-// refusal sites, and F02 must remove all of them:
-//   - planner.go: a model-produced plan with sub_tasks fails validation;
-//   - planreview.go reviewCase: a stored plan with sub_tasks is held
-//     (SubTasksRefusedPlanReviewReason) before any model call;
-//   - implementation.go Prepare: a stored plan with sub_tasks is held
-//     (SubTasksRefusedImplementationReason) before MaterializeTask, unless
-//     its implementation task already finished (then replay re-reads the
-//     record with the pre-F49 legacy scope) or is still Executing with a
-//     current attempt (then resumeStaged is tried first; with nothing
-//     staged Prepare returns Busy, never fails the attempt, and the hold
-//     lands once lease recovery has made the task Eligible);
-//   - agentic_fanout.go runFanOutAttempt: a sub_task whose scope is not
-//     inside the owner scope is refused before any child task starts.
-//
-// The shared plan loader does not refuse, so code review and publication
-// still handle a pre-F49 fan-out whose work is already done.
-var ErrSubTasksRefused = errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")
-
-// Assessment reasons that hold a case whose stored plan carries sub_tasks.
-// Their heads ("plan-review", "implementation-failed:") are post-plan
-// reasons for the triage reviewer (postPlanReason).
-const (
-	SubTasksRefusedPlanReviewReason     = "plan-review:sub-tasks-refused: F49 requires F02 scope intersection"
-	SubTasksRefusedImplementationReason = "implementation-failed:sub-tasks-refused: F49 requires F02 scope intersection"
-)
+// F02 removed the F49 sub_tasks refusal (ErrSubTasksRefused and the
+// plan-review/implementation hold reasons): a sub_tasks plan is now gated
+// by the unified owner scope instead — subTaskOutside at planning,
+// OwnerScope at collection, replay and fan-out. A sub_tasks plan that stays
+// inside the plan contract runs; one that names a path outside it fails
+// validation at planning time. The shared plan loader never refused, so
+// code review and publication still handle a pre-F49 fan-out whose work is
+// already done, subject to the unified scope at replay.
 
 func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	var output PlanOutput

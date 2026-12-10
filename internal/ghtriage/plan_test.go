@@ -31,11 +31,11 @@ func TestParsePlanOutputRequiresAConcreteBoundedPlan(t *testing.T) {
 	}
 }
 
-func TestParsePlanOutputKeepsSubTasksForPlannerRefusal(t *testing.T) {
-	// F49 review fix: the parser is structural only. A plan carrying
-	// sub_tasks parses, and the single production refusal lives in the
-	// planner (TestPlannerRefusesSubTasksFromModel), so the adapter never
-	// spends repair prompts on a plan the planner would refuse anyway.
+func TestParsePlanOutputKeepsSubTasksForPlannerScopeCheck(t *testing.T) {
+	// The parser is structural only. A plan carrying sub_tasks parses, and
+	// the planner scope-checks it (TestPlannerRefusesSubTaskOutsidePlanScope),
+	// so the adapter never spends repair prompts on a plan the planner would
+	// refuse anyway.
 	raw := `{"summary":"Fix","steps":[{"objective":"Do it","done_when":"Done"}],"sub_tasks":[{"objective":"part","done_when":"done"}]}`
 	got, err := ghtriage.ParsePlanOutput([]byte(raw))
 	if err != nil {
@@ -46,7 +46,10 @@ func TestParsePlanOutputKeepsSubTasksForPlannerRefusal(t *testing.T) {
 	}
 }
 
-func TestPlannerRefusesSubTasksFromModel(t *testing.T) {
+func TestPlannerRefusesSubTaskOutsidePlanScope(t *testing.T) {
+	// F02 replaced the F49 blanket refusal of model-returned sub_tasks
+	// plans: the planner now scope-checks them. A sub-task prefix outside
+	// the pinned contract fails validation as a plan failure.
 	f, model := readyPlannerFixture(t)
 	model.output = ghtriage.PlanOutput{
 		Summary: "Fix the save crash",
@@ -58,34 +61,19 @@ func TestPlannerRefusesSubTasksFromModel(t *testing.T) {
 		}},
 	}
 	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	// The check needs the pinned contract: without grounding the planner
+	// stores an ungrounded plan and the downstream OwnerScope fails closed.
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
 	result, err := planner.Tick(f.ctx, f.missionID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.Planned != 0 || len(result.Failures) != 1 {
-		t.Fatalf("a model-returned sub_tasks plan must be refused as a plan failure: result=%+v", result)
+		t.Fatalf("a model-returned sub_task outside the plan scope must be refused as a plan failure: result=%+v", result)
 	}
-	if !strings.Contains(result.Failures[0], "sub_tasks") || !strings.Contains(result.Failures[0], "F49") {
-		t.Fatalf("refusal must name sub_tasks and F49, got: %v", result.Failures[0])
-	}
-	if model.calls != 1 {
-		t.Fatalf("model calls = %d, want 1", model.calls)
-	}
-	if n := f.assessmentCount(t, fixtureRevision); n != 0 {
-		t.Fatalf("refused plan must not advance the case: assessments=%d", n)
-	}
-	// The refusal must land as a validation failure, not a transient
-	// model-exit: a transient class would be retried and could be mistaken
-	// for a flaky model instead of a policy refusal.
-	c := f.casesByRev[fixtureRevision]
-	_, raw, found, err := f.evidenceStore.FindBySubject(f.ctx, ghtriage.KindPlanFailure, string(c.CurrentWorkID)+"#1")
-	if err != nil || !found {
-		t.Fatalf("plan failure record not found: %v", err)
-	}
-	if !strings.Contains(string(raw), `"class":"validation"`) {
-		t.Fatalf("expected validation failure class, got: %s", raw)
-	}
-	if !strings.Contains(string(raw), "sub_tasks") || !strings.Contains(string(raw), "F49") {
-		t.Fatalf("failure record must name sub_tasks and F49, got: %s", raw)
+	if !strings.Contains(result.Failures[0], "outside the plan scope") || strings.Contains(result.Failures[0], "sub_tasks") {
+		t.Fatalf("refusal must name the out-of-scope path, not refuse sub_tasks: %q", result.Failures[0])
 	}
 }

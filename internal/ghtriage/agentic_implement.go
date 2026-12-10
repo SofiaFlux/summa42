@@ -140,6 +140,15 @@ func (i *Implementer) runAgenticAttempt(
 	lease := ImplementationLease(i.modelTimeout, len(input.Plan.Source.ValidationCommands), i.validator.Timeout())
 	wallTime := i.agenticWallTime()
 
+	// F02: the unified owner scope (plan ∩ manifest, minus pipeline paths)
+	// is computed once, before any attempt is consumed. An empty scope
+	// fails closed: no sandbox, no attempt, no JSON fallback — falling
+	// back would implement plan paths outside the manifest scope.
+	scope := OwnerScope(input.Plan, i.agentic)
+	if scope.Empty() {
+		return ImplementationResult{}, errors.New("agentic implementation refused: empty owner scope (plan scope and manifest scope do not intersect)")
+	}
+
 	attempt, err := i.exec.StartAttempt(ctx, task.ID, "github-issue-agentic-implementer", lease)
 	if err != nil {
 		current, getErr := i.exec.Task(ctx, task.ID)
@@ -158,13 +167,12 @@ func (i *Implementer) runAgenticAttempt(
 	runCtx, cancel := context.WithTimeout(ctx, wallTime)
 	defer cancel()
 
-	// F49/F00(b): plans carrying sub_tasks never reach this dispatch in
-	// production today: Implementer.Prepare holds such a case before
-	// MaterializeTask/StartAttempt, so no attempt is consumed (see
-	// ErrSubTasksRefused for every refusal site). Keep this dispatch: it is
-	// the only production caller of runFanOutAttempt, and once F02 removes
-	// the refusals, removing it would let a sub_tasks plan silently run in
-	// a single sandbox with its sub_tasks ignored.
+	// F02: a sub_tasks plan fans out into parallel child sandboxes, each
+	// confined to the sub-task scope intersected with the unified owner
+	// scope (see runFanOutAttempt). Keep this dispatch: it is the only
+	// production caller of runFanOutAttempt, and removing it would let a
+	// sub_tasks plan silently run in a single sandbox with its sub_tasks
+	// ignored.
 	if len(input.Plan.SubTasks) > 0 {
 		return i.runFanOutAttempt(runCtx, ctx, prov, c, task, attempt, lease, input, sourceRepo, root, expected, cfg, sourceState, fail)
 	}
@@ -178,9 +186,9 @@ func (i *Implementer) runAgenticAttempt(
 		sourceRepo:        sourceRepo,
 		root:              root,
 		sourceState:       sourceState,
-		allowedPaths:      i.agentic.AllowedPaths,
-		allowedPrefixes:   i.agentic.AllowedPrefixes,
-		greenfield:        i.agentic.Greenfield,
+		allowedPaths:      scope.Paths,
+		allowedPrefixes:   nil,
+		greenfield:        false,
 		enableCheckpoints: true,
 		wallTime:          wallTime,
 	}, prov)

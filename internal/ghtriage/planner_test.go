@@ -212,3 +212,38 @@ func TestPlannerHoldsAtCapWithoutModelCall(t *testing.T) {
 		t.Fatalf("calls=%d state=%s reason=%s", model.calls, f.caseState(t, fixtureRevision), f.latestAssessmentReason(t, fixtureRevision))
 	}
 }
+
+// TestSubTaskPathOutsidePlanScopeRejectedAtPlanning (F02): a model-produced
+// plan whose sub-task names a path outside the grounded contract is a
+// validation failure at planning time — the plan is not stored. It is no
+// longer the F49 sub_tasks refusal: the failure names the out-of-scope path,
+// not sub_tasks themselves.
+func TestSubTaskPathOutsidePlanScopeRejectedAtPlanning(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	model.output = ghtriage.PlanOutput{
+		Summary: "Split the work",
+		Steps:   []ghtriage.PlanStep{{Objective: "Do the work", DoneWhen: "Tests pass"}},
+		SubTasks: []ghtriage.PlanSubTask{
+			{Objective: "Write the helper", DoneWhen: "helper.go exists", AllowedPaths: []string{"internal/secret/helper.go"}},
+		},
+	}
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	// The check needs the pinned contract: without grounding the planner
+	// stores an ungrounded plan and the downstream OwnerScope fails closed.
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Planned != 0 || len(result.Failures) != 1 {
+		t.Fatalf("out-of-scope sub_task plan must fail validation once: %+v", result)
+	}
+	if !strings.Contains(result.Failures[0], "outside the plan scope") || strings.Contains(result.Failures[0], "sub_tasks") {
+		t.Fatalf("failure must name the out-of-scope path, not refuse sub_tasks: %q", result.Failures[0])
+	}
+	if n := f.assessmentCount(t, fixtureRevision); n != 0 {
+		t.Fatalf("rejected plan stored %d assessments", n)
+	}
+}

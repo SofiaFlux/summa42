@@ -223,12 +223,13 @@ func TestPlanReviewRejectsContextHashDriftBeforeModel(t *testing.T) {
 	}
 }
 
-// TestPlanReviewRefusesStoredSubTasksPlanBeforeModel is the F49 review fix
-// for the plan-review stage: a stored plan carrying sub_tasks (the shape a
-// pre-F49 plan has) is refused before any paid model call and before an
-// ACCEPT verdict can be recorded, and the case is held (BLOCKED) with one
-// assessment instead of failing on every tick.
-func TestPlanReviewRefusesStoredSubTasksPlanBeforeModel(t *testing.T) {
+// TestPlanReviewReviewsStoredSubTasksPlan is the F49 review scenario after
+// F02: a stored plan carrying sub_tasks (the shape a pre-F49 plan has) is
+// no longer held before any model call. The review proceeds to the model
+// and hands the case to implementation, where the unified owner scope
+// gates the fan-out; the plan-review stage itself does not scope-check
+// sub-tasks.
+func TestPlanReviewReviewsStoredSubTasksPlan(t *testing.T) {
 	f, model := readyPlanReview(t, true)
 	plan, _ := storedPlan(t, f)
 	plan.SubTasks = []ghtriage.PlanSubTask{{Objective: "Implement the fix", DoneWhen: "The fix is committed", AllowedPrefixes: []string{"internal/"}}}
@@ -264,33 +265,18 @@ func TestPlanReviewRefusesStoredSubTasksPlanBeforeModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Failures) != 0 || out.Held != 1 {
-		t.Fatalf("sub_tasks plan must be held without a failure: %+v", out)
+	if len(out.Failures) != 0 || out.Reviewed != 1 {
+		t.Fatalf("sub_tasks plan must be reviewed without a failure: %+v", out)
 	}
-	if model.calls != 0 {
-		t.Fatalf("refused plan paid for %d model calls, want 0", model.calls)
+	if model.calls != 1 {
+		t.Fatalf("reviewed plan must pay for one model call, got %d", model.calls)
 	}
 	c, err := f.cases.Get(f.ctx, f.casesByRev[fixtureRevision].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.State != workflowcase.Blocked {
-		t.Fatalf("refused plan must hold the case, got state %s", c.State)
-	}
-	after, err := f.cases.ListAssessments(f.ctx, plan.CaseID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(after) != len(records)+1 || !strings.Contains(after[len(after)-1].RequestJSON, ghtriage.SubTasksRefusedPlanReviewReason) {
-		t.Fatalf("hold must add one assessment with %q", ghtriage.SubTasksRefusedPlanReviewReason)
-	}
-	// The next tick neither fails again nor pays for a model call.
-	again, err := reviewer.Tick(f.ctx, f.missionID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(again.Failures) != 0 || model.calls != 0 {
-		t.Fatalf("held case must not fail or call the model on the next tick: %+v calls=%d", again, model.calls)
+	if c.State != workflowcase.Active || c.NextWork.Kind != ghtriage.ImplementationWorkKind {
+		t.Fatalf("reviewed sub_tasks plan must hand the case to implementation, got %+v", c)
 	}
 }
 
