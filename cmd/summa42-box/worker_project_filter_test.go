@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -608,21 +609,35 @@ func TestParsePipelineFlagsRejectsUnknownProjectID(t *testing.T) {
 		t.Fatalf("manifestArgsForProject(alpha): %v", err)
 	}
 
+	// Thread 24: the id is resolved in runGHPipeline with the caller's
+	// ctx, not during flag parsing (which serve's validate also runs).
 	bad := append(slices.Clone(pipeline), "--project-id=project_typo")
-	if _, _, err := parsePipelineFlags(bad); err == nil || !strings.Contains(err.Error(), "project_typo") {
-		t.Fatalf("parsePipelineFlags(--project-id=project_typo) err = %v, want it to name the unknown id", err)
+	p, _, err := parsePipelineFlags(bad)
+	if err != nil {
+		t.Fatalf("parsePipelineFlags(--project-id=project_typo) = %v, want no store lookup at parse time", err)
+	}
+	if p.projectID != "project_typo" {
+		t.Fatalf("pipeline projectID = %q, want project_typo", p.projectID)
+	}
+	if err := runGHPipeline(context.Background(), bad); err == nil || !strings.Contains(err.Error(), "project_typo") {
+		t.Fatalf("runGHPipeline(--project-id=project_typo) err = %v, want it to name the unknown id", err)
 	}
 
 	// A manifest-less Project fails fast too: the pipeline's worker stage
 	// would refuse it on every pass, so there is no point starting it.
 	manifestless := append(slices.Clone(pipeline), "--project-id="+string(gamma.ID))
-	if _, _, err := parsePipelineFlags(manifestless); err == nil || !strings.Contains(strings.ToLower(err.Error()), "manifest") {
-		t.Fatalf("parsePipelineFlags(--project-id gamma, no manifest) err = %v, want it to name the missing manifest", err)
+	if err := runGHPipeline(context.Background(), manifestless); err == nil || !strings.Contains(strings.ToLower(err.Error()), "manifest") {
+		t.Fatalf("runGHPipeline(--project-id gamma, no manifest) err = %v, want it to name the missing manifest", err)
 	}
 
-	good := append(slices.Clone(pipeline), "--project-id="+string(alpha.ID))
-	if _, _, err := parsePipelineFlags(good); err != nil {
-		t.Fatalf("parsePipelineFlags(--project-id alpha): %v", err)
+	if err := validatePipelineProjectID(context.Background(), string(alpha.ID)); err != nil {
+		t.Fatalf("validatePipelineProjectID(alpha): %v", err)
+	}
+	// The lookup honours the caller's cancellation (thread 24).
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := validatePipelineProjectID(cancelled, string(alpha.ID)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("validatePipelineProjectID(cancelled ctx) err = %v, want context.Canceled", err)
 	}
 }
 
@@ -642,15 +657,28 @@ func TestManifestlessWorkerOnlyPassLeasesOnlyItsTasks(t *testing.T) {
 	t.Setenv("SUMMA42_COPILOT_PATH", "")
 	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
 	t.Setenv("SUMMA42_VALIDATION_USER", "")
-	t.Setenv("SUMMA42_MODEL_USER", "")
+	t.Setenv("SUMMA42_MODEL_USER", "nobody")
 
 	// Exactly the argv the coordinator builds for a manifest-less
 	// Project, except the model binary: the coordinator leaves the
 	// default (codex), and the test pins a fake binary instead so the
 	// test does not couple to the ambient PATH.
-	worker := manifestlessWorkerArgs(f.home, def)
+	worker, err := manifestlessWorkerArgs(f.home, def)
+	if err != nil {
+		t.Fatal(err)
+	}
 	worker = append(worker, "--model-binary="+usableModelBinary(t))
-	if err := runProjectOncePass(context.Background(), def.Slug, nil, nil, worker); err != nil {
+
+	// Thread 23: without the coordinator's context opt-in the same argv
+	// is refused — no CLI flag can run a manifest-less Project.
+	if err := runProjectOncePass(context.Background(), def.Slug, nil, nil, worker); err == nil || !strings.Contains(err.Error(), "no applied manifest") {
+		t.Fatalf("runProjectOncePass worker-only without opt-in err = %v, want the manifest refusal", err)
+	}
+	if got := taskAttemptCount(t, f, taskDef.ID); got != 0 {
+		t.Fatalf("attempts for default task without opt-in = %d, want 0", got)
+	}
+
+	if err := runProjectOncePass(withManifestlessOptIn(context.Background()), def.Slug, nil, nil, worker); err != nil {
 		t.Fatalf("runProjectOncePass worker-only (default): %v", err)
 	}
 
@@ -682,5 +710,46 @@ func TestManifestArgsForProjectAcceptsProjectID(t *testing.T) {
 	}
 	if projID != beta.ID {
 		t.Fatalf("manifestArgsForProject(beta id) id = %s, want %s", projID, beta.ID)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 26: every scoped --once pass builds
+// a fresh scheduler, whose round-robin cursor used to start empty, so the
+// Project's own task always beat project-less work and the latter could
+// starve behind a busy Project. run-worker now carries the cursor across
+// passes of one scope: with alpha holding two tasks and one project-less
+// task, the second pass must pick the project-less task, not alpha's.
+func TestScopedOncePassesAlternateWithProjectlessWork(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	taskAlpha1 := addProjectTriageTask(t, f, alpha, 50)
+	taskAlpha2 := addProjectTriageTask(t, f, alpha, 50)
+	taskFree := addProjectlessTriageTask(t, f, 50)
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	_, _, worker, _, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "alpha", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject(alpha): %v", err)
+	}
+	worker = append(worker, "--project-id="+string(alpha.ID))
+
+	attempts := func() (alphaN, freeN int) {
+		return taskAttemptCount(t, f, taskAlpha1.ID) + taskAttemptCount(t, f, taskAlpha2.ID), taskAttemptCount(t, f, taskFree.ID)
+	}
+	if err := runWorker(context.Background(), worker); err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if a, p := attempts(); a != 1 || p != 0 {
+		t.Fatalf("after first pass: alpha attempts %d, project-less %d; want 1, 0", a, p)
+	}
+	if err := runWorker(context.Background(), worker); err != nil {
+		t.Fatalf("second pass: %v", err)
+	}
+	if a, p := attempts(); a != 1 || p != 1 {
+		t.Fatalf("after second pass: alpha attempts %d, project-less %d; want 1, 1 (the cursor must carry over, so project-less work gets its turn)", a, p)
 	}
 }

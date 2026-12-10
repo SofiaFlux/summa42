@@ -654,14 +654,59 @@ type workerFlags struct {
 	// multi-project serve. runWorker resolves projectID to a Project and
 	// scopes the scheduler to it (F05); there is no second lookup by
 	// slug, which could resolve the raw value to a different Project
-	// than the manifest was verified for. allowManifestless is the
-	// coordinator's explicit opt-in to run a manifest-less Project
-	// (thread 15): a bare --project-id still refuses one, so an
-	// operator typo fails closed instead of running a Project whose
-	// mission and model were never verified.
-	projectSlug       string
-	projectID         domain.ID
-	allowManifestless bool
+	// than the manifest was verified for. Running a manifest-less
+	// Project is not a flag: only the coordinator can opt in, through
+	// withManifestlessOptIn on the pass context (thread 23).
+	projectSlug string
+	projectID   domain.ID
+}
+
+// manifestlessOptInKey marks a context whose run-worker pass may run a
+// Project with no applied manifest (thread 15). It is deliberately not a
+// CLI flag (thread 23): an operator's run-worker --project-id of a
+// manifest-less Project always fails closed, and only the serve
+// coordinator — which lists the Project from the store itself — can set
+// it, for its worker-only pass under the collective defaults.
+type manifestlessOptInKey struct{}
+
+// withManifestlessOptIn returns ctx with the manifest-less opt-in set.
+func withManifestlessOptIn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, manifestlessOptInKey{}, true)
+}
+
+// manifestlessOptIn reports whether ctx carries the coordinator's opt-in.
+func manifestlessOptIn(ctx context.Context) bool {
+	v, _ := ctx.Value(manifestlessOptInKey{}).(bool)
+	return v
+}
+
+// scopedCursors keeps each scope's round-robin cursor across run-worker
+// --once passes in this process (thread 26). Serve's coordinator runs every
+// pass in-process with a fresh scheduler, whose cursor would start empty
+// and always favour the Project's own task over project-less work, so
+// project-less work (feedback emits, control-API tasks) could wait
+// indefinitely behind a busy Project. Keyed by the state database and the
+// scope's Project id, so two Collectives in one process never share one.
+type scopedCursorKey struct {
+	statePath string
+	scope     domain.ID
+}
+
+var scopedCursors = struct {
+	sync.Mutex
+	m map[scopedCursorKey]domain.ID
+}{m: map[scopedCursorKey]domain.ID{}}
+
+func loadScopedCursor(key scopedCursorKey) domain.ID {
+	scopedCursors.Lock()
+	defer scopedCursors.Unlock()
+	return scopedCursors.m[key]
+}
+
+func saveScopedCursor(key scopedCursorKey, cursor domain.ID) {
+	scopedCursors.Lock()
+	defer scopedCursors.Unlock()
+	scopedCursors.m[key] = cursor
 }
 
 func parseWorkerArgs(args []string) (once bool, workspaceRoot, credentialFile string, pollInterval, leaseDuration time.Duration, modelConfig climodel.Config, err error) {
@@ -693,7 +738,6 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	flags.StringVar(&wf.workspaceRoot, "workspace-root", "", "absolute directory for attempt workspaces")
 	flags.StringVar(&wf.credentialFile, "credential-file", "", "private GitHub token file for feedback export (preferred over SUMMA42_FEEDBACK_GITHUB_TOKEN_FILE)")
 	flags.StringVar(&projectID, "project-id", "", "restrict this worker to one Project id (set by multi-project serve; cannot be combined with --project)")
-	flags.BoolVar(&wf.allowManifestless, "allow-manifest-less", false, "run a Project with no applied manifest (set only by multi-project serve for its worker-only pass; a bare --project-id still refuses a manifest-less Project)")
 	flags.DurationVar(&wf.pollInterval, "poll-interval", 30*time.Second, "interval between scheduler polls")
 	flags.DurationVar(&wf.leaseDuration, "lease-duration", 0, "attempt lease duration (0 uses Box default)")
 	flags.DurationVar(&wf.heartbeatInterval, "heartbeat-interval", 0, "attempt lease-renewal heartbeat interval (0 disables renewal)")
@@ -1258,12 +1302,12 @@ func runWorker(ctx context.Context, args []string) error {
 		// the pass runs, and the --project-id path now requires an
 		// applied manifest too, like --project and
 		// listServableProjects — unless the coordinator explicitly
-		// opted in with --allow-manifest-less for its worker-only
-		// pass of a manifest-less ACTIVE Project (thread 15). The
-		// opt-in is deliberate and auditable: the coordinator lists
-		// the Project from the store itself, so no operator typo can
-		// smuggle a mistyped id into it, while a bare --project-id
-		// from an operator still fails closed.
+		// opted in through the pass context (withManifestlessOptIn)
+		// for its worker-only pass of a manifest-less ACTIVE Project
+		// (threads 15 and 23). The opt-in is not reachable from the
+		// CLI: the coordinator lists the Project from the store
+		// itself, so no operator typo can smuggle a mistyped id into
+		// it, while any --project-id from an operator fails closed.
 		proj, err := box.Projects.GetByID(ctx, wf.projectID)
 		if err != nil {
 			return fmt.Errorf("resolve run-worker project id %q: %w", wf.projectID, err)
@@ -1278,7 +1322,7 @@ func runWorker(ctx context.Context, args []string) error {
 			// hard error.
 			fmt.Fprintf(os.Stderr, "run-worker project %s is %s, not ACTIVE: its tasks stay held, project-less work continues\n", proj.Slug, proj.State)
 		}
-		if strings.TrimSpace(proj.ManifestSHA256) == "" && !wf.allowManifestless {
+		if strings.TrimSpace(proj.ManifestSHA256) == "" && !manifestlessOptIn(ctx) {
 			return fmt.Errorf("run-worker project %s has no applied manifest", proj.Slug)
 		}
 		if strings.TrimSpace(proj.ManifestSHA256) == "" {
@@ -1344,7 +1388,14 @@ func runWorker(ctx context.Context, args []string) error {
 		worker.WithLeaseHeartbeat(wf.heartbeatInterval, wf.maxWallTime)
 	}
 	if once {
+		cursorKey := scopedCursorKey{statePath: runtimeCfg.StatePath, scope: scopedProject}
+		if scopedProject != "" {
+			box.Scheduler.SetRoundRobinCursor(loadScopedCursor(cursorKey))
+		}
 		res, err := worker.StepOnce(ctx, capacity)
+		if scopedProject != "" {
+			saveScopedCursor(cursorKey, box.Scheduler.RoundRobinCursor())
+		}
 		if err != nil {
 			return err
 		}

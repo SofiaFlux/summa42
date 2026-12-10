@@ -187,9 +187,12 @@ func TestSingleProjectServeScopesWorkerToProject(t *testing.T) {
 		t.Fatalf("manifestArgsForProject(beta) id = %s, want %s", projID, beta.ID)
 	}
 
-	sections, err := singleProjectSections(context.Background(), f.home, f.cfg, "beta")
+	sections, sectionsID, err := singleProjectSections(context.Background(), f.home, f.cfg, "beta")
 	if err != nil {
 		t.Fatalf("singleProjectSections(beta): %v", err)
+	}
+	if sectionsID != beta.ID {
+		t.Fatalf("singleProjectSections(beta) id = %s, want %s (the collective loop pins it)", sectionsID, beta.ID)
 	}
 	for _, marker := range []string{"--control", "--intake", "--pipeline", "--worker"} {
 		if _, ok := sections[marker]; !ok {
@@ -383,14 +386,15 @@ func TestManifestlessProjectGetsWorkerOnlyPass(t *testing.T) {
 	type pass struct {
 		slug                     string
 		intake, pipeline, worker []string
+		optIn                    bool
 	}
 	var mu sync.Mutex
 	var passes []pass
 	coord := &multiProjectCoordinator{
 		home: f.home, cfg: f.cfg,
-		runner: func(_ context.Context, slug string, intake, pipeline, worker []string) error {
+		runner: func(ctx context.Context, slug string, intake, pipeline, worker []string) error {
 			mu.Lock()
-			passes = append(passes, pass{slug, intake, pipeline, worker})
+			passes = append(passes, pass{slug, intake, pipeline, worker, manifestlessOptIn(ctx)})
 			mu.Unlock()
 			return nil
 		},
@@ -417,13 +421,20 @@ func TestManifestlessProjectGetsWorkerOnlyPass(t *testing.T) {
 	for _, want := range []string{
 		"--once",
 		"--project-id=" + string(project.DefaultProjectID),
-		"--allow-manifest-less",
 		"--workspace-root=" + filepath.Join(f.home, "ws", "default"),
 		"--model-user=nobody",
 	} {
 		if !slices.Contains(defPass.worker, want) {
 			t.Fatalf("default worker args missing %s: %v", want, defPass.worker)
 		}
+	}
+	// Thread 23: the manifest-less opt-in is on the pass context, never
+	// in the argv, and only on the manifest-less pass.
+	if slices.ContainsFunc(defPass.worker, func(a string) bool { return strings.Contains(a, "manifest-less") }) {
+		t.Fatalf("default worker args carry a manifest-less flag: %v (the opt-in must not be a CLI flag)", defPass.worker)
+	}
+	if !defPass.optIn {
+		t.Fatal("default pass context lacks the manifest-less opt-in")
 	}
 	var alphaPass pass
 	for _, p := range passes {
@@ -437,24 +448,67 @@ func TestManifestlessProjectGetsWorkerOnlyPass(t *testing.T) {
 	if !slices.Contains(alphaPass.worker, "--project-id="+string(alpha.ID)) {
 		t.Fatalf("alpha worker args missing --project-id=%s: %v", alpha.ID, alphaPass.worker)
 	}
+	if alphaPass.optIn {
+		t.Fatal("alpha (manifest) pass context carries the manifest-less opt-in")
+	}
 }
 
-// The manifest-less pass respects the operator's SUMMA42_MODEL_USER when
-// set and falls back to the unprivileged nobody producer user otherwise;
-// it never silently runs as a user the operator configured away.
+// The manifest-less pass runs as the operator's SUMMA42_MODEL_USER and
+// never invents one (thread 21): with it unset there is no pass at all,
+// as run-worker itself refuses to start without a model user.
 func TestManifestlessWorkerArgsModelUser(t *testing.T) {
 	proj := project.Project{ID: project.DefaultProjectID, Slug: project.DefaultProjectSlug}
 	t.Setenv("SUMMA42_MODEL_USER", "")
-	if args := manifestlessWorkerArgs("/home/x", proj); !slices.Contains(args, "--model-user=nobody") {
-		t.Fatalf("worker args with SUMMA42_MODEL_USER unset missing --model-user=nobody: %v", args)
+	if args, err := manifestlessWorkerArgs("/home/x", proj); !errors.Is(err, errNoCollectiveModelUser) || args != nil {
+		t.Fatalf("manifestlessWorkerArgs with SUMMA42_MODEL_USER unset = %v, %v; want nil, errNoCollectiveModelUser", args, err)
 	}
 	t.Setenv("SUMMA42_MODEL_USER", "producer1")
-	args := manifestlessWorkerArgs("/home/x", proj)
+	args, err := manifestlessWorkerArgs("/home/x", proj)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Contains(args, "--model-user=producer1") {
 		t.Fatalf("worker args with SUMMA42_MODEL_USER=producer1 missing --model-user=producer1: %v", args)
 	}
 	if slices.Contains(args, "--model-user=nobody") {
 		t.Fatalf("worker args with SUMMA42_MODEL_USER=producer1 must not fall back to nobody: %v", args)
+	}
+}
+
+// Thread 21: with SUMMA42_MODEL_USER unset the coordinator skips the
+// manifest-less pass (logged once, not every round) instead of running
+// the producer model as the shared nobody account; manifest Projects
+// still get their passes.
+func TestCoordinatorSkipsManifestlessPassWithoutModelUser(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	f.addProjectWithManifest(t, "alpha", true)
+	t.Setenv("SUMMA42_MODEL_USER", "")
+
+	var mu sync.Mutex
+	var served []string
+	var logBuf bytes.Buffer
+	coord := &multiProjectCoordinator{
+		home: f.home, cfg: f.cfg, log: &logBuf,
+		runner: func(_ context.Context, slug string, _, _, _ []string) error {
+			mu.Lock()
+			served = append(served, slug)
+			mu.Unlock()
+			return nil
+		},
+	}
+	for range 2 {
+		if err := coord.runRound(context.Background()); err != nil {
+			t.Fatalf("runRound: %v", err)
+		}
+	}
+	if !slices.Equal(served, []string{"alpha", "alpha"}) {
+		t.Fatalf("served = %v, want [alpha alpha] (default skipped: no model user)", served)
+	}
+	if n := strings.Count(logBuf.String(), "skip project default"); n != 1 {
+		t.Fatalf("skip log lines for default = %d, want 1:\n%s", n, logBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "SUMMA42_MODEL_USER") {
+		t.Fatalf("skip log does not name SUMMA42_MODEL_USER:\n%s", logBuf.String())
 	}
 }
 
@@ -535,6 +589,82 @@ func TestCoordinatorRoundRecoversOrphanLeases(t *testing.T) {
 	}
 	if got := attemptLeaseState(t, f, attemptBeta.ID); got != string(domain.LeaseExpired) {
 		t.Fatalf("beta attempt lease = %q, want EXPIRED (no pass served beta, so the sweep must recover it)", got)
+	}
+	if got := taskState(t, f, taskBeta.ID); got != string(domain.TaskEligible) {
+		t.Fatalf("beta task state = %q, want ELIGIBLE (requeued by the sweep)", got)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 22: single-project serve scopes its
+// own loops to its Project, so its collective loop — a coordinator pinned
+// to that Project — must cover the rest: a worker-only pass for the
+// manifest-less project_default, no pass for any other manifest Project
+// (beta's work needs beta's own verified pass), and the orphan sweep for
+// every Project except the pinned one, whose own loops recover its leases.
+func TestPinnedCoordinatorServesCollectiveWorkAndSweepsOrphans(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	taskAlpha := addProjectTriageTask(t, f, alpha, 50)
+	taskBeta := addProjectTriageTask(t, f, beta, 90)
+
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	clk := clock.System{}
+	execSvc := execution.New(store, clk, purpose.New(store, clk))
+	expire := func(taskID domain.ID) domain.Attempt {
+		t.Helper()
+		attempt, err := execSvc.StartAttempt(ctx, taskID, "shell", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.DB().ExecContext(ctx,
+			`UPDATE attempts SET lease_expires_at = ? WHERE attempt_id = ?`,
+			"2020-01-01T00:00:00Z", attempt.ID); err != nil {
+			t.Fatal(err)
+		}
+		return attempt
+	}
+	attemptAlpha := expire(taskAlpha.ID)
+	attemptBeta := expire(taskBeta.ID)
+
+	type pass struct {
+		slug                     string
+		intake, pipeline, worker []string
+		optIn                    bool
+	}
+	var mu sync.Mutex
+	var passes []pass
+	coord := &multiProjectCoordinator{
+		home: f.home, cfg: f.cfg, pinned: alpha.ID,
+		runner: func(ctx context.Context, slug string, intake, pipeline, worker []string) error {
+			mu.Lock()
+			passes = append(passes, pass{slug, intake, pipeline, worker, manifestlessOptIn(ctx)})
+			mu.Unlock()
+			return nil
+		},
+	}
+	if err := coord.runRound(ctx); err != nil {
+		t.Fatalf("runRound: %v", err)
+	}
+	if len(passes) != 1 || passes[0].slug != "default" {
+		t.Fatalf("passes = %+v, want exactly one worker-only pass for default", passes)
+	}
+	if passes[0].intake != nil || passes[0].pipeline != nil || !passes[0].optIn {
+		t.Fatalf("default pass = %+v, want worker-only with the manifest-less opt-in", passes[0])
+	}
+	if !slices.Contains(passes[0].worker, "--project-id="+string(project.DefaultProjectID)) {
+		t.Fatalf("default worker args missing --project-id=%s: %v", project.DefaultProjectID, passes[0].worker)
+	}
+	if got := attemptLeaseState(t, f, attemptAlpha.ID); got != string(domain.LeaseActive) {
+		t.Fatalf("pinned alpha attempt lease = %q, want ACTIVE (serve's own loops recover it)", got)
+	}
+	if got := attemptLeaseState(t, f, attemptBeta.ID); got != string(domain.LeaseExpired) {
+		t.Fatalf("beta attempt lease = %q, want EXPIRED (no pass serves beta here, so the sweep must recover it)", got)
 	}
 	if got := taskState(t, f, taskBeta.ID); got != string(domain.TaskEligible) {
 		t.Fatalf("beta task state = %q, want ELIGIBLE (requeued by the sweep)", got)

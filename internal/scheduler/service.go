@@ -83,6 +83,25 @@ func (s *Service) SetProjectFilter(id domain.ID) {
 	s.projectFilter = id
 }
 
+// RoundRobinCursor returns the Project the round-robin picked last ("" before
+// the first pick). With SetRoundRobinCursor it lets a caller that builds a
+// fresh Service per pass — every scoped run-worker --once pass does — carry
+// the cursor from one pass to the next, so the scoped pass alternates
+// between its Project's work and project-less work instead of restarting
+// from "" and always picking the Project (F05 review, threads 10 and 26).
+func (s *Service) RoundRobinCursor() domain.ID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastProject
+}
+
+// SetRoundRobinCursor restores a cursor saved by RoundRobinCursor.
+func (s *Service) SetRoundRobinCursor(id domain.ID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastProject = id
+}
+
 func (s *Service) Next(ctx context.Context, capacity CapacitySnapshot) (*TaskCandidate, error) {
 	if err := s.configured(); err != nil {
 		return nil, err
@@ -163,16 +182,12 @@ func (s *Service) selectRoundRobinCandidate(candidates []TaskCandidate) TaskCand
 		s.mu.Unlock()
 		return candidates[0]
 	}
-	// NOTE (F05 review, thread 10; pre-existing, non-blocking, deliberately
-	// left as is): in a scoped --once pass the scheduler is fresh, so the
-	// round-robin cursor starts empty and the first pick is always the
-	// Project's task, even when a project-less task has a higher priority;
-	// project-less work runs only when the Project has no candidate in
-	// that pass (or on later ticks of a long-running worker, where the
-	// cursor alternates). Ranking the mixed candidates by priority
-	// instead would change the scoped-pass order pinned by
-	// TestNextProjectFilterIncludesProjectlessTasks, so it stays
-	// round-robin; revisit if project-less work starves in practice.
+	// A scoped --once pass builds a fresh Service, whose cursor would
+	// start empty and always pick the Project over project-less work
+	// (F05 review, threads 10 and 26). run-worker therefore carries the
+	// cursor across passes (RoundRobinCursor / SetRoundRobinCursor), so
+	// successive passes of one scope alternate between the Project's
+	// work and project-less work, as a long-running worker's ticks do.
 	sort.Slice(projects, func(i, j int) bool { return projects[i] < projects[j] })
 
 	s.mu.Lock()

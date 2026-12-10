@@ -94,6 +94,10 @@ type pipeline struct {
 	perCase        []pipelineStage
 	implementCases func(context.Context) ([]domain.ID, error)
 	stderr         io.Writer
+	// projectID is the --project-id this pipeline is scoped to, if any.
+	// runGHPipeline resolves it against the store before the first pass
+	// (thread 17), with the caller's ctx (thread 24).
+	projectID string
 	// gates lists, per stage name, the pools it needs before it may call a model.
 	gates map[string][]gate
 	// ledger is the usage ledger the gates read; nil turns the gates off.
@@ -160,19 +164,6 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 		return nil, 0, errors.New("run-gh-pipeline --project-id cannot be blank")
 	}
 	projectID = strings.TrimSpace(projectID)
-	if projectID != "" {
-		// An unknown --project-id must fail here, at parse time, not
-		// silently narrow the recover stage to project-less leases
-		// while the worker stage fails GetByID on every pass
-		// (thread 17). Resolved against the store like runWorker
-		// does: the id must name a real Project with an applied
-		// manifest. A non-ACTIVE Project is allowed through — the
-		// worker stage holds its tasks and still runs project-less
-		// work, exactly as a direct run-worker would.
-		if err := validatePipelineProjectID(projectID); err != nil {
-			return nil, 0, err
-		}
-	}
 	mission = strings.TrimSpace(mission)
 	if mission == "" || flags.NArg() != 0 {
 		return nil, 0, errors.New("run-gh-pipeline requires --mission and no positional arguments")
@@ -256,6 +247,7 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 	// ponytail: fixed stage timeouts; the per-case ones sit a minute under
 	// their stage's attempt lease. Make them flags if a deployment needs to.
 	p := &pipeline{
+		projectID:    projectID,
 		stderr:       os.Stderr,
 		fallbacks:    fallbacks,
 		reviewerPool: reviewerPool,
@@ -310,7 +302,12 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 // or a missing manifest, both of which would fail the pass on every tick
 // anyway. State is left to the worker stage: a PAUSED Project's pass
 // holds its tasks and still runs project-less work.
-func validatePipelineProjectID(id string) error {
+//
+// It runs in runGHPipeline with the caller's ctx, not during flag parsing
+// (thread 24): parsing also runs in serve's validate and on every
+// multi-project pass, where a context.Background() lookup would ignore
+// shutdown and the pass deadline on a locked or slow database.
+func validatePipelineProjectID(ctx context.Context, id string) error {
 	home, err := localconfig.ResolveHome("")
 	if err != nil {
 		return err
@@ -319,12 +316,12 @@ func validatePipelineProjectID(id string) error {
 	if err != nil {
 		return fmt.Errorf("load initialized Collective: %w", err)
 	}
-	store, err := statesqlite.Open(context.Background(), cfg.DatabasePath)
+	store, err := statesqlite.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return err
 	}
 	defer store.DB().Close()
-	proj, err := project.New(store, clock.System{}).GetByID(context.Background(), domain.ID(id))
+	proj, err := project.New(store, clock.System{}).GetByID(ctx, domain.ID(id))
 	if err != nil {
 		return fmt.Errorf("resolve run-gh-pipeline project id %q: %w", id, err)
 	}
@@ -546,6 +543,15 @@ func runGHPipeline(ctx context.Context, args []string) error {
 	p, interval, err := parsePipelineFlags(args)
 	if err != nil {
 		return err
+	}
+	if p.projectID != "" {
+		// An unknown --project-id must fail before the first pass, not
+		// silently narrow the recover stage to project-less leases
+		// while the worker stage fails GetByID on every pass
+		// (thread 17). Checked here with the caller's ctx (thread 24).
+		if err := validatePipelineProjectID(ctx, p.projectID); err != nil {
+			return err
+		}
 	}
 	modelrun.RegisterRoleHomes(p.producerHome, p.reviewerHome)
 	defer modelrun.RegisterRoleHomes("", "")

@@ -274,13 +274,14 @@ func runServe(ctx context.Context, args []string) error {
 	var home string
 	var cfg localconfig.Config
 	var cfgLoaded bool
+	var pinnedID domain.ID
 	if slug != "" {
 		home, cfg, err = loadHomeCfg()
 		if err != nil {
 			return err
 		}
 		cfgLoaded = true
-		sections, err = singleProjectSections(ctx, home, cfg, slug)
+		sections, pinnedID, err = singleProjectSections(ctx, home, cfg, slug)
 		if err != nil {
 			return err
 		}
@@ -306,6 +307,27 @@ func runServe(ctx context.Context, args []string) error {
 		})
 	} else {
 		loops = serveLoops(sections)
+		if slug != "" {
+			// Single-project serve (thread 22): its own loops serve
+			// only this Project (F05), so a "collective" loop covers
+			// what the old unscoped worker used to: worker-only passes
+			// for manifest-less ACTIVE Projects (project_default) and
+			// the orphan-lease sweep for every Project no pass serves.
+			// It never runs another manifest Project's work — that
+			// needs that Project's own verified manifest pass.
+			coord := &multiProjectCoordinator{
+				home:     home,
+				cfg:      cfg,
+				pinned:   pinnedID,
+				interval: defaultCollectiveInterval,
+				log:      os.Stderr,
+			}
+			loops = append(loops, serveLoop{
+				name:     "collective",
+				validate: func([]string) error { return nil },
+				run:      func(ctx context.Context, _ []string) error { return coord.run(ctx) },
+			})
+		}
 	}
 	for _, loop := range loops {
 		if err := loop.validate(loop.args); err != nil {
@@ -343,13 +365,22 @@ func reapOrphanSandboxesBestEffort(ctx context.Context) {
 
 const defaultProjectPassTimeout = 10 * time.Minute
 
+// defaultCollectiveInterval is how often single-project serve's
+// collective loop runs its manifest-less passes and orphan sweep.
+const defaultCollectiveInterval = 30 * time.Second
+
+// errNoCollectiveModelUser is why a manifest-less worker-only pass is
+// skipped: with no manifest there is no model user to run as, and serve
+// will not invent one (thread 21).
+var errNoCollectiveModelUser = errors.New("manifest-less worker-only pass needs SUMMA42_MODEL_USER (no manifest names a model user); skipped")
+
 // singleProjectSections builds the serve sections for one Project from its
 // signed manifest (card M2-T3): the control daemon plus the intake, pipeline
 // and worker loops with that Project's manifest argv.
-func singleProjectSections(ctx context.Context, home string, cfg localconfig.Config, slug string) (map[string][]string, error) {
+func singleProjectSections(ctx context.Context, home string, cfg localconfig.Config, slug string) (map[string][]string, domain.ID, error) {
 	intake, pipeline, worker, projID, err := manifestArgsForProject(ctx, home, cfg, slug, false)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	// The worker argv carries no Project scope of its own, so pass the id
 	// of the Project whose manifest was just verified explicitly:
@@ -367,7 +398,7 @@ func singleProjectSections(ctx context.Context, home string, cfg localconfig.Con
 		"--intake":   intake,
 		"--pipeline": pipeline,
 		"--worker":   worker,
-	}, nil
+	}, projID, nil
 }
 
 // projectStepRunner runs one Project's pass. intake and pipeline are nil
@@ -379,32 +410,42 @@ type projectStepRunner func(ctx context.Context, slug string, intake, pipeline, 
 // Project's worker-only pass (thread 15). There is no manifest to supply a
 // workspace root, a model user, or a mission, so the pass uses the
 // collective defaults: attempt workspaces under <home>/ws/<slug> (created
-// on demand by the worker), the operator's SUMMA42_MODEL_USER when set and
-// otherwise the unprivileged nobody producer user, and the worker's
-// default model (codex exec). --allow-manifest-less is the explicit
-// opt-in: runWorker still refuses a manifest-less Project on a bare
-// --project-id. No intake or pipeline argv exists for such a Project —
-// both need a manifest — so the caller passes nil for those stages and
-// runProjectOncePass runs the worker alone. A Project that later gets a
-// manifest applied joins the full passes automatically.
-func manifestlessWorkerArgs(home string, proj project.Project) []string {
+// on demand by the worker), the operator's SUMMA42_MODEL_USER, and the
+// worker's default model (codex exec). The model user is never invented
+// (thread 21): with SUMMA42_MODEL_USER unset it returns
+// errNoCollectiveModelUser and the coordinator skips the pass, as
+// run-worker itself refuses to start without a model user. The opt-in to
+// run a manifest-less Project is not in this argv: the coordinator sets it
+// on the pass context (withManifestlessOptIn, thread 23), and runWorker
+// refuses a manifest-less Project on any CLI --project-id. No intake or
+// pipeline argv exists for such a Project — both need a manifest — so the
+// caller passes nil for those stages and runProjectOncePass runs the
+// worker alone. A Project that later gets a manifest applied joins the
+// full passes automatically.
+func manifestlessWorkerArgs(home string, proj project.Project) ([]string, error) {
 	user := strings.TrimSpace(os.Getenv("SUMMA42_MODEL_USER"))
 	if user == "" {
-		user = "nobody"
+		return nil, errNoCollectiveModelUser
 	}
 	return []string{
 		"--once",
 		"--workspace-root=" + filepath.Join(home, "ws", proj.Slug),
 		"--model-user=" + user,
 		"--project-id=" + string(proj.ID),
-		"--allow-manifest-less",
-	}
+	}, nil
 }
 
 // multiProjectCoordinator serves every ACTIVE Project in fair round-robin
 // order so one busy or failing Project cannot starve peers. Projects with
 // an applied manifest get a full pass (intake, pipeline, worker);
 // manifest-less ACTIVE ones get a worker-only pass (thread 15).
+//
+// With pinned set, the coordinator is single-project serve's collective
+// loop (thread 22): the pinned Project is served by serve's own loops, so
+// the coordinator runs no manifest Project's pass at all — only the
+// manifest-less worker-only passes — and counts the pinned Project as
+// served, so the orphan sweep recovers every other Project's expired
+// leases but never the pinned one's.
 type multiProjectCoordinator struct {
 	home        string
 	cfg         localconfig.Config
@@ -412,9 +453,14 @@ type multiProjectCoordinator struct {
 	passTimeout time.Duration
 	log         io.Writer
 	runner      projectStepRunner
+	pinned      domain.ID
 
 	mu       sync.Mutex
 	lastSlug string
+	// skipLogged holds the slugs whose manifest-less pass was already
+	// reported as skipped for want of a model user, so a 30s round does
+	// not repeat the same line forever.
+	skipLogged map[string]bool
 }
 
 func (c *multiProjectCoordinator) run(ctx context.Context) error {
@@ -440,10 +486,22 @@ func (c *multiProjectCoordinator) run(ctx context.Context) error {
 }
 
 func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
-	reapOrphanSandboxesBestEffort(ctx)
+	if c.pinned == "" {
+		// Single-project serve reaps once at startup; its worker loop
+		// runs concurrently with this one, so the collective loop
+		// leaves sandbox reaping alone.
+		reapOrphanSandboxesBestEffort(ctx)
+	}
 	runnable, manifestless, err := c.listServableProjects(ctx)
 	if err != nil {
 		return err
+	}
+	if c.pinned != "" {
+		// The pinned Project is served by serve's own loops; no other
+		// manifest Project runs here (F05: its work needs its own
+		// verified manifest pass).
+		runnable = nil
+		manifestless = slices.DeleteFunc(manifestless, func(p project.Project) bool { return p.ID == c.pinned })
 	}
 	c.mu.Lock()
 	last := c.lastSlug
@@ -465,7 +523,10 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 	// served is the set of Projects this round actually ran a pass
 	// for. A Project whose manifest verification failed is not in it:
 	// the orphan sweep below recovers its expired leases (thread 16).
-	served := make([]domain.ID, 0, len(ordered))
+	served := make([]domain.ID, 0, len(ordered)+1)
+	if c.pinned != "" {
+		served = append(served, c.pinned)
+	}
 	for _, proj := range ordered {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -476,6 +537,7 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 
 		var intake, pipeline, worker []string
 		var passErr error
+		passParent := ctx
 		if strings.TrimSpace(proj.ManifestSHA256) != "" {
 			var verifiedID domain.ID
 			intake, pipeline, worker, verifiedID, passErr = manifestArgsForProject(ctx, c.home, c.cfg, proj.Slug, true)
@@ -498,10 +560,19 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 		} else {
 			// No manifest, so no intake or pipeline: a worker-only
 			// pass under the collective defaults.
-			worker = manifestlessWorkerArgs(c.home, proj)
+			worker, passErr = manifestlessWorkerArgs(c.home, proj)
+			if passErr != nil {
+				// Not served: the orphan sweep below recovers its
+				// expired leases instead.
+				c.logSkipOnce(proj.Slug, passErr)
+				continue
+			}
+			// The coordinator's explicit, non-CLI opt-in to run a
+			// manifest-less Project (thread 23).
+			passParent = withManifestlessOptIn(ctx)
 			served = append(served, proj.ID)
 		}
-		passCtx, cancel := context.WithTimeout(ctx, timeout)
+		passCtx, cancel := context.WithTimeout(passParent, timeout)
 		passErr = stepRunner(passCtx, proj.Slug, intake, pipeline, worker)
 		cancel()
 		if passErr != nil && ctx.Err() == nil && c.log != nil {
@@ -522,13 +593,27 @@ func (c *multiProjectCoordinator) runRound(ctx context.Context) error {
 	return nil
 }
 
+// logSkipOnce reports a skipped manifest-less pass once per slug.
+func (c *multiProjectCoordinator) logSkipOnce(slug string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.skipLogged[slug] || c.log == nil {
+		return
+	}
+	if c.skipLogged == nil {
+		c.skipLogged = map[string]bool{}
+	}
+	c.skipLogged[slug] = true
+	fmt.Fprintf(c.log, "serve: skip project %s: %v\n", slug, err)
+}
+
 // recoverOrphanLeases expires the stale leases of Projects no pass served
 // this round: manifest verification failed, or the task's project_id names
 // a Project row that no longer exists (thread 16). It never touches a
 // served Project's leases — those belong to that Project's own pass —
 // nor project-less work, which every pass already recovers. Single-project
-// serve has no coordinator round, so it has no sweep: its leases wait for
-// multi-project serve.
+// serve runs the same sweep from its collective loop, with its own Project
+// counted as served (thread 22).
 func (c *multiProjectCoordinator) recoverOrphanLeases(ctx context.Context, served []domain.ID) (int, error) {
 	store, err := state.Open(ctx, c.cfg.DatabasePath)
 	if err != nil {

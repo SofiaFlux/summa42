@@ -26,18 +26,19 @@ func TestParseWorkerFlagsDefaults(t *testing.T) {
 	}
 }
 
-// Opus re-review of #204 (F05), thread 15: the coordinator's worker-only
-// pass for a manifest-less Project must be able to say so explicitly.
-// Plain --project-id of a manifest-less Project still fails (pinned by
-// TestRunWorkerProjectIDRequiresAppliedManifest), so the opt-in is a
-// separate flag the coordinator sets, not a relaxation of the default.
-func TestParseWorkerFlagsAcceptsAllowManifestless(t *testing.T) {
-	wf, err := parseWorkerFlagsCtx(context.Background(), []string{"--workspace-root=/tmp/ws", "--project-id=project_default", "--allow-manifest-less"})
-	if err != nil {
-		t.Fatal(err)
+// Opus re-review of #204 (F05), thread 23: running a manifest-less
+// Project must not be reachable from the CLI. The coordinator opts in on
+// the pass context (withManifestlessOptIn); run-worker has no flag for it.
+func TestParseWorkerFlagsHasNoManifestlessFlag(t *testing.T) {
+	_, err := parseWorkerFlagsCtx(context.Background(), []string{"--workspace-root=/tmp/ws", "--project-id=project_default", "--allow-manifest-less"})
+	if err == nil || !strings.Contains(err.Error(), "allow-manifest-less") {
+		t.Fatalf("parseWorkerFlagsCtx(--allow-manifest-less) err = %v, want an unknown-flag error", err)
 	}
-	if !wf.allowManifestless {
-		t.Fatal("allowManifestless = false, want true")
+	if manifestlessOptIn(context.Background()) {
+		t.Fatal("a plain context carries the manifest-less opt-in")
+	}
+	if !manifestlessOptIn(withManifestlessOptIn(context.Background())) {
+		t.Fatal("withManifestlessOptIn did not set the opt-in")
 	}
 }
 
