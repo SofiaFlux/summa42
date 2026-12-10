@@ -1072,6 +1072,8 @@ func TestSubTaskInOwnerScope(t *testing.T) {
 	plan := Plan{Source: &PlanSource{AllowedPaths: []string{"README.md"}}}
 	nonGreen := NewImplementer(nil, nil, nil, nil, nil).WithAgentic(AgenticConfig{AllowedPrefixes: []string{"internal/"}})
 	green := NewImplementer(nil, nil, nil, nil, nil).WithAgentic(AgenticConfig{Greenfield: true})
+	noAgentic := NewImplementer(nil, nil, nil, nil, nil)
+	var nilImpl *Implementer
 	cases := []struct {
 		name string
 		impl *Implementer
@@ -1086,10 +1088,303 @@ func TestSubTaskInOwnerScope(t *testing.T) {
 		{"owner path", nonGreen, PlanSubTask{AllowedPaths: []string{"README.md"}}, true},
 		{"path outside owner scope", nonGreen, PlanSubTask{AllowedPaths: []string{"pkg/a.go"}}, false},
 		{"greenfield prefix", green, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, true},
+		// Thread 12: with no agentic config the guard must not approve a
+		// sub_task just because there is nothing to check it against.
+		// pathInOwnerScope returns false for the same input, so the guard
+		// agreeing would reopen the gap it was meant to close.
+		{"nil agentic with prefixes", noAgentic, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, false},
+		{"nil agentic without scope", noAgentic, PlanSubTask{}, true},
+		{"nil implementer with prefixes", nilImpl, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, false},
+		{"nil implementer without scope", nilImpl, PlanSubTask{}, true},
 	}
 	for _, tc := range cases {
 		if got := tc.impl.subTaskInOwnerScope(plan, tc.st); got != tc.want {
 			t.Errorf("%s: subTaskInOwnerScope = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// ownerPrefixesImplementer returns the fan-out implementer with a
+// non-greenfield owner scope limited to cmd/, the shape Opus's thread 9
+// scenario uses: owner prefixes ["cmd/"], sub_task prefixes ["internal/"].
+func (s *fanoutStage) ownerPrefixesImplementer(t *testing.T) *Implementer {
+	t.Helper()
+	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
+	impl.agentic.Greenfield = false
+	impl.agentic.AllowedPrefixes = []string{"cmd/"}
+	return impl
+}
+
+// storePreF49ImplementationRecord stores a fabricated pre-F49 implementation
+// record for the parent attempt: its ChangedPaths are covered only by the
+// sub_task prefix, not by the owner scope. The record binds to the stored
+// plan, the attempt and its fence exactly like a real fan-out record, so
+// replay/resumeStaged accept it on every field except the scope check under
+// test. workspace is the staged checkout the record cites; replay ignores
+// it, resumeStaged verifies the candidate against it.
+func (s *fanoutStage) storePreF49ImplementationRecord(t *testing.T, attempt domain.Attempt, workspace string, candidate repoworkspace.Candidate) domain.ID {
+	t.Helper()
+	task, err := s.f.execSvc.Task(s.f.ctx, s.parentTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := ImplementationRecord{
+		Schema: ImplementationVersion, CaseID: s.c.ID, WorkID: s.c.CurrentWorkID,
+		PlanEvidenceID: s.planObj, ContextEvidenceID: s.srcObj, ReviewEvidenceID: s.revObj,
+		TaskID: s.parentTask.ID, AttemptID: attempt.ID, Fence: task.CurrentFence,
+		BaseSHA: s.cfg.Source.Commit, SourceStateHash: s.sourceState, Workspace: workspace,
+		Commands:  []repoworkspace.CommandResult{{Argv: []string{"true"}, ExitCode: 0, Passed: true}},
+		AllPassed: true,
+	}
+	record.Candidate = candidate
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := s.f.evidenceStore.Put(s.f.ctx, bytes.NewReader(raw), evidence.Metadata{MediaType: "application/json", Kind: KindImplementation, Subject: string(attempt.ID)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return object.ID
+}
+
+// stagedWorkspace clones the fixture source repo and commits internal/x.go
+// on top of the base commit, returning the workspace dir and the candidate
+// repoworkspace.inspectCandidate computes for it, so a staged record citing
+// this workspace passes VerifyCandidate.
+func stagedWorkspace(t *testing.T, sourceRepo, baseSHA string) (string, repoworkspace.Candidate) {
+	t.Helper()
+	ws := filepath.Join(t.TempDir(), "staged-ws")
+	env := append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s %v", args, out, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("", "clone", "-q", sourceRepo, ws)
+	run(ws, "config", "user.name", "Owner")
+	run(ws, "config", "user.email", "owner@example.invalid")
+	if err := os.MkdirAll(filepath.Join(ws, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "internal", "x.go"), []byte("package internal\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(ws, "add", "internal/x.go")
+	run(ws, "commit", "-qm", "pre-F49 fan-out change")
+	head := run(ws, "rev-parse", "HEAD")
+	tree := run(ws, "rev-parse", "HEAD^{tree}")
+	// Diff hash exactly as inspectCandidate computes it.
+	cmd := exec.Command("git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--full-index", baseSHA, head, "--")
+	cmd.Dir = ws
+	cmd.Env = env
+	diffOut, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git diff for candidate hash: %v", err)
+	}
+	sum := sha256.Sum256(diffOut)
+	return ws, repoworkspace.Candidate{
+		BaseSHA: baseSHA, CandidateSHA: head, TreeSHA: tree,
+		DiffHash: hex.EncodeToString(sum[:]), ChangedPaths: []string{"internal/x.go"},
+	}
+}
+
+// registerNewerRevision registers a newer revision of the same issue, so the
+// fixture case's stored plan is superseded: any Assess with
+// RequireLatestRevision on it must fail.
+func (f *fanoutFixture) registerNewerRevision(t *testing.T) {
+	t.Helper()
+	newerRevision := "2026-09-28T11:00:00Z"
+	_, issue, err := ghissue.ParseObjectID(fanoutIssue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := Snapshot{Repo: "o/r", Issue: issue, Title: "Crash on save", Body: "it crashes",
+		Author: "maintainer", Labels: []string{"bug"}, Triage: "bug", UpdatedAt: newerRevision}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotObject, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{MediaType: "application/json", Kind: ghissue.SnapshotKind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.cases.Ensure(f.ctx, workflowcase.Observation{
+		MissionID: f.missionID, Source: SourceGitHub, ObjectID: fanoutIssue,
+		RevisionID: newerRevision, EvidenceID: string(snapshotObject.ID),
+		FirstWork: workflow.WorkProposal{
+			Kind:                 TaskClass,
+			RequiredCapabilities: []string{RequiredCapability},
+			AuthorityCeiling:     []string{RequiredCapability},
+			ProposedActions:      []string{"github.issue.read"},
+		},
+		Grant:           workflow.Grant{Capabilities: []string{RequiredCapability}, Actions: []string{"github.issue.read"}},
+		MaxSteps:        3,
+		RemainingBudget: 10,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestPrepareReplaysFinishedSubTasksImplementationOutsideOwnerScope is the
+// thread 9 scenario: owner prefixes ["cmd/"], a pre-F49 plan with a
+// sub_task allowed_prefixes ["internal/"], fan-out finished with
+// ChangedPaths ["internal/x.go"] (task Succeeded). Replay must re-read the
+// stored record instead of failing every tick with "record exceeds owner
+// scope".
+func TestPrepareReplaysFinishedSubTasksImplementationOutsideOwnerScope(t *testing.T) {
+	subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
+	s := readyFanOutStage(t, subTasks, `true`)
+	impl := s.ownerPrefixesImplementer(t)
+	attempt := s.startParentAttempt(t)
+	recordID := s.storePreF49ImplementationRecord(t, attempt, "", repoworkspace.Candidate{
+		BaseSHA: s.cfg.Source.Commit, CandidateSHA: s.cfg.Source.Commit, TreeSHA: s.cfg.Source.Commit,
+		DiffHash: strings.Repeat("b", 64), ChangedPaths: []string{"internal/x.go"},
+	})
+	if _, err := s.f.verifSvc.CompleteAttempt(s.f.ctx, attempt.ID, verification.CompletionManifest{EvidenceIDs: []domain.ID{recordID}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.f.verifSvc.AcceptTask(s.f.ctx, s.parentTask.ID, verification.AcceptanceRequest{
+		VerifierID: domain.ID("box-implementation-verifier"), VerifierType: "BOX",
+		CriteriaMet: true, EvidenceIDs: []domain.ID{recordID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+	if err != nil {
+		t.Fatalf("Prepare must replay a finished pre-F49 fan-out instead of failing it: %v", err)
+	}
+	if !res.Reused || res.Record == nil || len(res.Record.ChangedPaths) != 1 || res.Record.ChangedPaths[0] != "internal/x.go" {
+		t.Fatalf("Prepare must reuse the stored record with its sub_task-scope path, got %+v", res)
+	}
+}
+
+// TestPrepareResumesInflightSubTasksAttemptBeforeHolding is the thread 10
+// scenario with a staged record: the pre-F49 fan-out emitted its record
+// and crashed before CompleteAttempt, so the task is still Executing with a
+// CurrentAttemptID. Prepare must resume the staged record instead of
+// holding the case and orphaning the attempt.
+func TestPrepareResumesInflightSubTasksAttemptBeforeHolding(t *testing.T) {
+	subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
+	s := readyFanOutStage(t, subTasks, `true`)
+	impl := s.ownerPrefixesImplementer(t)
+	attempt := s.startParentAttempt(t)
+	ws, candidate := stagedWorkspace(t, s.sourceRepo, s.cfg.Source.Commit)
+	s.storePreF49ImplementationRecord(t, attempt, ws, candidate)
+	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+	if err != nil {
+		t.Fatalf("Prepare must resume the staged pre-F49 record instead of failing it: %v", err)
+	}
+	if !res.Reused || res.Record == nil || len(res.Record.ChangedPaths) != 1 || res.Record.ChangedPaths[0] != "internal/x.go" {
+		t.Fatalf("Prepare must resume the staged record with its sub_task-scope path, got %+v", res)
+	}
+	att, err := s.f.execSvc.Attempt(s.f.ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if att.State != domain.AttemptCompleted {
+		t.Fatalf("resumed attempt must be COMPLETED, got %s", att.State)
+	}
+	task, err := s.f.execSvc.Task(s.f.ctx, s.parentTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.State != domain.TaskAwaitingVerification {
+		t.Fatalf("resumed task must be AWAITING_VERIFICATION, got %s", task.State)
+	}
+	c, err := s.f.cases.Get(s.f.ctx, s.c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.State == workflowcase.Blocked {
+		t.Fatal("resumed case must not be held")
+	}
+}
+
+// TestPrepareFailsOrphanedInflightSubTasksAttemptBeforeHolding is the thread
+// 10 scenario with no staged record: the pre-F49 fan-out crashed before
+// emitting any record, so resumeStaged finds nothing. Prepare must fail the
+// orphaned attempt before holding the case, so the task and attempt do not
+// stay Executing forever.
+func TestPrepareFailsOrphanedInflightSubTasksAttemptBeforeHolding(t *testing.T) {
+	subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
+	s := readyFanOutStage(t, subTasks, `true`)
+	impl := newFanoutImplementer(t, s.f)
+	attempt := s.startParentAttempt(t)
+	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+	if err != nil {
+		t.Fatalf("Prepare must hold the orphaned in-flight case without an error, got: %v", err)
+	}
+	if !res.Held {
+		t.Fatalf("orphaned in-flight sub_tasks case must be held, got %+v", res)
+	}
+	att, err := s.f.execSvc.Attempt(s.f.ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if att.State != domain.AttemptFailed {
+		t.Fatalf("orphaned attempt must be failed before the hold, got %s", att.State)
+	}
+	task, err := s.f.execSvc.Task(s.f.ctx, s.parentTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.State == domain.TaskExecuting {
+		t.Fatalf("orphaned task must not stay EXECUTING after the hold, got %s", task.State)
+	}
+	held, err := s.f.cases.Get(s.f.ctx, s.c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held.State != workflowcase.Blocked {
+		t.Fatalf("orphaned in-flight case must be BLOCKED, got %s", held.State)
+	}
+}
+
+// TestHoldSubTasksPlanOnSupersededRevision is the thread 11 scenario at
+// the site Opus flagged: the issue already has a newer revision, so Assess
+// with RequireLatestRevision would fail. The hold must still land — like
+// the plan-review hold, it carries no revision requirement — and must not
+// be reported as a policy refusal.
+//
+// Note: this tests the hold itself, not Prepare end to end. Prepare on a
+// superseded case still fails earlier, in loadInput/loadPlan with
+// "newer issue revision exists", for every plan (not only sub_tasks ones);
+// that pre-existing path is out of scope here, and the driver supersedes
+// such cases on its own tick.
+func TestHoldSubTasksPlanOnSupersededRevision(t *testing.T) {
+	subTasks := []PlanSubTask{{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}}}
+	s := readyFanOutStage(t, subTasks, `true`)
+	s.f.registerNewerRevision(t)
+	impl := newFanoutImplementer(t, s.f)
+	held, err := impl.holdSubTasksPlan(s.f.ctx, s.c, s.planObj)
+	if err != nil {
+		t.Fatalf("hold must land even on a superseded revision, got: %v", err)
+	}
+	if errors.Is(err, ErrSubTasksRefused) {
+		t.Fatal("a stale-revision hold must not be labelled a policy refusal")
+	}
+	if !held {
+		t.Fatal("superseded-revision sub_tasks case must be held")
+	}
+	heldCase, err := s.f.cases.Get(s.f.ctx, s.c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if heldCase.State != workflowcase.Blocked {
+		t.Fatalf("superseded-revision sub_tasks case must be BLOCKED, got %s", heldCase.State)
+	}
+	records, err := s.f.cases.ListAssessments(s.f.ctx, s.c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) == 0 || !strings.Contains(records[len(records)-1].RequestJSON, SubTasksRefusedImplementationReason) {
+		t.Fatalf("hold must record %q", SubTasksRefusedImplementationReason)
 	}
 }

@@ -245,7 +245,19 @@ func (i *Implementer) subTaskInOwnerScope(plan Plan, st PlanSubTask) bool {
 			return false
 		}
 	}
-	if len(st.AllowedPrefixes) == 0 || i == nil || i.agentic == nil || i.agentic.Greenfield {
+	if len(st.AllowedPrefixes) == 0 {
+		// No prefixes of its own: the sub_task inherits the owner scope
+		// (its paths were already checked above).
+		return true
+	}
+	if i == nil || i.agentic == nil {
+		// Without an owner scope to check against, a sub_task carrying
+		// prefixes cannot be shown inside it. Approving it here would
+		// reopen the guard/replay gap this check exists to close:
+		// pathInOwnerScope returns false for the same input.
+		return false
+	}
+	if i.agentic.Greenfield {
 		// Greenfield owner scope is every non-protected path; the merged
 		// record is still checked path by path in validateImplementationRecord.
 		return true

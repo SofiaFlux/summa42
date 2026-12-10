@@ -200,7 +200,10 @@ func textLength(value string, min, max int) error {
 //     (SubTasksRefusedPlanReviewReason) before any model call;
 //   - implementation.go Prepare: a stored plan with sub_tasks is held
 //     (SubTasksRefusedImplementationReason) before MaterializeTask, unless
-//     its implementation task already finished;
+//     its implementation task already finished (then replay re-reads the
+//     record with the pre-F49 legacy scope) or is still Executing with a
+//     current attempt (then resumeStaged is tried first, and the orphaned
+//     attempt is failed before the hold);
 //   - agentic_fanout.go runFanOutAttempt: a sub_task whose scope is not
 //     inside the owner scope is refused before any child task starts.
 //

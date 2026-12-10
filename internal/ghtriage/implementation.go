@@ -242,6 +242,17 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 		if err != nil || found {
 			return recovered, err
 		}
+		if len(input.Plan.SubTasks) > 0 {
+			// F49 (thread 10): pre-F49 in-flight work that left no staged
+			// record cannot be resumed. Fail the orphaned attempt first,
+			// so the task and attempt do not stay Executing forever, and
+			// only then hold the case until F02.
+			if err := i.exec.FailAttempt(ctx, task.CurrentAttemptID, domain.FailureExecution, subTasksHeldInflightFailure, nil); err != nil {
+				return ImplementationResult{}, err
+			}
+			held, err := i.holdSubTasksPlan(ctx, c, planID)
+			return ImplementationResult{Held: held, EvidenceID: planID}, err
+		}
 	}
 	if task.State == domain.TaskExecuting {
 		return ImplementationResult{Busy: true}, nil
@@ -392,8 +403,15 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 // carrying sub_tasks (see ErrSubTasksRefused). It runs before
 // MaterializeTask, so no task, attempt or sandbox is started. A pre-F49
 // implementation task that already finished is not held: replay only
-// re-reads its record, and code review and publication handle it. Anything
+// re-reads its record, and code review and publication handle it. A pre-F49
+// task still Executing with a current attempt is not held either: the
+// normal flow first tries resumeStaged for the staged record, and only
+// fails the orphaned attempt and holds when nothing was staged. Anything
 // else holds the case with one assessment instead of failing every tick.
+//
+// The hold carries no RequireLatestRevision requirement, like the
+// plan-review hold: a superseded revision must still be held (and later
+// superseded) rather than failing every tick as a policy refusal.
 func (i *Implementer) holdSubTasksPlan(ctx context.Context, c workflowcase.Case, planID domain.ID) (bool, error) {
 	task, found, err := i.exec.FindByIdempotencyKey(ctx, string(c.CurrentWorkID))
 	if err != nil {
@@ -402,11 +420,17 @@ func (i *Implementer) holdSubTasksPlan(ctx context.Context, c workflowcase.Case,
 	if found && (task.State == domain.TaskAwaitingVerification || task.State == domain.TaskSucceeded) {
 		return false, nil
 	}
+	if found && task.State == domain.TaskExecuting && task.CurrentAttemptID != "" {
+		// In-flight pre-F49 work: let prepare() try resumeStaged for the
+		// staged record first. Holding here would orphan the task and its
+		// attempt in Executing forever; prepare() fails the attempt and
+		// holds only when resumeStaged finds nothing to resume.
+		return false, nil
+	}
 	if _, err := i.cases.Assess(ctx, workflowcase.AssessmentRequest{
-		CaseID:                c.ID,
-		WorkID:                c.CurrentWorkID,
-		RemainingBudget:       c.RemainingBudget,
-		RequireLatestRevision: true,
+		CaseID:          c.ID,
+		WorkID:          c.CurrentWorkID,
+		RemainingBudget: c.RemainingBudget,
 		Assessment: workflow.Assessment{
 			Verdict:     workflow.Unknown,
 			Reason:      SubTasksRefusedImplementationReason,
@@ -417,6 +441,11 @@ func (i *Implementer) holdSubTasksPlan(ctx context.Context, c workflowcase.Case,
 	}
 	return true, nil
 }
+
+// subTasksHeldInflightFailure is the FailAttempt signature recorded when a
+// pre-F49 in-flight sub_tasks attempt left no staged record to resume, so
+// the case can be held without leaving the attempt Executing forever.
+const subTasksHeldInflightFailure = "sub-tasks-held-pre-f49-inflight"
 
 func (i *Implementer) replay(ctx context.Context, task domain.Task, expected ImplementationRecord, plan Plan) (ImplementationResult, error) {
 	ids, err := i.verify.CompletionEvidence(ctx, task.ID, task.CurrentAttemptID)
@@ -430,7 +459,40 @@ func (i *Implementer) replay(ctx context.Context, task domain.Task, expected Imp
 	if err != nil {
 		return ImplementationResult{}, err
 	}
-	return validateImplementationRecord(object, raw, task, expected, plan, i.pathInOwnerScope)
+	return validateImplementationRecord(object, raw, task, expected, plan, i.pathInLegacyOwnerScope)
+}
+
+// pathInLegacyOwnerScope is the pre-F49 scope check used only when
+// re-reading a stored implementation record in replay/resumeStaged: like
+// pathInOwnerScope, but it also honours the sub_task AllowedPaths and
+// AllowedPrefixes the plan itself carries.
+//
+// A record that reaches replay/resumeStaged for a sub_tasks plan can only
+// have been written by work that ran before F49: Prepare holds a stored
+// sub_tasks plan before MaterializeTask and StartAttempt, so no new task,
+// attempt or staged record can exist for one. Re-reading such a record
+// with the scope its own plan granted at the time does not widen scope for
+// new work — the record binding checks still pin it to the exact task,
+// attempt, fence, plan and validation commands that ran — it only keeps
+// already finished (or staged) pre-F49 work reviewable and publishable
+// instead of failing every tick with "record exceeds owner scope". F02
+// removes this legacy check together with the hold.
+func (i *Implementer) pathInLegacyOwnerScope(plan Plan, p string) bool {
+	if i.pathInOwnerScope(plan, p) {
+		return true
+	}
+	for _, st := range plan.SubTasks {
+		if contains(st.AllowedPaths, p) {
+			return true
+		}
+		for _, pref := range st.AllowedPrefixes {
+			clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
+			if clean != "" && (p == clean || strings.HasPrefix(p, clean+"/")) {
+				return true
+			}
+		}
+	}
+	return false
 }
 func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
 	if contains(plan.Source.AllowedPaths, p) {
@@ -503,7 +565,7 @@ func (i *Implementer) resumeStaged(ctx context.Context, task domain.Task, expect
 	if err != nil || !found {
 		return ImplementationResult{}, found, err
 	}
-	result, err := validateImplementationRecord(object, raw, task, expected, plan, i.pathInOwnerScope)
+	result, err := validateImplementationRecord(object, raw, task, expected, plan, i.pathInLegacyOwnerScope)
 	if err != nil {
 		return ImplementationResult{}, true, err
 	}
