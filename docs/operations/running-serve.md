@@ -136,6 +136,17 @@ journalctl -u summa42-serve -f
 | `SUMMA42_CONTEXT_MAX_BYTES` | Planner context limit; keep `80000` for `agy` |
 | `SUMMA42_MAX_REPAIRS`, `SUMMA42_MAX_STEPS` | Optional. Repairs per case after `REVISE` (default 2) and steps per case (default 12; a case without repairs takes about five) |
 
+`SUMMA42_MODEL_USER` is required. Without it, `serve` refuses to start
+while any ACTIVE Project has no applied manifest, the seeded `default`
+Project included: such a Project gets no worker pass, so its Control API and
+feedback tasks would never run.
+
+`serve --project <slug>` serves only that Project and the Projects without a
+manifest. Other ACTIVE Projects with a manifest are not run: their tasks wait,
+and their past-deadline tasks are not expired, until a `serve` that covers them
+runs. Only their expired leases are released. `serve` logs once per such
+Project that it does not serve it.
+
 The service runs `summa42-box serve` with three supervised loops: the control
 daemon, intake and the pipeline. A loop that stops is restarted by `serve`;
 `serve` itself is restarted by systemd. A second `serve` on the same

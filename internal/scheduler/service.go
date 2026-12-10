@@ -51,6 +51,15 @@ type Service struct {
 
 	mu          sync.Mutex
 	lastProject domain.ID
+	// projectFilter restricts Next to tasks whose resolved Project is this
+	// id, plus project-less collective work (no resolvable Project), which
+	// belongs to no Project and would otherwise never be picked up once
+	// every serve mode scopes its worker (F05). Empty means no
+	// restriction. A project pass (run-worker --project) sets it so one
+	// Project's pass can never lease another Project's task; the filter
+	// is per-Service, and a worker Box builds one Service per process, so
+	// a pass cannot leak its scope into another pass.
+	projectFilter domain.ID
 }
 
 func New(store *state.Store, clk clock.Clock, purposes *purpose.Service, executionSvc *execution.Service, resourceSvc *resources.Service, leaseDuration time.Duration, preferences ...ExecutorPreference) *Service {
@@ -60,11 +69,47 @@ func New(store *state.Store, clk clock.Clock, purposes *purpose.Service, executi
 	}
 }
 
+// SetProjectFilter restricts Next to tasks whose resolved Project is id,
+// plus project-less collective work (see loadEligibleTasks). An empty id
+// clears the filter. The caller must have resolved id to a real Project
+// first (run-worker does); a non-ACTIVE Project's tasks are held by
+// loadEligibleTasks' p.state = 'ACTIVE' clause, so the filter is safe to
+// keep set for a PAUSED Project while project-less work still runs. An
+// unknown id matches no Project's tasks, so the worker never runs another
+// Project's work.
+func (s *Service) SetProjectFilter(id domain.ID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.projectFilter = id
+}
+
+// RoundRobinCursor returns the Project the round-robin picked last ("" before
+// the first pick). With SetRoundRobinCursor it lets a caller that builds a
+// fresh Service per pass — every scoped run-worker --once pass does — carry
+// the cursor from one pass to the next, so the scoped pass alternates
+// between its Project's work and project-less work instead of restarting
+// from "" and always picking the Project (F05 review, threads 10 and 26).
+func (s *Service) RoundRobinCursor() domain.ID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastProject
+}
+
+// SetRoundRobinCursor restores a cursor saved by RoundRobinCursor.
+func (s *Service) SetRoundRobinCursor(id domain.ID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.lastProject = id
+}
+
 func (s *Service) Next(ctx context.Context, capacity CapacitySnapshot) (*TaskCandidate, error) {
 	if err := s.configured(); err != nil {
 		return nil, err
 	}
-	tasks, err := s.loadEligibleTasks(ctx)
+	s.mu.Lock()
+	filter := s.projectFilter
+	s.mu.Unlock()
+	tasks, err := s.loadEligibleTasks(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -137,6 +182,12 @@ func (s *Service) selectRoundRobinCandidate(candidates []TaskCandidate) TaskCand
 		s.mu.Unlock()
 		return candidates[0]
 	}
+	// A scoped --once pass builds a fresh Service, whose cursor would
+	// start empty and always pick the Project over project-less work
+	// (F05 review, threads 10 and 26). run-worker therefore carries the
+	// cursor across passes (RoundRobinCursor / SetRoundRobinCursor), so
+	// successive passes of one scope alternate between the Project's
+	// work and project-less work, as a long-running worker's ticks do.
 	sort.Slice(projects, func(i, j int) bool { return projects[i] < projects[j] })
 
 	s.mu.Lock()
@@ -207,8 +258,8 @@ func (s *Service) Lease(ctx context.Context, taskID domain.ID, executorKind stri
 	return s.execution.StartAttempt(ctx, taskID, executorKind, s.leaseDuration)
 }
 
-func (s *Service) loadEligibleTasks(ctx context.Context) ([]domain.Task, error) {
-	rows, err := s.store.DB().QueryContext(ctx, `
+func (s *Service) loadEligibleTasks(ctx context.Context, projectID domain.ID) ([]domain.Task, error) {
+	query := `
 		SELECT t.task_id, COALESCE(t.parent_task_id, ''),
 		       COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), ''),
 		       t.purpose_kind, t.purpose_id, t.task_class,
@@ -220,7 +271,30 @@ func (s *Service) loadEligibleTasks(ctx context.Context) ([]domain.Task, error) 
 		LEFT JOIN resource_envelopes e ON e.envelope_id = t.resource_envelope_id
 		LEFT JOIN projects p ON p.project_id = COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''))
 		WHERE t.state = ?
-		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '' OR p.state = 'ACTIVE')`, domain.TaskEligible)
+		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '' OR p.state = 'ACTIVE')`
+	args := []any{domain.TaskEligible}
+	if strings.TrimSpace(string(projectID)) != "" {
+		// A project pass runs that Project's tasks plus project-less
+		// collective work. The resolved id is the task's own project,
+		// falling back to its envelope's project; a task with no
+		// resolvable Project ('') belongs to no Project, so admitting it
+		// cannot violate another Project's isolation — and no other pass
+		// would ever pick it up once every serve mode scopes its worker,
+		// so without this it would stay ELIGIBLE forever (feedback emits,
+		// control-API tasks). Other Projects' tasks still never match.
+		// Note: the filter is set to a resolved Project that need not be
+		// ACTIVE: run-worker keeps it for a PAUSED Project, and
+		// --project-id also passes it for an ARCHIVED one. The
+		// p.state = 'ACTIVE' clause above holds such a Project's tasks,
+		// so only project-less work runs in that pass. A filter naming
+		// an unknown Project still admits project-less work; it matches
+		// no Project's tasks.
+		query += `
+		  AND (COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = ?
+		    OR COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') = '')`
+		args = append(args, projectID)
+	}
+	rows, err := s.store.DB().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

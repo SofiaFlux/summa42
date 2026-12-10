@@ -39,6 +39,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/modelrun"
 	"github.com/SofiaFlux/summa42/internal/operations"
 	"github.com/SofiaFlux/summa42/internal/policy"
+	"github.com/SofiaFlux/summa42/internal/project"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 	"github.com/SofiaFlux/summa42/internal/scheduler"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
@@ -646,6 +647,66 @@ type workerFlags struct {
 	heartbeatInterval time.Duration
 	maxWallTime       time.Duration
 	modelConfig       climodel.Config
+	// projectSlug is the raw --project value whose signed manifest the argv
+	// was expanded from, if any (a slug or, since thread 9, an id).
+	// projectID is the verified id of that Project, carried out of the
+	// manifest expansion as --project-id, or the --project-id passed by
+	// multi-project serve. runWorker resolves projectID to a Project and
+	// scopes the scheduler to it (F05); there is no second lookup by
+	// slug, which could resolve the raw value to a different Project
+	// than the manifest was verified for. Running a manifest-less
+	// Project is not a flag: only the coordinator can opt in, through
+	// withManifestlessOptIn on the pass context (thread 23).
+	projectSlug string
+	projectID   domain.ID
+}
+
+// manifestlessOptInKey marks a context whose run-worker pass may run a
+// Project with no applied manifest (thread 15). It is deliberately not a
+// CLI flag (thread 23): an operator's run-worker --project-id of a
+// manifest-less Project always fails closed, and only the serve
+// coordinator — which lists the Project from the store itself — can set
+// it, for its worker-only pass under the collective defaults.
+type manifestlessOptInKey struct{}
+
+// withManifestlessOptIn returns ctx with the manifest-less opt-in set.
+func withManifestlessOptIn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, manifestlessOptInKey{}, true)
+}
+
+// manifestlessOptIn reports whether ctx carries the coordinator's opt-in.
+func manifestlessOptIn(ctx context.Context) bool {
+	v, _ := ctx.Value(manifestlessOptInKey{}).(bool)
+	return v
+}
+
+// scopedCursors keeps each scope's round-robin cursor across run-worker
+// --once passes in this process (thread 26). Serve's coordinator runs every
+// pass in-process with a fresh scheduler, whose cursor would start empty
+// and always favour the Project's own task over project-less work, so
+// project-less work (feedback emits, control-API tasks) could wait
+// indefinitely behind a busy Project. Keyed by the state database and the
+// scope's Project id, so two Collectives in one process never share one.
+type scopedCursorKey struct {
+	statePath string
+	scope     domain.ID
+}
+
+var scopedCursors = struct {
+	sync.Mutex
+	m map[scopedCursorKey]domain.ID
+}{m: map[scopedCursorKey]domain.ID{}}
+
+func loadScopedCursor(key scopedCursorKey) domain.ID {
+	scopedCursors.Lock()
+	defer scopedCursors.Unlock()
+	return scopedCursors.m[key]
+}
+
+func saveScopedCursor(key scopedCursorKey, cursor domain.ID) {
+	scopedCursors.Lock()
+	defer scopedCursors.Unlock()
+	scopedCursors.m[key] = cursor
 }
 
 func parseWorkerArgs(args []string) (once bool, workspaceRoot, credentialFile string, pollInterval, leaseDuration time.Duration, modelConfig climodel.Config, err error) {
@@ -654,19 +715,29 @@ func parseWorkerArgs(args []string) (once bool, workspaceRoot, credentialFile st
 }
 
 func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error) {
-	if slug, rest, err := extractProjectFlag(args); err != nil {
+	slug, rest, err := extractProjectFlag(args)
+	if err != nil {
 		return workerFlags{}, err
-	} else if slug != "" {
+	}
+	if slug != "" {
+		// --project expands through the signed manifest, which rewrites
+		// the argv and appends --project-id=<verified id>, parsed into
+		// wf.projectID below; a --project-id in the same invocation is
+		// refused by resolveManifestFlagArgs instead of being silently
+		// dropped by that rewrite.
 		args, err = resolveManifestFlagArgs(ctx, slug, rest, "worker")
 		if err != nil {
 			return workerFlags{}, err
 		}
 	}
 	var wf workerFlags
+	wf.projectSlug = slug
+	var projectID string
 	flags := flag.NewFlagSet("run-worker", flag.ContinueOnError)
 	flags.BoolVar(&wf.once, "once", false, "run one scheduler pass and exit")
 	flags.StringVar(&wf.workspaceRoot, "workspace-root", "", "absolute directory for attempt workspaces")
 	flags.StringVar(&wf.credentialFile, "credential-file", "", "private GitHub token file for feedback export (preferred over SUMMA42_FEEDBACK_GITHUB_TOKEN_FILE)")
+	flags.StringVar(&projectID, "project-id", "", "restrict this worker to one Project id (set by multi-project serve; cannot be combined with --project)")
 	flags.DurationVar(&wf.pollInterval, "poll-interval", 30*time.Second, "interval between scheduler polls")
 	flags.DurationVar(&wf.leaseDuration, "lease-duration", 0, "attempt lease duration (0 uses Box default)")
 	flags.DurationVar(&wf.heartbeatInterval, "heartbeat-interval", 0, "attempt lease-renewal heartbeat interval (0 disables renewal)")
@@ -674,6 +745,22 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	registerTriageModelFlags(flags, "model binary classifying a triage issue")
 	if err := flags.Parse(args); err != nil {
 		return workerFlags{}, err
+	}
+	// A set-but-blank --project-id must not silently un-scope the
+	// worker (F05 review): --project-id= or --project-id "  " would
+	// otherwise leave wf.projectID empty and lease every Project's
+	// tasks. flags.Visit reports only flags that were actually set.
+	projectIDSet := false
+	flags.Visit(func(fl *flag.Flag) {
+		if fl.Name == "project-id" {
+			projectIDSet = true
+		}
+	})
+	if projectIDSet && strings.TrimSpace(projectID) == "" {
+		return workerFlags{}, errors.New("run-worker --project-id cannot be blank")
+	}
+	if strings.TrimSpace(projectID) != "" {
+		wf.projectID = domain.ID(strings.TrimSpace(projectID))
 	}
 	if wf.pollInterval <= 0 {
 		return workerFlags{}, errors.New("run-worker requires a positive --poll-interval")
@@ -690,7 +777,6 @@ func parseWorkerFlagsCtx(ctx context.Context, args []string) (workerFlags, error
 	if strings.TrimSpace(wf.workspaceRoot) == "" {
 		return workerFlags{}, errors.New("run-worker requires --workspace-root")
 	}
-	var err error
 	if wf.modelConfig, err = triageModelConfig(flags); err != nil {
 		return workerFlags{}, err
 	}
@@ -1202,9 +1288,64 @@ func runWorker(ctx context.Context, args []string) error {
 		return err
 	}
 	defer box.Close()
+	var scopedProject domain.ID
+	if wf.projectSlug != "" || wf.projectID != "" {
+		// Scope this worker to one Project: resolve the id against the
+		// store and refuse a missing or manifest-less Project rather
+		// than running unfiltered (F05). The id is always the verified
+		// id from the manifest lookup (--project) or the coordinator
+		// (--project-id): there is no second lookup by slug, which
+		// failed outright when --project named an id and could resolve
+		// the raw value to a different Project than the manifest was
+		// verified for. The manifest was already verified during flag
+		// parsing; this re-checks the live Project state at the moment
+		// the pass runs, and the --project-id path now requires an
+		// applied manifest too, like --project and
+		// listServableProjects — unless the coordinator explicitly
+		// opted in through the pass context (withManifestlessOptIn)
+		// for its worker-only pass of a manifest-less ACTIVE Project
+		// (threads 15 and 23). The opt-in is not reachable from the
+		// CLI: the coordinator lists the Project from the store
+		// itself, so no operator typo can smuggle a mistyped id into
+		// it, while any --project-id from an operator fails closed.
+		proj, err := box.Projects.GetByID(ctx, wf.projectID)
+		if err != nil {
+			return fmt.Errorf("resolve run-worker project id %q: %w", wf.projectID, err)
+		}
+		if proj.State != project.StateActive {
+			// A non-ACTIVE Project's pass must not fail: the supervised
+			// serve loop would restart the worker into the same check
+			// forever (F05 review). Keep the filter set and let the
+			// scheduler's p.state = 'ACTIVE' clause hold that
+			// Project's tasks, so project-less collective work still
+			// runs. Only a missing Project or a missing manifest is a
+			// hard error.
+			fmt.Fprintf(os.Stderr, "run-worker project %s is %s, not ACTIVE: its tasks stay held, project-less work continues\n", proj.Slug, proj.State)
+		}
+		if strings.TrimSpace(proj.ManifestSHA256) == "" && !manifestlessOptIn(ctx) {
+			return fmt.Errorf("run-worker project %s has no applied manifest", proj.Slug)
+		}
+		if strings.TrimSpace(proj.ManifestSHA256) == "" {
+			// Worker-only pass for a manifest-less Project: no
+			// manifest means no verified mission or model, so this
+			// pass runs the coordinator's collective defaults (see
+			// manifestlessWorkerArgs) and no intake or pipeline.
+			fmt.Fprintf(os.Stderr, "run-worker project %s has no applied manifest: worker-only pass, collective defaults\n", proj.Slug)
+		}
+		box.Scheduler.SetProjectFilter(proj.ID)
+		scopedProject = proj.ID
+	}
 	var skippedLogged sync.Once
 	recoverBox := func(ctx context.Context) error {
-		report, err := box.Recover(ctx)
+		var report summa42runtime.RecoveryReport
+		var err error
+		if scopedProject != "" {
+			// Scoped recovery: a Project's pass must not expire or
+			// requeue another Project's attempts (F05).
+			report, err = box.RecoverForProject(ctx, scopedProject)
+		} else {
+			report, err = box.Recover(ctx)
+		}
 		if report.ExpiredLeases > 0 || report.ReconciledOperations > 0 {
 			fmt.Fprintf(os.Stderr, "recovered %d expired task lease(s), reconciled %d operation(s)\n", report.ExpiredLeases, report.ReconciledOperations)
 		}
@@ -1247,7 +1388,14 @@ func runWorker(ctx context.Context, args []string) error {
 		worker.WithLeaseHeartbeat(wf.heartbeatInterval, wf.maxWallTime)
 	}
 	if once {
+		cursorKey := scopedCursorKey{statePath: runtimeCfg.StatePath, scope: scopedProject}
+		if scopedProject != "" {
+			box.Scheduler.SetRoundRobinCursor(loadScopedCursor(cursorKey))
+		}
 		res, err := worker.StepOnce(ctx, capacity)
+		if scopedProject != "" {
+			saveScopedCursor(cursorKey, box.Scheduler.RoundRobinCursor())
+		}
 		if err != nil {
 			return err
 		}

@@ -165,3 +165,62 @@ func TestTwoProjectsShareCollectiveActiveMissionWithIsolatedCasesAndBoard(t *tes
 		t.Fatalf("case counts default=%d daas=%d, want 1 and 1", defaultCases, daasCases)
 	}
 }
+
+// Opus review of #204 (F05): Get matches `project_id = ? OR slug = ?`, so a
+// slug that equals another Project's id can resolve to the wrong Project.
+// GetByID and GetBySlug must match exactly one column each.
+func TestGetByIDAndGetBySlugResolveExactly(t *testing.T) {
+	svc, _, _, _, clk := setupCollective(t)
+	ctx := context.Background()
+	now := clk.Now().UTC().Format(time.RFC3339Nano)
+	insert := func(id, slug string) {
+		t.Helper()
+		if _, err := svc.store.DB().ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES (?, 0, ?)`,
+			"envelope_"+slug, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.store.DB().ExecContext(ctx,
+			`INSERT INTO projects(project_id, slug, name, state, envelope_id, manifest_sha256, autonomy_step, created_at, updated_at)
+			 VALUES (?, ?, ?, 'ACTIVE', ?, '', 'A1', ?, ?)`,
+			id, slug, slug, "envelope_"+slug, now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seeded directly: CreateSigned derives the id from the slug
+	// ("project_" + slug with "-" as "_"), so it cannot create a slug
+	// containing "_". The lookup must still be exact for any stored rows.
+	insert("project_alpha", "alpha")
+	insert("project_beta", "project_alpha") // slug collides with alpha's id
+
+	if got, err := svc.GetByID(ctx, "project_alpha"); err != nil || got.Slug != "alpha" {
+		t.Fatalf("GetByID(project_alpha) = %+v, %v, want slug alpha", got, err)
+	}
+	if got, err := svc.GetBySlug(ctx, "project_alpha"); err != nil || got.ID != "project_beta" {
+		t.Fatalf("GetBySlug(project_alpha) = %+v, %v, want id project_beta", got, err)
+	}
+	if got, err := svc.GetByID(ctx, "project_beta"); err != nil || got.Slug != "project_alpha" {
+		t.Fatalf("GetByID(project_beta) = %+v, %v, want slug project_alpha", got, err)
+	}
+	if got, err := svc.GetBySlug(ctx, "alpha"); err != nil || got.ID != "project_alpha" {
+		t.Fatalf("GetBySlug(alpha) = %+v, %v, want id project_alpha", got, err)
+	}
+	if got, err := svc.GetByID(ctx, "  project_alpha\t"); err != nil || got.Slug != "alpha" {
+		t.Fatalf("GetByID(padded project_alpha) = %+v, %v, want slug alpha", got, err)
+	}
+	if got, err := svc.GetBySlug(ctx, "  alpha  "); err != nil || got.ID != "project_alpha" {
+		t.Fatalf("GetBySlug(padded alpha) = %+v, %v, want id project_alpha", got, err)
+	}
+	if _, err := svc.GetByID(ctx, ""); err == nil {
+		t.Fatal("GetByID(\"\") must fail, not resolve the default Project")
+	}
+	if _, err := svc.GetBySlug(ctx, ""); err == nil {
+		t.Fatal("GetBySlug(\"\") must fail")
+	}
+	if _, err := svc.GetByID(ctx, "project_missing"); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("GetByID(missing) = %v, want ErrProjectNotFound", err)
+	}
+	if _, err := svc.GetBySlug(ctx, "missing"); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("GetBySlug(missing) = %v, want ErrProjectNotFound", err)
+	}
+}

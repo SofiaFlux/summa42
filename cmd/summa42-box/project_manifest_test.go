@@ -244,7 +244,7 @@ func TestPipelineFlagsAndManifestAreEquivalent(t *testing.T) {
 	}
 	_ = store.DB().Close()
 
-	intakeArgs, pipelineArgs, workerArgs, err := manifestArgsForProject(context.Background(), home, cfg, "summa42", true)
+	intakeArgs, pipelineArgs, workerArgs, _, err := manifestArgsForProject(context.Background(), home, cfg, "summa42", true)
 	if err != nil {
 		t.Fatalf("manifestArgsForProject failed: %v", err)
 	}
