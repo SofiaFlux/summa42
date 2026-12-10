@@ -397,6 +397,21 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Test first: `TestLongWorkerStepNotCancelledByPassTimeout`. A worker step longer than `--project-timeout` keeps running, and the next Project's pass still starts on time.
 - Change: launch the worker step detached from the pass context. The step is bound by its lease and wall time. Track running steps per Project so that a Project with a running step is not started twice.
 
+**F50 `O` then `S+`: gh-pipeline per-case stages run only the pass Project's cases.**
+- After: F05.
+- Findings: PR #204 (F05) review, threads 14 and 25. No C8.md line: found while reviewing F05.
+- Problem: a pipeline scoped with `--project-id` scopes only its recover and worker stages. Triage-review, plan, plan-review, implement, code-review and publish pick cases by Mission (`workflowcase.Service.ListActive` and the other list methods), and `workflow_cases` has no `project_id`. Projects share the collective Mission, so Project A's pass can process Project B's cases, send B's issue text to A's model, and publish B's change with A's `--repository` and `--credential-file`. This is the same leak class as F05, outside the scheduler.
+- Decision needed (Opus or Owner), before any code:
+  - Where a case's Project comes from. Recommended: record it at intake from the observing Project (`internal/ghissue/observe.go:303`, `EnsureAndMaterialize`) and store it on the case. Existing rows are backfilled from their task's Project or envelope, else `project_default`.
+  - What a scoped pass does with another Project's case. Recommended: skip it, never fail or hold it.
+- Files: a new migration (next free number), `internal/workflowcase/service.go` (`Case`, `Ensure`, the insert, the list methods), `internal/ghissue/observe.go`, `cmd/summa42-box/ghpipeline.go` (`implementationCases` and each stage's case selection), `internal/ghtriage/driver.go:77`, `internal/ghtriage/planning.go:59`, `internal/ghtriage/planreview.go:157`, and the acceptance schema test.
+- Test first:
+  - `TestIntakeRecordsCaseProject`: a case observed by Project A carries A's id.
+  - `TestScopedPipelineSkipsOtherProjectsCases`: two Projects share one Mission, each with an ACTIVE case at implementation. A `run-gh-pipeline --once --project-id <B>` pass advances only B's case. A's case keeps its phase and gets no new evidence.
+  - `TestScopedPipelineNeverPublishesOtherProjectsCase`: A's case is never published with B's `--repository` or `--credential-file`.
+- Change: add `project_id` to `workflow_cases` with the backfill. When the pipeline is scoped, filter every case selection by that Project, with the same resolved-Project rule as the scheduler.
+- Done when: the tests pass through `runGHPipeline` and the real stages, not through stubs, and grep shows no Mission-only case selection left on the scoped pipeline path.
+
 ### Wave 6: containment (C3)
 
 **F34 `S`: login scope audit uses an allowlist.**
@@ -582,6 +597,7 @@ Tier `S`.
 | F47 | S | todo |
 | F48 | S | done |
 | F49 | S | todo |
+| F50 | O→S+ | todo |
 
 Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
 Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, and on reviewing the `S+` diffs.
