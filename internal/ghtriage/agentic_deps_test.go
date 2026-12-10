@@ -149,7 +149,7 @@ GOCODE
 	if err != nil {
 		t.Fatalf("Prepare with new dependency failed: %v", err)
 	}
-	if !res.Held || res.Record != nil {
+	if !res.Held || res.Record != nil || !strings.HasPrefix(res.HeldReason, "implementation-held:new-dependency") {
 		t.Fatalf("expected Held=true and Record=nil, got %+v", res)
 	}
 	if len(res.DependencyPackets) != 2 {

@@ -245,6 +245,13 @@ func (r *PlanReviewer) loadPlan(ctx context.Context, c workflowcase.Case) (Plan,
 	if !bytes.Equal(canonical, raw) || plan.Schema != PlanSchemaV2 || plan.Source == nil || plan.CaseID != c.ID || plan.Repository != repo || plan.Issue != issue || plan.Revision != c.RevisionID || string(plan.SnapshotEvidenceID) != c.ObservationEvidenceID {
 		return fail(errors.New("plan is ungrounded or differs from current case"))
 	}
+	// F49/F00(b): the shared loader does not refuse plans carrying
+	// sub_tasks. Code review and publication reach it through loadInput
+	// too, and a pre-F49 fan-out whose work is already done must still be
+	// reviewed and published. The refusals sit where new work would start:
+	// reviewCase holds the case before any model call or ACCEPT verdict,
+	// and Implementer.Prepare holds it before MaterializeTask. See
+	// ErrSubTasksRefused for every refusal site.
 	indexRaw, found, err := findAcceptedIndex(ctx, r.evidence, c)
 	if err != nil {
 		return fail(err)
@@ -331,6 +338,15 @@ func (r *PlanReviewer) reviewCase(ctx context.Context, c workflowcase.Case) (boo
 	}
 	if err != nil {
 		return false, err
+	}
+	if len(plan.SubTasks) > 0 {
+		// F49/F00(b): hold the case instead of failing the same way every
+		// tick, before any paid model call or ACCEPT verdict. F02 removes it.
+		result, err := r.cases.Assess(ctx, workflowcase.AssessmentRequest{CaseID: c.ID, WorkID: c.CurrentWorkID, Assessment: workflow.Assessment{Verdict: workflow.Unknown, Reason: SubTasksRefusedPlanReviewReason, EvidenceIDs: []string{string(planID)}}, RemainingBudget: c.RemainingBudget, ProgressSignature: c.ProgressSignature})
+		if err != nil {
+			return false, err
+		}
+		return result.Decision.Outcome == workflow.OutcomeBlocked, nil
 	}
 	if r.baseSHA != "" && plan.Source.BaseSHA != r.baseSHA {
 		result, err := r.cases.Assess(ctx, workflowcase.AssessmentRequest{CaseID: c.ID, WorkID: c.CurrentWorkID, Assessment: workflow.Assessment{Verdict: workflow.Unknown, Reason: "plan-review:stale-base:" + plan.Source.BaseSHA, EvidenceIDs: []string{string(planID)}}, RemainingBudget: c.RemainingBudget, ProgressSignature: c.ProgressSignature})

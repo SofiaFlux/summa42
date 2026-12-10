@@ -129,6 +129,8 @@ func (p PlanOutput) Validate() error {
 			return fmt.Errorf("invalid allowed_path %q", ap)
 		}
 	}
+	// Structural validation for sub_tasks is preserved so F02 can remove only the
+	// F49 production refusal without losing shape/safety checks.
 	if len(p.SubTasks) > 8 {
 		return errors.New("plan sub_tasks exceeds limit of 8")
 	}
@@ -189,6 +191,35 @@ func textLength(value string, min, max int) error {
 	return nil
 }
 
+// ErrSubTasksRefused is the F49 production refusal for plans carrying
+// sub_tasks (decision F00(b)): fan-out sub_tasks are model-written scope,
+// not yet intersected with the Owner/plan scope (F02). There are four
+// refusal sites, and F02 must remove all of them:
+//   - planner.go: a model-produced plan with sub_tasks fails validation;
+//   - planreview.go reviewCase: a stored plan with sub_tasks is held
+//     (SubTasksRefusedPlanReviewReason) before any model call;
+//   - implementation.go Prepare: a stored plan with sub_tasks is held
+//     (SubTasksRefusedImplementationReason) before MaterializeTask, unless
+//     its implementation task already finished (then replay re-reads the
+//     record with the pre-F49 legacy scope) or is still Executing with a
+//     current attempt (then resumeStaged is tried first; with nothing
+//     staged Prepare returns Busy, never fails the attempt, and the hold
+//     lands once lease recovery has made the task Eligible);
+//   - agentic_fanout.go runFanOutAttempt: a sub_task whose scope is not
+//     inside the owner scope is refused before any child task starts.
+//
+// The shared plan loader does not refuse, so code review and publication
+// still handle a pre-F49 fan-out whose work is already done.
+var ErrSubTasksRefused = errors.New("plan sub_tasks are not yet accepted in production (F49; requires F02 scope intersection)")
+
+// Assessment reasons that hold a case whose stored plan carries sub_tasks.
+// Their heads ("plan-review", "implementation-failed:") are post-plan
+// reasons for the triage reviewer (postPlanReason).
+const (
+	SubTasksRefusedPlanReviewReason     = "plan-review:sub-tasks-refused: F49 requires F02 scope intersection"
+	SubTasksRefusedImplementationReason = "implementation-failed:sub-tasks-refused: F49 requires F02 scope intersection"
+)
+
 func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	var output PlanOutput
 	if err := decodeExactlyOne(raw, &output); err != nil {
@@ -197,6 +228,13 @@ func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	if err := output.Validate(); err != nil {
 		return PlanOutput{}, err
 	}
+	// F49 review fix: the parser is structural only and no longer refuses
+	// sub_tasks. The single production refusal for a model-produced plan
+	// lives in the planner, which returns it as a validation failure:
+	// refusing here made the adapter spend up to two JSON-repair prompts
+	// on an answer the planner would refuse anyway, and a model that kept
+	// sub_tasks came back as a transient model-exit. F02 removes the
+	// planner refusal.
 	return output, nil
 }
 

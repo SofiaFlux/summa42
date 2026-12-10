@@ -223,6 +223,77 @@ func TestPlanReviewRejectsContextHashDriftBeforeModel(t *testing.T) {
 	}
 }
 
+// TestPlanReviewRefusesStoredSubTasksPlanBeforeModel is the F49 review fix
+// for the plan-review stage: a stored plan carrying sub_tasks (the shape a
+// pre-F49 plan has) is refused before any paid model call and before an
+// ACCEPT verdict can be recorded, and the case is held (BLOCKED) with one
+// assessment instead of failing on every tick.
+func TestPlanReviewRefusesStoredSubTasksPlanBeforeModel(t *testing.T) {
+	f, model := readyPlanReview(t, true)
+	plan, _ := storedPlan(t, f)
+	plan.SubTasks = []ghtriage.PlanSubTask{{Objective: "Implement the fix", DoneWhen: "The fix is committed", AllowedPrefixes: []string{"internal/"}}}
+	raw, err := plan.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := f.evidenceStore.Put(f.ctx, strings.NewReader(string(raw)), evidence.Metadata{Kind: ghtriage.KindPlan, MediaType: "application/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := f.cases.ListAssessments(f.ctx, plan.CaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) == 0 {
+		t.Fatal("fixture stored no planning assessment")
+	}
+	var req workflowcase.AssessmentRequest
+	if err := json.Unmarshal([]byte(records[0].RequestJSON), &req); err != nil {
+		t.Fatal(err)
+	}
+	req.Assessment.EvidenceIDs = []string{string(object.ID)}
+	changed, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE workflow_assessments SET request_json=? WHERE assessment_id=?`, string(changed), records[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	reviewer := ghtriage.NewPlanReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	out, err := reviewer.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Failures) != 0 || out.Held != 1 {
+		t.Fatalf("sub_tasks plan must be held without a failure: %+v", out)
+	}
+	if model.calls != 0 {
+		t.Fatalf("refused plan paid for %d model calls, want 0", model.calls)
+	}
+	c, err := f.cases.Get(f.ctx, f.casesByRev[fixtureRevision].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.State != workflowcase.Blocked {
+		t.Fatalf("refused plan must hold the case, got state %s", c.State)
+	}
+	after, err := f.cases.ListAssessments(f.ctx, plan.CaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(records)+1 || !strings.Contains(after[len(after)-1].RequestJSON, ghtriage.SubTasksRefusedPlanReviewReason) {
+		t.Fatalf("hold must add one assessment with %q", ghtriage.SubTasksRefusedPlanReviewReason)
+	}
+	// The next tick neither fails again nor pays for a model call.
+	again, err := reviewer.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Failures) != 0 || model.calls != 0 {
+		t.Fatalf("held case must not fail or call the model on the next tick: %+v calls=%d", again, model.calls)
+	}
+}
+
 func TestPlanReviewCompletionFailureResumesWithoutSecondModelCall(t *testing.T) {
 	f, model := readyPlanReview(t, true)
 	if _, err := f.store.DB().ExecContext(f.ctx, `CREATE TRIGGER interrupt_review_completion BEFORE INSERT ON attempt_completion_records BEGIN SELECT RAISE(ABORT,'injected completion interruption'); END`); err != nil {

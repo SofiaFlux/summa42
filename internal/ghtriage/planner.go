@@ -294,6 +294,14 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 			return &planFailure{class: "model-exit", err: fmt.Errorf("plan model: %w", err)}
 		}
 	}
+	// F49/F00(b): refuse model-produced sub_tasks until F02 scope intersection lands.
+	// This is the refusal for a model-produced plan (stored plans are held
+	// in plan review and Prepare; see ErrSubTasksRefused): the parser (ParsePlanOutput) accepts sub_tasks structurally, so the
+	// adapter never spends repair prompts on them and the refusal lands
+	// here as a validation failure, never as a transient model-exit.
+	if len(output.SubTasks) > 0 {
+		return &planFailure{class: "validation", err: ErrSubTasksRefused, turnLogID: turnLogID}
+	}
 	plan := Plan{
 		Schema: schema, Source: source, CaseID: c.ID, DecisionEvidenceID: candidate.DecisionEvidenceID,
 		SnapshotEvidenceID: domain.ID(c.ObservationEvidenceID), TurnLogEvidenceID: turnLogID, Repository: repo,

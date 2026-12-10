@@ -97,9 +97,12 @@ type ImplementationRecord struct {
 	AllPassed bool                          `json:"all_passed"`
 }
 type ImplementationResult struct {
-	Busy              bool                  `json:"busy"`
-	Reused            bool                  `json:"reused"`
-	Held              bool                  `json:"held,omitempty"`
+	Busy   bool `json:"busy"`
+	Reused bool `json:"reused"`
+	Held   bool `json:"held,omitempty"`
+	// HeldReason is the assessment reason of a hold, so callers can tell a
+	// F49 sub_tasks hold from the dependency gate's hold.
+	HeldReason        string                `json:"held_reason,omitempty"`
 	EvidenceID        domain.ID             `json:"evidence_id,omitempty"`
 	DependencyPackets []domain.ID           `json:"dependency_packets,omitempty"`
 	ChildTaskIDs      []domain.ID           `json:"child_task_ids,omitempty"`
@@ -206,6 +209,16 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 	if err != nil {
 		return ImplementationResult{}, err
 	}
+	if len(input.Plan.SubTasks) > 0 {
+		held, err := i.holdSubTasksPlan(ctx, c, planID)
+		if err != nil || held {
+			result := ImplementationResult{Held: held, EvidenceID: planID}
+			if held {
+				result.HeldReason = SubTasksRefusedImplementationReason
+			}
+			return result, err
+		}
+	}
 	paths := make([]string, len(input.Context.Files))
 	for n, f := range input.Context.Files {
 		paths[n] = f.Path
@@ -237,6 +250,11 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 			return recovered, err
 		}
 	}
+	// F49: a pre-F49 sub_tasks attempt that left no staged record falls
+	// through to Busy like any other Executing task. Its lease may still be
+	// live (another process or a manual run), so it is never failed here.
+	// Once the lease expires, RecoverExpiredLeases makes the task Eligible
+	// and holdSubTasksPlan at the top of prepare holds the case.
 	if task.State == domain.TaskExecuting {
 		return ImplementationResult{Busy: true}, nil
 	}
@@ -381,6 +399,52 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 
 	return ImplementationResult{EvidenceID: object.ID, Record: &expected}, nil
 }
+
+// holdSubTasksPlan is the F49/F00(b) refusal in Prepare for a stored plan
+// carrying sub_tasks (see ErrSubTasksRefused). It runs before
+// MaterializeTask, so no task, attempt or sandbox is started. A pre-F49
+// implementation task that already finished is not held: replay only
+// re-reads its record, and code review and publication handle it. A pre-F49
+// task still Executing with a current attempt is not held either: the
+// normal flow first tries resumeStaged for the staged record; with nothing
+// staged it returns Busy until the lease expires and RecoverExpiredLeases
+// makes the task Eligible, and the next Prepare holds it here. Anything
+// else holds the case with one assessment instead of failing every tick.
+//
+// The hold carries no RequireLatestRevision requirement, like the
+// plan-review hold: a superseded revision must still be held (and later
+// superseded) rather than failing every tick as a policy refusal.
+func (i *Implementer) holdSubTasksPlan(ctx context.Context, c workflowcase.Case, planID domain.ID) (bool, error) {
+	task, found, err := i.exec.FindByIdempotencyKey(ctx, string(c.CurrentWorkID))
+	if err != nil {
+		return false, err
+	}
+	if found && (task.State == domain.TaskAwaitingVerification || task.State == domain.TaskSucceeded) {
+		return false, nil
+	}
+	if found && task.State == domain.TaskExecuting && task.CurrentAttemptID != "" {
+		// In-flight pre-F49 work: let prepare() try resumeStaged for the
+		// staged record first. Holding here would orphan the task and its
+		// attempt in Executing forever; with nothing staged prepare()
+		// returns Busy and the hold lands after lease recovery.
+		return false, nil
+	}
+	if _, err := i.cases.Assess(ctx, workflowcase.AssessmentRequest{
+		CaseID:            c.ID,
+		WorkID:            c.CurrentWorkID,
+		RemainingBudget:   c.RemainingBudget,
+		ProgressSignature: c.ProgressSignature,
+		Assessment: workflow.Assessment{
+			Verdict:     workflow.Unknown,
+			Reason:      SubTasksRefusedImplementationReason,
+			EvidenceIDs: []string{string(planID)},
+		},
+	}); err != nil {
+		return false, fmt.Errorf("hold sub_tasks plan: %w (%w)", err, ErrSubTasksRefused)
+	}
+	return true, nil
+}
+
 func (i *Implementer) replay(ctx context.Context, task domain.Task, expected ImplementationRecord, plan Plan) (ImplementationResult, error) {
 	ids, err := i.verify.CompletionEvidence(ctx, task.ID, task.CurrentAttemptID)
 	if err != nil {
@@ -393,10 +457,26 @@ func (i *Implementer) replay(ctx context.Context, task domain.Task, expected Imp
 	if err != nil {
 		return ImplementationResult{}, err
 	}
-	return validateImplementationRecord(object, raw, task, expected, plan, i.pathInOwnerScope)
+	return validateImplementationRecord(object, raw, task, expected, plan, i.pathInLegacyOwnerScope)
 }
-func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
-	if contains(plan.Source.AllowedPaths, p) {
+
+// pathInLegacyOwnerScope is the pre-F49 scope check used only when
+// re-reading a stored implementation record in replay/resumeStaged: like
+// pathInOwnerScope, but it also honours the sub_task AllowedPaths and
+// AllowedPrefixes the plan itself carries.
+//
+// A record that reaches replay/resumeStaged for a sub_tasks plan can only
+// have been written by work that ran before F49: Prepare holds a stored
+// sub_tasks plan before MaterializeTask and StartAttempt, so no new task,
+// attempt or staged record can exist for one. Re-reading such a record
+// with the scope its own plan granted at the time does not widen scope for
+// new work — the record binding checks still pin it to the exact task,
+// attempt, fence, plan and validation commands that ran — it only keeps
+// already finished (or staged) pre-F49 work reviewable and publishable
+// instead of failing every tick with "record exceeds owner scope". F02
+// removes this legacy check together with the hold.
+func (i *Implementer) pathInLegacyOwnerScope(plan Plan, p string) bool {
+	if i.pathInOwnerScope(plan, p) {
 		return true
 	}
 	for _, st := range plan.SubTasks {
@@ -410,11 +490,27 @@ func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
 			}
 		}
 	}
+	return false
+}
+func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
+	if contains(plan.Source.AllowedPaths, p) {
+		return true
+	}
+	// F49/F00(b): plan.SubTasks carry model-written scope, not owner scope,
+	// so they must not widen what a stored implementation record may touch
+	// until F02 intersects them with the Owner/plan scope. A record whose
+	// paths are covered only by a sub_task fails as exceeding owner scope.
 	if i == nil || i.agentic == nil {
 		return false
 	}
 	if i.agentic.Greenfield {
 		return !repoworkspace.IsProtectedPipelinePath(p, i.agentic.PipelinePaths)
+	}
+	// The operator-configured AllowedPaths are owner scope too: the agentic
+	// sandbox (single and fan-out children) may write them, so replay, code
+	// review and publication must accept them as well.
+	if contains(i.agentic.AllowedPaths, p) {
+		return true
 	}
 	for _, pref := range i.agentic.AllowedPrefixes {
 		clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
@@ -473,7 +569,7 @@ func (i *Implementer) resumeStaged(ctx context.Context, task domain.Task, expect
 	if err != nil || !found {
 		return ImplementationResult{}, found, err
 	}
-	result, err := validateImplementationRecord(object, raw, task, expected, plan, i.pathInOwnerScope)
+	result, err := validateImplementationRecord(object, raw, task, expected, plan, i.pathInLegacyOwnerScope)
 	if err != nil {
 		return ImplementationResult{}, true, err
 	}
