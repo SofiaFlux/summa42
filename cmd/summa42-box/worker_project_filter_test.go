@@ -713,6 +713,59 @@ func TestManifestArgsForProjectAcceptsProjectID(t *testing.T) {
 	}
 }
 
+// F06: the fairness cursor survives across passes. Project A has 5 tasks
+// and Project B has 1. Two real, unscoped runWorker --once passes must lease
+// B's task within 2 passes: each --once pass builds a fresh scheduler whose
+// round-robin cursor starts empty, so without a cursor that survives the
+// pass every step picks the lowest Project ID first and the quiet Project
+// starves behind the busy one (C8.md:18). The busy Project is the one with
+// the lower id: ids are random (domain.NewID), so the roles are assigned
+// after creation from the id order, which is exactly the order the
+// scheduler's round-robin uses. Five tasks on the busy Project mean it
+// cannot run out within 2 passes, so only a surviving cursor lets B in.
+// The two in-process unscoped passes are the production shape of
+// run-gh-pipeline --interval without --project-id, whose worker stage calls
+// runWorker --once on every pass (ghpipeline.go: workerArgs, loop in
+// runGHPipeline); section-marker serve --pipeline runs it that way.
+func TestBusyProjectDoesNotStarveQuietOneAcrossPasses(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	first := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	second := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	busy, quiet := first, second
+	if second.ID < first.ID {
+		busy, quiet = second, first
+	}
+	for i := 0; i < 5; i++ {
+		addProjectTriageTask(t, f, busy, 50)
+	}
+	quietTask := addProjectTriageTask(t, f, quiet, 50)
+
+	clearPublishEnv(t)
+	t.Setenv("SUMMA42_COPILOT_PATH", "")
+	t.Setenv("SUMMA42_REVIEW_MODEL_USER", "")
+	t.Setenv("SUMMA42_VALIDATION_USER", "")
+
+	// A bare --once pass: no --project, no --project-id, so the worker
+	// picks from every Project's tasks — the shape C8.md:18 describes.
+	// The model binary is only resolved, never invoked: every snapshot
+	// resolves in Stage 1 as a duplicate.
+	args := []string{
+		"--once",
+		"--workspace-root=" + t.TempDir(),
+		"--model-binary=" + usableModelBinary(t),
+		"--model-user=nobody",
+	}
+	for pass := 1; pass <= 2; pass++ {
+		if err := runWorker(context.Background(), args); err != nil {
+			t.Fatalf("pass %d: runWorker --once: %v", pass, err)
+		}
+		if got := taskAttemptCount(t, f, quietTask.ID); got >= 1 {
+			return
+		}
+	}
+	t.Fatalf("quiet project %s task was not leased within 2 passes (busy project %s still holds 5 tasks); the fairness cursor did not survive across passes", quiet.Slug, busy.Slug)
+}
+
 // Opus re-review of #204 (F05), thread 26: every scoped --once pass builds
 // a fresh scheduler, whose round-robin cursor used to start empty, so the
 // Project's own task always beat project-less work and the latter could
