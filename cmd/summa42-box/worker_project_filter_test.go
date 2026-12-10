@@ -713,12 +713,6 @@ func TestManifestArgsForProjectAcceptsProjectID(t *testing.T) {
 	}
 }
 
-// Opus re-review of #204 (F05), thread 26: every scoped --once pass builds
-// a fresh scheduler, whose round-robin cursor used to start empty, so the
-// Project's own task always beat project-less work and the latter could
-// starve behind a busy Project. run-worker now carries the cursor across
-// passes of one scope: with alpha holding two tasks and one project-less
-// task, the second pass must pick the project-less task, not alpha's.
 // F06: the fairness cursor survives across passes. Project A has 5 tasks
 // and Project B has 1. Two real, unscoped runWorker --once passes must lease
 // B's task within 2 passes: each --once pass builds a fresh scheduler whose
@@ -768,6 +762,12 @@ func TestBusyProjectDoesNotStarveQuietOneAcrossPasses(t *testing.T) {
 	t.Fatalf("quiet project %s task was not leased within 2 passes (busy project %s still holds 5 tasks); the fairness cursor did not survive across passes", quiet.Slug, busy.Slug)
 }
 
+// Opus re-review of #204 (F05), thread 26: every scoped --once pass builds
+// a fresh scheduler, whose round-robin cursor used to start empty, so the
+// Project's own task always beat project-less work and the latter could
+// starve behind a busy Project. run-worker now carries the cursor across
+// passes of one scope: with alpha holding two tasks and one project-less
+// task, the second pass must pick the project-less task, not alpha's.
 func TestScopedOncePassesAlternateWithProjectlessWork(t *testing.T) {
 	f := setupMultiProjectServeFixture(t)
 	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))

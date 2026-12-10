@@ -687,6 +687,8 @@ func manifestlessOptIn(ctx context.Context) bool {
 // project-less work (feedback emits, control-API tasks) could wait
 // indefinitely behind a busy Project. Keyed by the state database and the
 // scope's Project id, so two Collectives in one process never share one.
+// An unscoped pass uses scope "" (F06), so a quiet Project is not starved
+// by a busy one across unscoped passes either.
 type scopedCursorKey struct {
 	statePath string
 	scope     domain.ID
@@ -1388,14 +1390,14 @@ func runWorker(ctx context.Context, args []string) error {
 		worker.WithLeaseHeartbeat(wf.heartbeatInterval, wf.maxWallTime)
 	}
 	if once {
+		// Every --once pass carries its scope's cursor, the unscoped one
+		// (scope "") included (F06): a fresh scheduler's cursor starts
+		// empty, so without it each unscoped pass picks the lowest Project
+		// id again and a quiet Project starves behind a busy one.
 		cursorKey := scopedCursorKey{statePath: runtimeCfg.StatePath, scope: scopedProject}
-		if scopedProject != "" {
-			box.Scheduler.SetRoundRobinCursor(loadScopedCursor(cursorKey))
-		}
+		box.Scheduler.SetRoundRobinCursor(loadScopedCursor(cursorKey))
 		res, err := worker.StepOnce(ctx, capacity)
-		if scopedProject != "" {
-			saveScopedCursor(cursorKey, box.Scheduler.RoundRobinCursor())
-		}
+		saveScopedCursor(cursorKey, box.Scheduler.RoundRobinCursor())
 		if err != nil {
 			return err
 		}
