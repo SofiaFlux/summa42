@@ -261,10 +261,15 @@ func splitPathList(raw string) []string {
 }
 
 // implementOutcome is the command's error for a Prepare result: busy when
-// another claimant holds the implementation task.
+// another claimant holds the implementation task, and a distinct failure when
+// the case was held instead of implemented, so callers relying on the exit
+// status never mistake a hold for a finished implementation.
 func implementOutcome(result ghtriage.ImplementationResult) error {
 	if result.Busy {
 		return errBusy
+	}
+	if result.Held {
+		return fmt.Errorf("implementation held; plan %s was not implemented: %w", result.EvidenceID, ghtriage.ErrSubTasksRefused)
 	}
 	if result.Record != nil && !result.Record.AllPassed {
 		return fmt.Errorf("candidate %s recorded failing validation; independent acceptance remains pending", result.Record.CandidateSHA)

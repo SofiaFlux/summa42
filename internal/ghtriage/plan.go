@@ -202,8 +202,9 @@ func textLength(value string, min, max int) error {
 //     (SubTasksRefusedImplementationReason) before MaterializeTask, unless
 //     its implementation task already finished (then replay re-reads the
 //     record with the pre-F49 legacy scope) or is still Executing with a
-//     current attempt (then resumeStaged is tried first, and the orphaned
-//     attempt is failed before the hold);
+//     current attempt (then resumeStaged is tried first; with nothing
+//     staged Prepare returns Busy, never fails the attempt, and the hold
+//     lands once lease recovery has made the task Eligible);
 //   - agentic_fanout.go runFanOutAttempt: a sub_task whose scope is not
 //     inside the owner scope is refused before any child task starts.
 //

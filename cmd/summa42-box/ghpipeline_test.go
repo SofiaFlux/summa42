@@ -229,6 +229,18 @@ func TestRunGHImplementBusyExitsThree(t *testing.T) {
 	}
 }
 
+// A held case (F49: stored plan carries sub_tasks) was not implemented, so the
+// command must not exit 0 as if it had been.
+func TestRunGHImplementHeldFails(t *testing.T) {
+	err := implementOutcome(ghtriage.ImplementationResult{Held: true, EvidenceID: "plan-1"})
+	if !errors.Is(err, ghtriage.ErrSubTasksRefused) {
+		t.Fatalf("held implement err = %v, want ErrSubTasksRefused", err)
+	}
+	if code := exitStatus(err, &bytes.Buffer{}); code != 1 {
+		t.Fatalf("held implement exit = %d, want 1", code)
+	}
+}
+
 // Every stage's argv must pass that stage's own flag parser, so a flag rename
 // in a run-gh-* command fails here rather than at runtime every pass.
 func TestPipelineStageArgvParsesWithEachStageParser(t *testing.T) {

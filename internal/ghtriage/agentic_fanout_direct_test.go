@@ -47,6 +47,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/teb"
 	"github.com/SofiaFlux/summa42/internal/testutil"
 	"github.com/SofiaFlux/summa42/internal/verification"
+	"github.com/SofiaFlux/summa42/internal/wake"
 	"github.com/SofiaFlux/summa42/internal/workflow"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
@@ -996,6 +997,25 @@ func TestPathInOwnerScopeIgnoresSubTaskScope(t *testing.T) {
 	}
 }
 
+// TestPathInOwnerScopeAcceptsConfiguredAllowedPaths pins that the operator's
+// agentic AllowedPaths are owner scope: the sandbox (and every fan-out child
+// that inherits them) may write them, so replay must accept them too.
+func TestPathInOwnerScopeAcceptsConfiguredAllowedPaths(t *testing.T) {
+	impl := NewImplementer(nil, nil, nil, nil, nil).WithAgentic(AgenticConfig{AllowedPaths: []string{"README.md"}, AllowedPrefixes: []string{"internal/"}})
+	plan := Plan{Source: &PlanSource{}}
+	for _, p := range []string{"README.md", "internal/x.go"} {
+		if !impl.pathInOwnerScope(plan, p) {
+			t.Fatalf("%s is configured owner scope and must be accepted", p)
+		}
+	}
+	if impl.pathInOwnerScope(plan, "docs/x.md") {
+		t.Fatal("a path outside the configured owner scope must be refused")
+	}
+	if !impl.subTaskInOwnerScope(plan, PlanSubTask{AllowedPaths: []string{"README.md"}}) {
+		t.Fatal("a sub_task limited to a configured owner path is inside owner scope")
+	}
+}
+
 // TestLoadInputAcceptsStoredSubTasksPlan pins that the shared loader does
 // not refuse sub_tasks: code review and publication reach it through
 // loadInput, and a pre-F49 fan-out whose work is already done must still be
@@ -1307,43 +1327,81 @@ func TestPrepareResumesInflightSubTasksAttemptBeforeHolding(t *testing.T) {
 	}
 }
 
-// TestPrepareFailsOrphanedInflightSubTasksAttemptBeforeHolding is the thread
-// 10 scenario with no staged record: the pre-F49 fan-out crashed before
-// emitting any record, so resumeStaged finds nothing. Prepare must fail the
-// orphaned attempt before holding the case, so the task and attempt do not
-// stay Executing forever.
-func TestPrepareFailsOrphanedInflightSubTasksAttemptBeforeHolding(t *testing.T) {
+// TestPrepareWaitsForLeaseExpiryBeforeHoldingInflightSubTasksAttempt is the
+// thread 10 scenario with no staged record. While the attempt's lease is
+// live it may belong to a run that is still going (another process or a
+// manual summa42-box implement), so Prepare must return Busy and leave the
+// attempt alone. Once the lease has expired and RecoverExpiredLeases has made
+// the task Eligible, the next Prepare holds the case.
+func TestPrepareWaitsForLeaseExpiryBeforeHoldingInflightSubTasksAttempt(t *testing.T) {
 	subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
 	s := readyFanOutStage(t, subTasks, `true`)
 	impl := newFanoutImplementer(t, s.f)
 	attempt := s.startParentAttempt(t)
 	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
-	if err != nil {
-		t.Fatalf("Prepare must hold the orphaned in-flight case without an error, got: %v", err)
-	}
-	if !res.Held {
-		t.Fatalf("orphaned in-flight sub_tasks case must be held, got %+v", res)
+	if err != nil || !res.Busy || res.Held {
+		t.Fatalf("a live in-flight sub_tasks attempt must be Busy, not held or failed: res=%+v err=%v", res, err)
 	}
 	att, err := s.f.execSvc.Attempt(s.f.ctx, attempt.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if att.State != domain.AttemptFailed {
-		t.Fatalf("orphaned attempt must be failed before the hold, got %s", att.State)
+	if att.State == domain.AttemptFailed {
+		t.Fatal("Prepare must not fail an attempt whose lease is still live")
+	}
+	if c, err := s.f.cases.Get(s.f.ctx, s.c.ID); err != nil || c.State == workflowcase.Blocked {
+		t.Fatalf("case must not be held while the attempt is live: state=%s err=%v", c.State, err)
+	}
+
+	s.f.clock.Advance(10*time.Minute + time.Second)
+	if _, err := wake.New(s.f.store, s.f.clock, nil).RecoverExpiredLeases(s.f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	res, err = impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+	if err != nil || !res.Held {
+		t.Fatalf("after lease recovery the sub_tasks case must be held: res=%+v err=%v", res, err)
 	}
 	task, err := s.f.execSvc.Task(s.f.ctx, s.parentTask.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if task.State == domain.TaskExecuting {
-		t.Fatalf("orphaned task must not stay EXECUTING after the hold, got %s", task.State)
+		t.Fatalf("recovered task must not stay EXECUTING, got %s", task.State)
 	}
 	held, err := s.f.cases.Get(s.f.ctx, s.c.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if held.State != workflowcase.Blocked {
-		t.Fatalf("orphaned in-flight case must be BLOCKED, got %s", held.State)
+		t.Fatalf("recovered in-flight case must be BLOCKED, got %s", held.State)
+	}
+}
+
+// TestHoldSubTasksPlanKeepsProgressSignature pins that the hold carries the
+// case's stored ProgressSignature, like the plan-review holds: Assess writes
+// the request's signature, so without it the hold would clear the signature
+// and no-progress detection would have nothing to compare against after an
+// operator unblocks the case.
+func TestHoldSubTasksPlanKeepsProgressSignature(t *testing.T) {
+	subTasks := []PlanSubTask{{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}}}
+	s := readyFanOutStage(t, subTasks, `true`)
+	if _, err := s.f.store.DB().ExecContext(s.f.ctx, `UPDATE workflow_cases SET progress_signature=? WHERE case_id=?`, "sig-before-hold", s.c.ID); err != nil {
+		t.Fatal(err)
+	}
+	c, err := s.f.cases.Get(s.f.ctx, s.c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := newFanoutImplementer(t, s.f).holdSubTasksPlan(s.f.ctx, c, s.planObj)
+	if err != nil || !held {
+		t.Fatalf("hold: held=%v err=%v", held, err)
+	}
+	after, err := s.f.cases.Get(s.f.ctx, s.c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.State != workflowcase.Blocked || after.ProgressSignature != "sig-before-hold" {
+		t.Fatalf("hold must block and keep the progress signature: state=%s signature=%q", after.State, after.ProgressSignature)
 	}
 }
 

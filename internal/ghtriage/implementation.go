@@ -242,18 +242,12 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 		if err != nil || found {
 			return recovered, err
 		}
-		if len(input.Plan.SubTasks) > 0 {
-			// F49 (thread 10): pre-F49 in-flight work that left no staged
-			// record cannot be resumed. Fail the orphaned attempt first,
-			// so the task and attempt do not stay Executing forever, and
-			// only then hold the case until F02.
-			if err := i.exec.FailAttempt(ctx, task.CurrentAttemptID, domain.FailureExecution, subTasksHeldInflightFailure, nil); err != nil {
-				return ImplementationResult{}, err
-			}
-			held, err := i.holdSubTasksPlan(ctx, c, planID)
-			return ImplementationResult{Held: held, EvidenceID: planID}, err
-		}
 	}
+	// F49: a pre-F49 sub_tasks attempt that left no staged record falls
+	// through to Busy like any other Executing task. Its lease may still be
+	// live (another process or a manual run), so it is never failed here.
+	// Once the lease expires, RecoverExpiredLeases makes the task Eligible
+	// and holdSubTasksPlan at the top of prepare holds the case.
 	if task.State == domain.TaskExecuting {
 		return ImplementationResult{Busy: true}, nil
 	}
@@ -405,8 +399,9 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 // implementation task that already finished is not held: replay only
 // re-reads its record, and code review and publication handle it. A pre-F49
 // task still Executing with a current attempt is not held either: the
-// normal flow first tries resumeStaged for the staged record, and only
-// fails the orphaned attempt and holds when nothing was staged. Anything
+// normal flow first tries resumeStaged for the staged record; with nothing
+// staged it returns Busy until the lease expires and RecoverExpiredLeases
+// makes the task Eligible, and the next Prepare holds it here. Anything
 // else holds the case with one assessment instead of failing every tick.
 //
 // The hold carries no RequireLatestRevision requirement, like the
@@ -423,14 +418,15 @@ func (i *Implementer) holdSubTasksPlan(ctx context.Context, c workflowcase.Case,
 	if found && task.State == domain.TaskExecuting && task.CurrentAttemptID != "" {
 		// In-flight pre-F49 work: let prepare() try resumeStaged for the
 		// staged record first. Holding here would orphan the task and its
-		// attempt in Executing forever; prepare() fails the attempt and
-		// holds only when resumeStaged finds nothing to resume.
+		// attempt in Executing forever; with nothing staged prepare()
+		// returns Busy and the hold lands after lease recovery.
 		return false, nil
 	}
 	if _, err := i.cases.Assess(ctx, workflowcase.AssessmentRequest{
-		CaseID:          c.ID,
-		WorkID:          c.CurrentWorkID,
-		RemainingBudget: c.RemainingBudget,
+		CaseID:            c.ID,
+		WorkID:            c.CurrentWorkID,
+		RemainingBudget:   c.RemainingBudget,
+		ProgressSignature: c.ProgressSignature,
 		Assessment: workflow.Assessment{
 			Verdict:     workflow.Unknown,
 			Reason:      SubTasksRefusedImplementationReason,
@@ -441,11 +437,6 @@ func (i *Implementer) holdSubTasksPlan(ctx context.Context, c workflowcase.Case,
 	}
 	return true, nil
 }
-
-// subTasksHeldInflightFailure is the FailAttempt signature recorded when a
-// pre-F49 in-flight sub_tasks attempt left no staged record to resume, so
-// the case can be held without leaving the attempt Executing forever.
-const subTasksHeldInflightFailure = "sub-tasks-held-pre-f49-inflight"
 
 func (i *Implementer) replay(ctx context.Context, task domain.Task, expected ImplementationRecord, plan Plan) (ImplementationResult, error) {
 	ids, err := i.verify.CompletionEvidence(ctx, task.ID, task.CurrentAttemptID)
@@ -507,6 +498,12 @@ func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
 	}
 	if i.agentic.Greenfield {
 		return !repoworkspace.IsProtectedPipelinePath(p, i.agentic.PipelinePaths)
+	}
+	// The operator-configured AllowedPaths are owner scope too: the agentic
+	// sandbox (single and fan-out children) may write them, so replay, code
+	// review and publication must accept them as well.
+	if contains(i.agentic.AllowedPaths, p) {
+		return true
 	}
 	for _, pref := range i.agentic.AllowedPrefixes {
 		clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
