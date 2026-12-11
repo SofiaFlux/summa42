@@ -74,7 +74,7 @@ func TestAgenticLargeCandidateAllowedWithGitPushModeAndHeldWithDefaultAPI(t *tes
 	})
 	res, err := implPush.Prepare(f2.ctx, caseID2, cfg2.Source.LocalPath, t.TempDir())
 	if err != nil {
-		t.Fatalf("expected git_push mode to accept 80 files, got err=%v", err)
+		t.Fatalf("expected git_push mode to accept the large candidate, got err=%v", err)
 	}
 	if res.Record == nil || !res.Record.AllPassed || len(res.Record.ChangedPaths) != 2 {
 		t.Fatalf("unexpected large-file record: %+v", res.Record)

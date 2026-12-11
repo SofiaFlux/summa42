@@ -129,8 +129,8 @@ func (p PlanOutput) Validate() error {
 			return fmt.Errorf("invalid allowed_path %q", ap)
 		}
 	}
-	// Structural validation for sub_tasks is preserved so F02 can remove only the
-	// F49 production refusal without losing shape/safety checks.
+	// Structural validation for sub_tasks: shape and safety only. Scope is
+	// checked by subTaskOutside at planning and OwnerScope at fan-out (F02).
 	if len(p.SubTasks) > 8 {
 		return errors.New("plan sub_tasks exceeds limit of 8")
 	}
@@ -332,13 +332,11 @@ func ParsePlanOutput(raw []byte) (PlanOutput, error) {
 	if err := output.Validate(); err != nil {
 		return PlanOutput{}, err
 	}
-	// F49 review fix: the parser is structural only and no longer refuses
-	// sub_tasks. The single production refusal for a model-produced plan
-	// lives in the planner, which returns it as a validation failure:
-	// refusing here made the adapter spend up to two JSON-repair prompts
-	// on an answer the planner would refuse anyway, and a model that kept
-	// sub_tasks came back as a transient model-exit. F02 removes the
-	// planner refusal.
+	// The parser is structural only and does not check sub_task scope. The
+	// planner checks it against the pinned contract (subTaskOutside) and
+	// returns a validation failure: checking here would make the adapter
+	// spend JSON-repair prompts on a scope error and report a model that
+	// kept the bad sub_task as a transient model-exit.
 	return output, nil
 }
 

@@ -550,7 +550,7 @@ Tier `S`.
 |---|---|---|
 | F00 | OWNER | done (2026-12-07) |
 | F01 | S+ | todo |
-| F02 | O→S+ | todo |
+| F02 | O→S+ | S6 decided (Opus): planner/review gap accepted, follow-ups recorded; diff approved, awaiting merge (#207) |
 | F03 | S | todo |
 | F04 | S | todo |
 | F05 | S+ | todo |

@@ -100,8 +100,8 @@ type ImplementationResult struct {
 	Busy   bool `json:"busy"`
 	Reused bool `json:"reused"`
 	Held   bool `json:"held,omitempty"`
-	// HeldReason is the assessment reason of a hold, so callers can tell a
-	// F49 sub_tasks hold from the dependency gate's hold.
+	// HeldReason is the assessment reason of a hold (today only the
+	// new-dependency gate holds; F02 removed the F49 sub_tasks hold).
 	HeldReason        string                `json:"held_reason,omitempty"`
 	EvidenceID        domain.ID             `json:"evidence_id,omitempty"`
 	DependencyPackets []domain.ID           `json:"dependency_packets,omitempty"`
