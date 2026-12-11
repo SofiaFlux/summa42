@@ -114,13 +114,19 @@ EOF
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    # F10: echo the accepted-plan mount back, when the create line
+    # carries one, so the pre-start inspect sees the same mounts the
+    # agent container was created with.
+    plan_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     if [ -n "$out_src" ]; then
       cat <<EOF
 [{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
 EOF
     elif [ -n "$proxy_src" ]; then
+      plan_mount=""
+      if [ -n "$plan_src" ]; then plan_mount=",{\"Type\":\"bind\",\"Source\":\"$plan_src\",\"Destination\":\"/task/plan.md\",\"RW\":false}"; fi
       cat <<EOF
-[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}]}]
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}$plan_mount]}]
 EOF
     else
       cat <<EOF
@@ -224,6 +230,145 @@ func (*nopUsageSink) RecordEgressDenied(context.Context, domain.ID, string, stri
 	return nil
 }
 
+// TestAcceptedPlanReachesHarness (F10): the agent must receive the accepted
+// plan. The fake docker fails the agent container unless the plan text is
+// found in the read-only file mounted at /task/plan.md, the harness task
+// argument carries the "Implement the plan in /task/plan.md" prompt, and the
+// SUMMA42_PLAN_PATH variable (fan-out extraEnv pattern, agentic_fanout.go)
+// names that path.
+func TestAcceptedPlanReachesHarness(t *testing.T) {
+	f, cfg, caseID := readyImplementation(t)
+	tmp := t.TempDir()
+	digest := strings.Repeat("c", 64)
+	dockerLog := filepath.Join(tmp, "agent-impl.log")
+	mockDocker := filepath.Join(tmp, "docker")
+
+	script := `#!/bin/sh
+set -eu
+cmd="$1"
+shift
+echo "$cmd $*" >> "` + dockerLog + `"
+case "$cmd" in
+  info) echo "29.1.3" ;;
+  image)
+    cat <<'EOF'
+[{"Id":"sha256:` + digest + `","Config":{"Entrypoint":["/usr/local/bin/s42-entrypoint"],"Volumes":null}}]
+EOF
+    ;;
+  create)
+    cidfile=""
+    for arg in "$@"; do
+      case "$arg" in --cidfile=*) cidfile="${arg#--cidfile=}" ;; esac
+    done
+    printf 'cid-impl-%s\n' "$(wc -l < "` + dockerLog + `")" > "$cidfile"
+    cat "$cidfile"
+    ;;
+  inspect)
+    cid="$1"
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    plan_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "$out_src" ]; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif [ -n "$proxy_src" ]; then
+      plan_mount=""
+      if [ -n "$plan_src" ]; then plan_mount=",{\"Type\":\"bind\",\"Source\":\"$plan_src\",\"Destination\":\"/task/plan.md\",\"RW\":false}"; fi
+      plan_env=""
+      if printf '%s\n' "$last_create" | grep -q 'SUMMA42_PLAN_PATH=/task/plan.md'; then plan_env=',"SUMMA42_PLAN_PATH=/task/plan.md"'; fi
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"$plan_env]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}$plan_mount]}]
+EOF
+    else
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true}]}]
+EOF
+    fi
+    ;;
+  start)
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "$out_src" ]; then
+      git -C "$ws_src" bundle create "$out_src/candidate.bundle" "` + cfg.Source.Commit + `..HEAD"
+    elif [ -n "$proxy_src" ]; then
+      # The F01 egress probe (s42-probe-*) shares the proxy mount but is not
+      # the agent: it only needs the mediated /s42/probe hit (so the proxy
+      # records ProbeObserved) and exit 0 (direct egress blocked).
+      case "$last_create" in
+        *--name=s42-attempt-*) ;;
+        *)
+          python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
+          echo "OK"
+          exit 0
+          ;;
+      esac
+      # F10: the agent container must receive the accepted plan.
+      plan_mount=$(printf '%s\n' "$last_create" | grep -o -e '--mount=type=bind,src=[^ ]*,dst=/task/plan.md,readonly' || true)
+      if [ -z "$plan_mount" ]; then echo "F10: no read-only /task/plan.md mount in docker create args" >&2; exit 9; fi
+      plan_src=$(printf '%s\n' "$plan_mount" | sed 's/.*src=//;s/,dst=.*//')
+      # F10 (Opus): the plan file must be world-readable (0444) — the
+      # agent runs as UID 65532 and could not read a Box-owned 0600
+      # file on a real daemon. A 0600 file fails this test.
+      plan_mode=$(stat -c %a "$plan_src")
+      if [ "$plan_mode" != "444" ]; then echo "F10: plan file mode $plan_mode, want 444" >&2; exit 9; fi
+      if ! grep -q 'Fix the save crash' "$plan_src" || ! grep -q 'Fix save' "$plan_src"; then echo "F10: accepted plan text not found in mounted /task/plan.md" >&2; exit 9; fi
+      if ! printf '%s\n' "$last_create" | grep -q 'Implement the plan in /task/plan.md'; then echo "F10: harness task argument missing prompt for /task/plan.md" >&2; exit 9; fi
+      if ! printf '%s\n' "$last_create" | grep -q 'SUMMA42_PLAN_PATH=/task/plan.md'; then echo "F10: SUMMA42_PLAN_PATH env missing" >&2; exit 9; fi
+      if env | grep -q 'sk-ant-live-secret'; then echo "LEAKED_CREDENTIAL" >&2; exit 9; fi
+      python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
+      printf 'package test\n// agentic built and tested\n' > "$ws_src/code.go"
+      git -C "$ws_src" add code.go
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "agentic change"
+      echo '{"summary":"implemented accepted plan","all_passed":true}'
+    else
+      echo "OK"
+    fi
+    ;;
+  kill|rm) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
+
+	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		Mode:          "required",
+		DockerBinary:  mockDocker,
+		Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:    "/usr/local/bin/s42-entrypoint",
+		CostControl:   "PREPAID_QUOTA",
+		Model:         "claude-sonnet-4-5",
+		AllowedPaths:  cfg.AllowedPaths,
+		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:     &nopUsageSink{},
+		WatchInterval: 100 * time.Millisecond,
+		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+			if !inspectOK || !egressOK {
+				return nil, errors.New("not verified")
+			}
+			return []string{"-p", "--model", model, "--dangerously-skip-permissions"}, nil
+		},
+	})
+
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("agentic Prepare failed, plan did not reach harness: %v", err)
+	}
+	if res.Record == nil || !res.Record.AllPassed {
+		t.Fatalf("expected AllPassed ImplementationRecord, got %+v", res.Record)
+	}
+	if len(res.Record.ChangedPaths) != 1 || res.Record.ChangedPaths[0] != "code.go" {
+		t.Fatalf("unexpected candidate metadata: %+v", res.Record)
+	}
+}
+
 // writeAgenticMockDocker writes the mock Docker binary the single-sandbox
 // agentic path shells out to, parameterized by the file the fake agent
 // commits inside /workspace. It mirrors the mock in
@@ -271,13 +416,19 @@ EOF
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    # F10: echo the accepted-plan mount back, when the create line
+    # carries one, so the pre-start inspect sees the same mounts the
+    # agent container was created with.
+    plan_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     if [ -n "$out_src" ]; then
       cat <<EOF
 [{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
 EOF
     elif [ -n "$proxy_src" ]; then
+      plan_mount=""
+      if [ -n "$plan_src" ]; then plan_mount=",{\"Type\":\"bind\",\"Source\":\"$plan_src\",\"Destination\":\"/task/plan.md\",\"RW\":false}"; fi
       cat <<EOF
-[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}]}]
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}$plan_mount]}]
 EOF
     else
       cat <<EOF

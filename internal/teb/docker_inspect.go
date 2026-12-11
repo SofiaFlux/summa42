@@ -141,7 +141,8 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 		return fmt.Errorf("%w: %v", ErrBypassDetected, err)
 	}
 
-	// Verify exact mounts: /workspace (rw or ro), optional /out (rw), optional /run/s42-proxy (ro).
+	// Verify exact mounts: /workspace (rw or ro), optional /out (rw), optional /run/s42-proxy (ro),
+	// optional /task/plan.md (ro, only when the plan was requested).
 	wsAbs, _ := filepath.Abs(strings.TrimSpace(req.Workspace))
 	var exportAbs string
 	if strings.TrimSpace(req.ExportDir) != "" {
@@ -151,9 +152,14 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	if strings.TrimSpace(req.ProxyDir) != "" {
 		proxyAbs, _ = filepath.Abs(strings.TrimSpace(req.ProxyDir))
 	}
+	var planAbs string
+	if strings.TrimSpace(req.PlanFile) != "" {
+		planAbs, _ = filepath.Abs(strings.TrimSpace(req.PlanFile))
+	}
 	sawWS := false
 	sawOut := false
 	sawProxy := false
+	sawPlan := false
 	for _, m := range c.Mounts {
 		switch m.Destination {
 		case "/workspace":
@@ -172,6 +178,14 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 				return fmt.Errorf("%w: /run/s42-proxy mount=%+v want src=%s rw=false", ErrBypassDetected, m, proxyAbs)
 			}
 			sawProxy = true
+		case PlanMountPath:
+			// F10: the accepted plan mount is admitted only when the plan
+			// was requested, the mount is read-only, and its source is
+			// the requested file. An export container never mounts it.
+			if planAbs == "" || exportAbs != "" || m.RW || m.Source != planAbs {
+				return fmt.Errorf("%w: /task/plan.md mount=%+v want src=%s rw=false", ErrBypassDetected, m, planAbs)
+			}
+			sawPlan = true
 		default:
 			return fmt.Errorf("%w: unexpected mount destination %q", ErrBypassDetected, m.Destination)
 		}
@@ -184,6 +198,9 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	}
 	if proxyAbs != "" && !sawProxy {
 		return fmt.Errorf("%w: missing /run/s42-proxy mount", ErrBypassDetected)
+	}
+	if planAbs != "" && !sawPlan {
+		return fmt.Errorf("%w: missing /task/plan.md mount", ErrBypassDetected)
 	}
 	return nil
 }

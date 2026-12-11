@@ -33,12 +33,17 @@ type ExecutionRequest struct {
 	Image         string
 	Workspace     string
 	ProxyDir      string
-	Entrypoint    string
-	Command       []string
-	Profile       Profile
-	NetworkName   string
-	Limits        ResourceLimits
-	Environment   map[string]string
+	// PlanFile, when set, is the Box-owned file holding the accepted plan
+	// (JSON from Plan.Canonical()). It is mounted read-only at
+	// PlanMountPath in the agent container. It is never mounted in the
+	// export container or in fan-out children.
+	PlanFile    string
+	Entrypoint  string
+	Command     []string
+	Profile     Profile
+	NetworkName string
+	Limits      ResourceLimits
+	Environment map[string]string
 	// WallTime, when positive, is handed to the audited entrypoint as
 	// S42_WALL_SECONDS so the container kills its own process group before the
 	// host-side Attempt context fires.

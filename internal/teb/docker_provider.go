@@ -116,6 +116,7 @@ func executionToOCIRequest(req ExecutionRequest) OCIRequest {
 		Image:         req.Image,
 		Workspace:     req.Workspace,
 		ProxyDir:      req.ProxyDir,
+		PlanFile:      req.PlanFile,
 		Entrypoint:    req.Entrypoint,
 		Command:       req.Command,
 		Profile:       req.Profile,
