@@ -177,6 +177,14 @@ func (i *Implementer) runAgenticAttempt(
 		return i.runFanOutAttempt(runCtx, ctx, prov, c, task, attempt, lease, input, sourceRepo, root, expected, cfg, sourceState, fail)
 	}
 
+	// F10: the agent receives the accepted plan. Serialize the accepted
+	// plan (JSON, already validated); a serialization failure fails the
+	// attempt — there is no silent run without a plan.
+	planBytes, err := input.Plan.Canonical()
+	if err != nil {
+		return fail(fmt.Errorf("agentic implementation refused: accepted plan cannot be serialized: %w", err))
+	}
+
 	boxRepo, collected, err := i.executeSandboxBundleAttempt(runCtx, sandboxBundleParams{
 		c:                 c,
 		task:              task,
@@ -191,6 +199,7 @@ func (i *Implementer) runAgenticAttempt(
 		greenfield:        false,
 		enableCheckpoints: true,
 		wallTime:          wallTime,
+		planText:          planBytes,
 	}, prov)
 	if err != nil {
 		return fail(err)
@@ -300,6 +309,12 @@ type sandboxBundleParams struct {
 	extraEnv          map[string]string
 	enableCheckpoints bool
 	wallTime          time.Duration
+	// planText, when non-empty, is the accepted plan (JSON from
+	// Plan.Canonical()) the agent container receives as a read-only
+	// file mounted at teb.PlanMountPath (F10). Only the non-fan-out
+	// path sets it; fan-out children keep it empty and receive no
+	// mounted plan.
+	planText []byte
 }
 
 func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sandboxBundleParams, prov *teb.DockerProvider) (string, repoworkspace.CollectBundleResult, error) {
@@ -434,6 +449,30 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		}
 	}
 
+	// F10: the agent receives the accepted plan. When the caller passes
+	// the accepted plan text (non-fan-out path only), write it to a
+	// Box-owned file the agent UID (65532) can read (0444, with an
+	// explicit chmod so the host umask cannot narrow it), mount it
+	// read-only at /task/plan.md, and tell the harness to implement it.
+	// The file lives in its own temp dir, removed on return.
+	var planFile string
+	if len(p.planText) > 0 {
+		planDir, err := os.MkdirTemp("", "s42-plan-")
+		if err != nil {
+			return "", repoworkspace.CollectBundleResult{}, err
+		}
+		defer os.RemoveAll(planDir)
+		planFile = filepath.Join(planDir, "plan.md")
+		if err := os.WriteFile(planFile, p.planText, 0o444); err != nil {
+			return "", repoworkspace.CollectBundleResult{}, err
+		}
+		if err := os.Chmod(planFile, 0o444); err != nil {
+			return "", repoworkspace.CollectBundleResult{}, err
+		}
+		cmdArgv = append(cmdArgv, "Implement the plan in "+teb.PlanMountPath)
+		envVars["SUMMA42_PLAN_PATH"] = teb.PlanMountPath
+	}
+
 	execRes, execErr := prov.WatchAndRun(runCtx, teb.ExecutionRequest{
 		AttemptID:     p.attempt.ID,
 		ContainerName: "s42-attempt-" + string(p.attempt.ID),
@@ -441,6 +480,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		Image:         i.agentic.Image,
 		Workspace:     destination,
 		ProxyDir:      proxyDir,
+		PlanFile:      planFile,
 		Entrypoint:    entrypoint,
 		Command:       cmdArgv,
 		Profile:       teb.EnforcedProxyProfile(),
