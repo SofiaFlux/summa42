@@ -367,7 +367,29 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	defer proxy.Close()
 	_ = os.Chmod(filepath.Join(proxyDir, "proxy.sock"), 0o666)
 
-	cmdArgv, err := i.agentic.ResolveWriteArgs(i.agentic.Model, true, true)
+	// F01: the write-mode gate uses real evidence. Before any write-mode
+	// argument is resolved, run the pre-start inspect and the in-container
+	// negative egress probe (a public IP and the host must be
+	// unreachable, the mediated proxy path must answer). When either
+	// fails, the Attempt fails closed here — ResolveWriteArgs is never
+	// reached and no agent container starts.
+	probeRes, probeErr := prov.ProbeEgress(runCtx, teb.EgressProbeRequest{
+		AttemptID:  p.attempt.ID,
+		Image:      i.agentic.Image,
+		Workspace:  destination,
+		ProxyDir:   proxyDir,
+		Entrypoint: entrypoint,
+		Limits:     i.agentic.Limits,
+	}, proxy)
+	if probeErr != nil {
+		return "", repoworkspace.CollectBundleResult{}, probeErr
+	}
+	egress := probeRes.Assessment()
+	if !probeRes.InspectVerified || !egress.Verified() {
+		return "", repoworkspace.CollectBundleResult{}, fmt.Errorf("agentic implementation refused: sandbox egress assessment not verified (pre-start inspect or negative egress probe failed; evidence: %s)", strings.Join(probeRes.Evidence, ","))
+	}
+
+	cmdArgv, err := i.agentic.ResolveWriteArgs(i.agentic.Model, probeRes.InspectVerified, egress.Verified())
 	if err != nil {
 		return "", repoworkspace.CollectBundleResult{}, err
 	}

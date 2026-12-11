@@ -130,6 +130,18 @@ EOF
     ;;
   start)
     last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    case "$last_create" in *--name=s42-probe-*)
+      # Probe container (F01): emulate the in-container negative egress
+      # probe — GET /s42/probe through the bridge and exit 0 (direct egress
+      # blocked). It commits nothing; the agent container does that later.
+      proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+      if [ -n "$proxy_src" ] && [ -S "$proxy_src/proxy.sock" ]; then
+        python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
+      fi
+      echo "PROBE_OK"
+      exit 0
+      ;;
+    esac
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
@@ -221,6 +233,12 @@ func (*nopUsageSink) RecordEgressDenied(context.Context, domain.ID, string, stri
 func writeAgenticMockDocker(t *testing.T, tmp, digest, dockerLog, commit, writtenFile string) string {
 	t.Helper()
 	mockDocker := filepath.Join(tmp, "docker")
+	// Control files for the F01 probe emulation: creating probe-fail makes
+	// the probe container exit 1 (direct egress reachable); creating
+	// inspect-fail makes the probe container's inspect fail. Both are
+	// absent by default, so the probe passes.
+	probeFail := filepath.Join(tmp, "probe-fail")
+	inspectFail := filepath.Join(tmp, "inspect-fail")
 	script := `#!/bin/sh
 set -eu
 cmd="$1"
@@ -244,6 +262,12 @@ EOF
   inspect)
     cid="$1"
     last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    case "$last_create" in *--name=s42-probe-*)
+      # Probe container: the inspect-fail control file makes its inspect
+      # fail, so the pre-start inspect evidence is missing (F01).
+      if [ -f "` + inspectFail + `" ]; then echo "inspect failed (test control)" >&2; exit 1; fi
+      ;;
+    esac
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
@@ -263,6 +287,20 @@ EOF
     ;;
   start)
     last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    case "$last_create" in *--name=s42-probe-*)
+      # Probe container: emulate the in-container negative egress probe.
+      # The probe GETs /s42/probe through the bridge (mediated path) and
+      # exits 0 only when direct egress is blocked; the probe-fail control
+      # file makes it exit 1 (direct egress reachable). It commits nothing.
+      proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+      if [ -n "$proxy_src" ] && [ -S "$proxy_src/proxy.sock" ]; then
+        python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
+      fi
+      if [ -f "` + probeFail + `" ]; then echo "probe failed: direct egress reachable" >&2; exit 1; fi
+      echo "PROBE_OK"
+      exit 0
+      ;;
+    esac
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
@@ -371,5 +409,73 @@ func TestEmptyScopeRefuses(t *testing.T) {
 	}
 	if strings.Contains(string(log), "create ") {
 		t.Fatalf("empty scope must refuse before any sandbox container is created, docker log:\n%s", log)
+	}
+}
+
+// TestWriteArgsRefusedWithoutEgressAssessment (F01): the write-mode gate
+// must use real evidence. When the pre-start inspect or the in-container
+// negative egress probe fails, ResolveWriteArgs is not reached and the
+// Attempt fails closed — no agent container starts.
+func TestWriteArgsRefusedWithoutEgressAssessment(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		controlFile string
+	}{
+		{"egress probe fails", "probe-fail"},
+		{"inspect fails", "inspect-fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cfg, caseID := readyImplementation(t)
+			tmp := t.TempDir()
+			digest := strings.Repeat("c", 64)
+			dockerLog := filepath.Join(tmp, "agent-impl.log")
+			mockDocker := writeAgenticMockDocker(t, tmp, digest, dockerLog, cfg.Source.Commit, "code.go")
+			// The mock's probe emulation fails when this file exists.
+			if err := os.WriteFile(filepath.Join(tmp, tc.controlFile), []byte("fail\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
+
+			resolveCalled := false
+			impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+				Mode:          "required",
+				DockerBinary:  mockDocker,
+				Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+				Entrypoint:    "/usr/local/bin/s42-entrypoint",
+				CostControl:   "PREPAID_QUOTA",
+				Model:         "claude-sonnet-4-5",
+				AllowedPaths:  cfg.AllowedPaths,
+				Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+				UsageSink:     &nopUsageSink{},
+				WatchInterval: 100 * time.Millisecond,
+				ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+					resolveCalled = true
+					return []string{"-p", "--model", model, "--dangerously-skip-permissions"}, nil
+				},
+			})
+
+			_, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+			if err == nil {
+				t.Fatalf("expected Prepare to fail closed when %s, got success", tc.name)
+			}
+			lower := strings.ToLower(err.Error())
+			if !strings.Contains(lower, "egress") && !strings.Contains(lower, "inspect") {
+				t.Fatalf("expected the failure to name the egress assessment or the inspect, got err=%v", err)
+			}
+			if resolveCalled {
+				t.Fatalf("ResolveWriteArgs must not be reached when %s", tc.name)
+			}
+			log, err := os.ReadFile(dockerLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(log), "s42-attempt-") {
+				t.Fatalf("no agent container may start when %s, docker log:\n%s", tc.name, log)
+			}
+			if !strings.Contains(string(log), "s42-probe-") {
+				t.Fatalf("expected the pre-start probe container to run when %s, docker log:\n%s", tc.name, log)
+			}
+		})
 	}
 }
