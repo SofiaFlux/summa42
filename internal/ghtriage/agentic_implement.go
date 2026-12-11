@@ -386,7 +386,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	}
 	egress := probeRes.Assessment()
 	if !probeRes.InspectVerified || !egress.Verified() {
-		return "", repoworkspace.CollectBundleResult{}, errors.New("agentic implementation refused: sandbox egress assessment not verified (pre-start inspect or negative egress probe failed)")
+		return "", repoworkspace.CollectBundleResult{}, fmt.Errorf("agentic implementation refused: sandbox egress assessment not verified (pre-start inspect or negative egress probe failed; evidence: %s)", strings.Join(probeRes.Evidence, ","))
 	}
 
 	cmdArgv, err := i.agentic.ResolveWriteArgs(i.agentic.Model, probeRes.InspectVerified, egress.Verified())

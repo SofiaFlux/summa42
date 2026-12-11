@@ -63,7 +63,8 @@ if gw is not None:
 try:
     conn = socket.create_connection(("127.0.0.1", 80), timeout=5)
     conn.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    if b"200" not in conn.recv(64):
+    status = conn.recv(64).split(b"\r\n", 1)[0].split()
+    if len(status) < 2 or status[1] != b"200":
         blocked = False
     conn.close()
 except OSError:
@@ -163,6 +164,12 @@ func (p *DockerProvider) ProbeEgress(ctx context.Context, req EgressProbeRequest
 		Limits:        req.Limits,
 		WallTime:      wall,
 	})
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// The Attempt's context ended while the probe ran: the probe is
+		// inconclusive, not negative. Surface the context error so the
+		// failure is classified as a timeout or a cancellation.
+		return EgressProbeResult{}, fmt.Errorf("egress probe interrupted: %w", ctxErr)
+	}
 	result := EgressProbeResult{
 		InspectVerified: out.InspectVerified,
 		ProxyObserved:   proxy != nil && proxy.ProbeObserved(),
@@ -173,10 +180,12 @@ func (p *DockerProvider) ProbeEgress(ctx context.Context, req EgressProbeRequest
 		}
 		// Completed probe with a negative result: direct egress was not
 		// proven blocked (the probe container exited non-zero).
-		result.Evidence = []string{"inspect:verified"}
+		result.Evidence = []string{"probe:inspect:verified", fmt.Sprintf("probe:exit_code:%d", out.ExitCode)}
 		return result, nil
 	}
+	// Evidence is labelled probe: so it stays distinct from the agent
+	// run's own inspect evidence when both are recorded together.
 	result.DirectBlocked = true
-	result.Evidence = []string{"inspect:verified", "egress:direct-blocked", "proxy:/s42/probe:ok"}
+	result.Evidence = []string{"probe:inspect:verified", "probe:egress:direct-blocked", "probe:proxy:/s42/probe:ok"}
 	return result, nil
 }
