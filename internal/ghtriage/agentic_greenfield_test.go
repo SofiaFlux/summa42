@@ -54,7 +54,11 @@ func readyGreenfieldImplementation(t *testing.T, commands ...[]string) (*driverF
 			Commit:     run("rev-parse", "HEAD"),
 			Paths:      []string{"README.md"},
 		},
-		AllowedPaths:       []string{"README.md"},
+		// F02: the plan contract must name the files the agent creates, or
+		// the unified owner scope (plan ∩ greenfield manifest) refuses
+		// them. Pipeline paths are never named: the pipeline filter
+		// refuses them even when the plan would allow them.
+		AllowedPaths:       []string{"README.md", "cmd/app/main.go", "internal/core/lib.go", "docs/usage.md"},
 		ValidationCommands: [][]string{{"test", "-f", "cmd/app/main.go"}},
 	}
 	if len(commands) > 0 {

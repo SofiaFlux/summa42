@@ -100,7 +100,9 @@ esac
 }
 
 func TestResumeStartsFromLastCheckpoint(t *testing.T) {
-	f, cfg, caseID := readyImplementation(t, []string{"test", "-f", "code.go"}, []string{"test", "-f", "other.go"})
+	// F02: the plan contract must name other.go — the agent writes it in
+	// Attempt 2, so the unified owner scope (plan ∩ manifest) must admit it.
+	f, cfg, caseID := readyImplementationWithPlanPaths(t, []string{"code.go", "code_test.go", "other.go"}, []string{"test", "-f", "code.go"}, []string{"test", "-f", "other.go"})
 	digest := strings.Repeat("d", 64)
 	wsRoot := t.TempDir()
 

@@ -261,17 +261,13 @@ func splitPathList(raw string) []string {
 }
 
 // implementOutcome is the command's error for a Prepare result: busy when
-// another claimant holds the implementation task, and a distinct failure when
-// the case was held under F49 (stored plan carries sub_tasks), so callers
-// relying on the exit status never mistake that hold for a finished
-// implementation. Other holds (the new-dependency gate) wait for the Owner
-// and stay a normal exit, as before F49.
+// another claimant holds the implementation task. Other holds (the
+// new-dependency gate) wait for the Owner and stay a normal exit. F02
+// removed the F49 sub_tasks hold, so there is no distinct failure for a
+// held sub_tasks plan here anymore.
 func implementOutcome(result ghtriage.ImplementationResult) error {
 	if result.Busy {
 		return errBusy
-	}
-	if result.Held && result.HeldReason == ghtriage.SubTasksRefusedImplementationReason {
-		return fmt.Errorf("implementation held; plan %s was not implemented: %w", result.EvidenceID, ghtriage.ErrSubTasksRefused)
 	}
 	if result.Record != nil && !result.Record.AllPassed {
 		return fmt.Errorf("candidate %s recorded failing validation; independent acceptance remains pending", result.Record.CandidateSHA)

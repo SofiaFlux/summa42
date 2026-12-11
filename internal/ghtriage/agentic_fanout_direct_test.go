@@ -512,6 +512,17 @@ func (s *fanoutStage) startParentAttempt(t *testing.T) domain.Attempt {
 
 func readyFanOutStage(t *testing.T, subTasks []PlanSubTask, stepBody string, commands ...[]string) *fanoutStage {
 	t.Helper()
+	return readyFanOutStageWithPlanPaths(t, subTasks, stepBody, []string{"README.md"}, commands...)
+}
+
+// readyFanOutStageWithPlanPaths is readyFanOutStage with an explicit plan
+// contract: the stored plan's Source.AllowedPaths is planPaths, so a test
+// that drives fan-out through Prepare can give the plan a contract that
+// covers the files its sub-tasks write (F02: the unified owner scope is
+// plan ∩ manifest, so a plan that never names a file refuses the fan-out
+// that would write it).
+func readyFanOutStageWithPlanPaths(t *testing.T, subTasks []PlanSubTask, stepBody string, planPaths []string, commands ...[]string) *fanoutStage {
+	t.Helper()
 	f := newFanoutFixture(t)
 	taskID := f.registerRevision(t)
 	f.completeTaskWithDecision(t, taskID, fanoutReadyToPlanDecision(42, fanoutRevision))
@@ -545,7 +556,7 @@ func readyFanOutStage(t *testing.T, subTasks []PlanSubTask, stepBody string, com
 
 	cfg := GroundingConfig{
 		Source:             repoworkspace.Config{LocalPath: dir, Repository: "o/r", Commit: run("rev-parse", "HEAD"), Paths: []string{"README.md"}},
-		AllowedPaths:       []string{"README.md"},
+		AllowedPaths:       planPaths,
 		ValidationCommands: [][]string{{"true"}},
 	}
 	if len(commands) > 0 {
@@ -703,8 +714,12 @@ func TestPlanFanOutRunsParallelSandboxes(t *testing.T) {
 	reg := teb.NewWatcherRegistry()
 	impl := s.implementer(t, reg, 50*time.Millisecond)
 
+	// F02: the plan contract must name the files the children write, or
+	// the unified owner scope refuses the fan-out before it starts.
+	in := s.input(subTasks)
+	in.Plan.Source.AllowedPaths = append(in.Plan.Source.AllowedPaths, "pkg/alpha/a.go", "pkg/beta/b.go")
 	res, err := impl.runFanOutAttempt(s.f.ctx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
-		10*time.Minute, s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+		10*time.Minute, in, s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
 	if err != nil {
 		t.Fatalf("fanout run failed: %v", err)
 	}
@@ -731,23 +746,16 @@ func TestPlanFanOutRunsParallelSandboxes(t *testing.T) {
 	}
 }
 
-// TestRunAgenticAttemptDispatchesSubTasksPlanToFanOut guards the fan-out
-// dispatch in runAgenticAttempt (Opus re-review of #201, 2026-12-09): the
-// dispatch is the only production caller of runFanOutAttempt, and the F49
-// refusal in the shared plan loader (loadInput/loadPlan) sits upstream of
-// it, so a sub_tasks plan never reaches it in production today. The test
-// drives runAgenticAttempt directly with a sub_tasks plan — the input
-// loadInput would return once F02 removes the refusal — and asserts the
-// plan fans out into parallel child sandboxes instead of running in a
-// single sandbox. If F02 removes both refusals exactly as its card says,
-// this dispatch is what brings fan-out back; without it a sub_tasks plan
-// would silently run in one sandbox with its sub_tasks ignored, and the
-// direct-call fan-out tests would not catch it.
-//
-// TODO(F02): when the refusal is removed, drive this scenario through
-// Implementer.Prepare (loadInput -> stored plan -> fan-out) instead of
-// calling runAgenticAttempt directly.
-func TestRunAgenticAttemptDispatchesSubTasksPlanToFanOut(t *testing.T) {
+// TestPrepareFansOutStoredSubTasksPlan guards the fan-out dispatch end to
+// end (Opus re-review of #201, 2026-12-09): the dispatch in
+// runAgenticAttempt is the only production caller of runFanOutAttempt, and
+// F02 removed the refusals that kept a sub_tasks plan from reaching it, so
+// the test drives the full production chain — Prepare -> loadInput ->
+// stored plan -> fan-out — and asserts the plan fans out into parallel
+// child sandboxes instead of running in a single sandbox. Without this
+// dispatch a sub_tasks plan would silently run in one sandbox with its
+// sub_tasks ignored, and the direct-call fan-out tests would not catch it.
+func TestPrepareFansOutStoredSubTasksPlan(t *testing.T) {
 	subTasks := []PlanSubTask{
 		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
 		{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
@@ -782,14 +790,15 @@ func TestRunAgenticAttemptDispatchesSubTasksPlanToFanOut(t *testing.T) {
         git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child 1 beta"
       fi
 `
-	s := readyFanOutStage(t, subTasks, stepBody, []string{"test", "-f", "pkg/alpha/a.go"}, []string{"test", "-f", "pkg/beta/b.go"})
+	// F02: the stored plan's contract names the files the children write,
+	// so the unified owner scope admits the fan-out.
+	s := readyFanOutStageWithPlanPaths(t, subTasks, stepBody, []string{"README.md", "pkg/alpha/a.go", "pkg/beta/b.go"}, []string{"test", "-f", "pkg/alpha/a.go"}, []string{"test", "-f", "pkg/beta/b.go"})
 	reg := teb.NewWatcherRegistry()
 	impl := s.implementer(t, reg, 50*time.Millisecond)
 
-	res, err := impl.runAgenticAttempt(s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask,
-		s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState)
+	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
 	if err != nil {
-		t.Fatalf("runAgenticAttempt with a sub_tasks plan failed: %v", err)
+		t.Fatalf("Prepare with a sub_tasks plan failed: %v", err)
 	}
 	if res.Record == nil || !res.Record.AllPassed {
 		t.Fatalf("expected passing fanout record, got %+v", res.Record)
@@ -829,11 +838,15 @@ func TestParentFreezeKillsAllChildSandboxes(t *testing.T) {
 	reg := teb.NewWatcherRegistry()
 	impl := s.implementer(t, reg, 40*time.Millisecond)
 
+	// F02: the plan contract must cover the sub-task prefixes, or the
+	// unified owner scope refuses the fan-out before any child starts.
+	in := s.input(subTasks)
+	in.Plan.Source.AllowedPaths = append(in.Plan.Source.AllowedPaths, "pkg/alpha/a.go", "pkg/beta/b.go")
 	runCtx, cancel := context.WithCancel(s.f.ctx)
 	done := make(chan error, 1)
 	go func() {
 		_, err := impl.runFanOutAttempt(runCtx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
-			10*time.Minute, s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+			10*time.Minute, in, s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
 		done <- err
 	}()
 
@@ -884,103 +897,17 @@ func TestOverlappingChildEditsFailClosed(t *testing.T) {
 	parentAttempt := s.startParentAttempt(t)
 	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
 
+	// F02: the plan contract must name the shared file, or the unified
+	// owner scope refuses the fan-out before the children can conflict.
+	in := s.input(subTasks)
+	in.Plan.Source.AllowedPaths = append(in.Plan.Source.AllowedPaths, "shared.go")
 	_, err := impl.runFanOutAttempt(s.f.ctx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
-		10*time.Minute, s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+		10*time.Minute, in, s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
 	if !errors.Is(err, repoworkspace.ErrOverlappingChildEdits) {
 		t.Fatalf("expected ErrOverlappingChildEdits on conflicting child edits, got err=%v", err)
 	}
 }
 
-// TestPrepareRefusesStoredSubTasksPlan drives the full production chain
-// (Prepare -> loadInput) against a stored sub_tasks plan whose
-// implementation task has not finished, and locks the F49 refusal end to
-// end. Prepare holds the case before MaterializeTask/StartAttempt, so no
-// attempt is consumed (no sandbox, no child tasks, no attempt row), and the
-// case is BLOCKED with one assessment instead of failing on every tick.
-//
-// The refusal happens before any agentic-mode branching in
-// tryPrepareAgentic, so it must hold for every mode: required, preferred,
-// off, and no WithAgentic at all.
-func TestPrepareRefusesStoredSubTasksPlan(t *testing.T) {
-	modes := []struct {
-		name        string
-		mode        string // agentic Mode; ignored when withAgentic is false
-		withAgentic bool
-	}{
-		{name: "required", mode: "required", withAgentic: true},
-		{name: "preferred", mode: "preferred", withAgentic: true},
-		{name: "off", mode: "off", withAgentic: true},
-		{name: "no-agentic-config", withAgentic: false},
-	}
-	for _, tc := range modes {
-		t.Run(tc.name, func(t *testing.T) {
-			subTasks := []PlanSubTask{
-				{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
-				{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
-			}
-			s := readyFanOutStage(t, subTasks, `true`)
-			var impl *Implementer
-			if tc.withAgentic {
-				impl = s.implementerMode(t, teb.NewWatcherRegistry(), 50*time.Millisecond, tc.mode)
-			} else {
-				impl = newFanoutImplementer(t, s.f)
-			}
-
-			res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
-			if err != nil {
-				t.Fatalf("Prepare must hold a stored sub_tasks plan without an error in mode %q, got: %v", tc.name, err)
-			}
-			if !res.Held || res.EvidenceID != s.planObj || res.HeldReason != SubTasksRefusedImplementationReason {
-				t.Fatalf("Prepare must report the case held on the plan in mode %q, got %+v", tc.name, res)
-			}
-			if res.Record != nil {
-				t.Fatalf("refusal must not produce an implementation record in mode %q, got %+v", tc.name, res.Record)
-			}
-			held, err := s.f.cases.Get(s.f.ctx, s.c.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if held.State != workflowcase.Blocked {
-				t.Fatalf("refused case must be BLOCKED in mode %q, got %s", tc.name, held.State)
-			}
-			records, err := s.f.cases.ListAssessments(s.f.ctx, s.c.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(records) == 0 || !strings.Contains(records[len(records)-1].RequestJSON, SubTasksRefusedImplementationReason) {
-				t.Fatalf("hold must record %q in mode %q", SubTasksRefusedImplementationReason, tc.name)
-			}
-			// The next tick skips the held case instead of failing again.
-			if _, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir()); !errors.Is(err, ErrCaseNotAtStage) {
-				t.Fatalf("second Prepare on a held case must be a stage skip in mode %q, got: %v", tc.name, err)
-			}
-			if n := s.containerCount(t); n != 0 {
-				t.Fatalf("refusal must not start any sandbox in mode %q, mock Docker created %d containers", tc.name, n)
-			}
-			var childCount int
-			if err := s.f.store.DB().QueryRowContext(s.f.ctx,
-				`SELECT count(*) FROM tasks WHERE parent_task_id = ?`, s.parentTask.ID).Scan(&childCount); err != nil {
-				t.Fatal(err)
-			}
-			if childCount != 0 {
-				t.Fatalf("refusal must not materialize child tasks in mode %q, found %d", tc.name, childCount)
-			}
-			var attemptCount int
-			if err := s.f.store.DB().QueryRowContext(s.f.ctx,
-				`SELECT count(*) FROM attempts WHERE task_id = ?`, s.parentTask.ID).Scan(&attemptCount); err != nil {
-				t.Fatal(err)
-			}
-			if attemptCount != 0 {
-				t.Fatalf("refusal before StartAttempt must not start any attempt in mode %q, found %d", tc.name, attemptCount)
-			}
-		})
-	}
-}
-
-// TestPathInOwnerScopeIgnoresSubTaskScope pins the F49 review fix in
-// pathInOwnerScope: sub_task AllowedPaths/AllowedPrefixes are model-written
-// scope, not owner scope, so a path covered only by a sub_task must not
-// validate a stored implementation record until F02 intersects the scopes.
 func TestPathInOwnerScopeIgnoresSubTaskScope(t *testing.T) {
 	impl := NewImplementer(nil, nil, nil, nil, nil)
 	plan := Plan{
@@ -993,33 +920,36 @@ func TestPathInOwnerScopeIgnoresSubTaskScope(t *testing.T) {
 		t.Fatal("owner allowed_paths must stay in scope")
 	}
 	if impl.pathInOwnerScope(plan, "pkg/alpha/a.go") {
-		t.Fatal("a path covered only by a sub_task prefix must not be in owner scope (F49; requires F02)")
+		t.Fatal("a path covered only by a sub_task prefix must not be in owner scope (F02: sub_task scope is not owner scope)")
 	}
 }
 
-// TestPathInOwnerScopeAcceptsConfiguredAllowedPaths pins that the operator's
-// agentic AllowedPaths are owner scope: the sandbox (and every fan-out child
-// that inherits them) may write them, so replay must accept them too.
+// TestPathInOwnerScopeAcceptsConfiguredAllowedPaths pins the F02
+// intersection: the operator's agentic AllowedPaths are owner scope only
+// where the plan contract also names them, so replay accepts a path in
+// both, and refuses a path the plan names but the manifest does not.
 func TestPathInOwnerScopeAcceptsConfiguredAllowedPaths(t *testing.T) {
 	impl := NewImplementer(nil, nil, nil, nil, nil).WithAgentic(AgenticConfig{AllowedPaths: []string{"README.md"}, AllowedPrefixes: []string{"internal/"}})
-	plan := Plan{Source: &PlanSource{}}
+	plan := Plan{Source: &PlanSource{AllowedPaths: []string{"README.md", "internal/x.go", "docs/x.md"}}}
 	for _, p := range []string{"README.md", "internal/x.go"} {
 		if !impl.pathInOwnerScope(plan, p) {
-			t.Fatalf("%s is configured owner scope and must be accepted", p)
+			t.Fatalf("%s is in plan and manifest scope and must be accepted", p)
 		}
 	}
 	if impl.pathInOwnerScope(plan, "docs/x.md") {
-		t.Fatal("a path outside the configured owner scope must be refused")
+		t.Fatal("a path the plan names but the manifest does not must be refused")
 	}
 	if !impl.subTaskInOwnerScope(plan, PlanSubTask{AllowedPaths: []string{"README.md"}}) {
-		t.Fatal("a sub_task limited to a configured owner path is inside owner scope")
+		t.Fatal("a sub_task limited to a path in plan and manifest scope is inside owner scope")
 	}
 }
 
 // TestLoadInputAcceptsStoredSubTasksPlan pins that the shared loader does
 // not refuse sub_tasks: code review and publication reach it through
 // loadInput, and a pre-F49 fan-out whose work is already done must still be
-// reviewed and published. The refusals sit in reviewCase and Prepare.
+// reviewed and published, subject to the unified scope at replay. F02
+// removed the refusals that used to sit in reviewCase and Prepare; the
+// loader itself never refused.
 func TestLoadInputAcceptsStoredSubTasksPlan(t *testing.T) {
 	subTasks := []PlanSubTask{{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}}}
 	s := readyFanOutStage(t, subTasks, `true`)
@@ -1032,33 +962,11 @@ func TestLoadInputAcceptsStoredSubTasksPlan(t *testing.T) {
 	}
 }
 
-// TestPrepareDoesNotHoldFinishedSubTasksImplementation pins that a pre-F49
-// implementation task that already finished is not held: replay only
-// re-reads its record, so the case can go on to code review.
-func TestPrepareDoesNotHoldFinishedSubTasksImplementation(t *testing.T) {
-	subTasks := []PlanSubTask{{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}}}
-	s := readyFanOutStage(t, subTasks, `true`)
-	impl := newFanoutImplementer(t, s.f)
-	if _, err := s.f.store.DB().ExecContext(s.f.ctx, `UPDATE tasks SET state=? WHERE task_id=?`, string(domain.TaskSucceeded), s.parentTask.ID); err != nil {
-		t.Fatal(err)
-	}
-	held, err := impl.holdSubTasksPlan(s.f.ctx, s.c, s.planObj)
-	if err != nil || held {
-		t.Fatalf("finished implementation must not be held: held=%v err=%v", held, err)
-	}
-	c, err := s.f.cases.Get(s.f.ctx, s.c.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.State != workflowcase.Active {
-		t.Fatalf("finished implementation must leave the case ACTIVE, got %s", c.State)
-	}
-}
-
 // TestFanOutRefusesSubTaskOutsideOwnerScope covers the non-greenfield case:
-// a child must not write under a model-written prefix outside the owner
-// prefixes, or the fresh run would pass while replay/resumeStaged later
-// reject the same record as exceeding owner scope.
+// a child must not write under a model-written prefix outside the unified
+// owner scope (plan ∩ manifest), or the fresh run would pass while
+// replay/resumeStaged later reject the same record as exceeding owner
+// scope. The refusal is a plain scope error, not the removed F49 refusal.
 func TestFanOutRefusesSubTaskOutsideOwnerScope(t *testing.T) {
 	subTasks := []PlanSubTask{
 		{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/alpha/"}},
@@ -1070,10 +978,14 @@ func TestFanOutRefusesSubTaskOutsideOwnerScope(t *testing.T) {
 	impl.agentic.AllowedPrefixes = []string{"internal/"}
 	parentAttempt := s.startParentAttempt(t)
 
+	// F02: the plan contract names the first sub-task's file, so the
+	// unified scope admits sub_task 0 and refuses only sub_task 1.
+	in := s.input(subTasks)
+	in.Plan.Source.AllowedPaths = append(in.Plan.Source.AllowedPaths, "internal/alpha/x.go")
 	_, err := impl.runFanOutAttempt(s.f.ctx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
-		10*time.Minute, s.input(subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
-	if !errors.Is(err, ErrSubTasksRefused) || !strings.Contains(err.Error(), "sub_task 1") {
-		t.Fatalf("expected ErrSubTasksRefused for sub_task 1, got: %v", err)
+		10*time.Minute, in, s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+	if err == nil || !strings.Contains(err.Error(), "sub_task 1 scope exceeds owner scope") {
+		t.Fatalf("expected a plain scope refusal for sub_task 1, got: %v", err)
 	}
 	if n := s.containerCount(t); n != 0 {
 		t.Fatalf("refusal must not start any sandbox, mock Docker created %d containers", n)
@@ -1089,7 +1001,10 @@ func TestFanOutRefusesSubTaskOutsideOwnerScope(t *testing.T) {
 }
 
 func TestSubTaskInOwnerScope(t *testing.T) {
-	plan := Plan{Source: &PlanSource{AllowedPaths: []string{"README.md"}}}
+	// F02: the owner scope is the plan contract intersected with the
+	// manifest scope, so the plan names internal/alpha/x.go (inside the
+	// manifest's internal/ prefix) and README.md (plan-only).
+	plan := Plan{Source: &PlanSource{AllowedPaths: []string{"internal/alpha/x.go", "README.md"}}}
 	nonGreen := NewImplementer(nil, nil, nil, nil, nil).WithAgentic(AgenticConfig{AllowedPrefixes: []string{"internal/"}})
 	green := NewImplementer(nil, nil, nil, nil, nil).WithAgentic(AgenticConfig{Greenfield: true})
 	noAgentic := NewImplementer(nil, nil, nil, nil, nil)
@@ -1105,13 +1020,14 @@ func TestSubTaskInOwnerScope(t *testing.T) {
 		{"prefix equal to owner prefix", nonGreen, PlanSubTask{AllowedPrefixes: []string{"internal"}}, true},
 		{"prefix outside owner prefix", nonGreen, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, false},
 		{"prefix sharing only a name start", nonGreen, PlanSubTask{AllowedPrefixes: []string{"internalx/"}}, false},
-		{"owner path", nonGreen, PlanSubTask{AllowedPaths: []string{"README.md"}}, true},
+		{"path in plan and manifest", nonGreen, PlanSubTask{AllowedPaths: []string{"internal/alpha/x.go"}}, true},
+		{"path in plan only", nonGreen, PlanSubTask{AllowedPaths: []string{"README.md"}}, false},
 		{"path outside owner scope", nonGreen, PlanSubTask{AllowedPaths: []string{"pkg/a.go"}}, false},
-		{"greenfield prefix", green, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, true},
-		// Thread 12: with no agentic config the guard must not approve a
-		// sub_task just because there is nothing to check it against.
-		// pathInOwnerScope returns false for the same input, so the guard
-		// agreeing would reopen the gap it was meant to close.
+		{"greenfield plan path", green, PlanSubTask{AllowedPaths: []string{"README.md"}}, true},
+		{"greenfield prefix outside plan", green, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, false},
+		// F02: with no manifest the plan contract alone bounds the scope,
+		// so a prefix inside the plan passes and one outside it fails.
+		{"nil agentic with plan prefix", noAgentic, PlanSubTask{AllowedPrefixes: []string{"internal/alpha/"}}, true},
 		{"nil agentic with prefixes", noAgentic, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, false},
 		{"nil agentic without scope", noAgentic, PlanSubTask{}, true},
 		{"nil implementer with prefixes", nilImpl, PlanSubTask{AllowedPrefixes: []string{"pkg/alpha/"}}, false},
@@ -1120,6 +1036,45 @@ func TestSubTaskInOwnerScope(t *testing.T) {
 	for _, tc := range cases {
 		if got := tc.impl.subTaskInOwnerScope(plan, tc.st); got != tc.want {
 			t.Errorf("%s: subTaskInOwnerScope = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestChildScope (F02 review round): ChildScope is the exact sandbox scope
+// of a fan-out child — the sub-task's declared scope intersected with the
+// unified owner scope, in owner order. A sub-task without its own scope
+// inherits the whole owner scope; a sub-task outside it gets an empty scope
+// (fail closed downstream), never the plan scope.
+func TestChildScope(t *testing.T) {
+	owner := PathScope{Paths: []string{"internal/alpha/x.go", "internal/beta/y.go", "README.md"}}
+	cases := []struct {
+		name string
+		st   PlanSubTask
+		want []string
+	}{
+		{"scopeless sub-task inherits whole owner scope", PlanSubTask{}, []string{"internal/alpha/x.go", "internal/beta/y.go", "README.md"}},
+		{"path subset", PlanSubTask{AllowedPaths: []string{"internal/beta/y.go"}}, []string{"internal/beta/y.go"}},
+		{"paths keep owner order", PlanSubTask{AllowedPaths: []string{"README.md", "internal/alpha/x.go"}}, []string{"internal/alpha/x.go", "README.md"}},
+		{"path in plan but outside owner scope is dropped", PlanSubTask{AllowedPaths: []string{"internal/alpha/x.go", "pkg/a.go"}}, []string{"internal/alpha/x.go"}},
+		{"prefix intersection", PlanSubTask{AllowedPrefixes: []string{"internal/alpha/"}}, []string{"internal/alpha/x.go"}},
+		{"prefix covering several owner paths", PlanSubTask{AllowedPrefixes: []string{"internal/"}}, []string{"internal/alpha/x.go", "internal/beta/y.go"}},
+		{"prefix equal to an owner path", PlanSubTask{AllowedPrefixes: []string{"README.md"}}, []string{"README.md"}},
+		{"paths and prefixes combine", PlanSubTask{AllowedPaths: []string{"README.md"}, AllowedPrefixes: []string{"internal/beta/"}}, []string{"internal/beta/y.go", "README.md"}},
+		{"paths outside scope give empty scope", PlanSubTask{AllowedPaths: []string{"pkg/a.go"}}, nil},
+		{"prefix covering nothing gives empty scope", PlanSubTask{AllowedPrefixes: []string{"pkg/"}}, nil},
+		{"prefix sharing only a name start gives empty scope", PlanSubTask{AllowedPrefixes: []string{"internalx/"}}, nil},
+	}
+	for _, tc := range cases {
+		got := owner.ChildScope(tc.st)
+		if len(got.Paths) != len(tc.want) {
+			t.Errorf("%s: ChildScope = %v, want %v", tc.name, got.Paths, tc.want)
+			continue
+		}
+		for n, p := range tc.want {
+			if got.Paths[n] != p {
+				t.Errorf("%s: ChildScope = %v, want %v", tc.name, got.Paths, tc.want)
+				break
+			}
 		}
 	}
 }
@@ -1252,91 +1207,40 @@ func (f *fanoutFixture) registerNewerRevision(t *testing.T) {
 	}
 }
 
-// TestPrepareReplaysFinishedSubTasksImplementationOutsideOwnerScope is the
-// thread 9 scenario: owner prefixes ["cmd/"], a pre-F49 plan with a
-// sub_task allowed_prefixes ["internal/"], fan-out finished with
-// ChangedPaths ["internal/x.go"] (task Succeeded). Replay must re-read the
-// stored record instead of failing every tick with "record exceeds owner
-// scope".
-func TestPrepareReplaysFinishedSubTasksImplementationOutsideOwnerScope(t *testing.T) {
-	subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
-	s := readyFanOutStage(t, subTasks, `true`)
-	impl := s.ownerPrefixesImplementer(t)
-	attempt := s.startParentAttempt(t)
-	recordID := s.storePreF49ImplementationRecord(t, attempt, "", repoworkspace.Candidate{
-		BaseSHA: s.cfg.Source.Commit, CandidateSHA: s.cfg.Source.Commit, TreeSHA: s.cfg.Source.Commit,
-		DiffHash: strings.Repeat("b", 64), ChangedPaths: []string{"internal/x.go"},
-	})
-	if _, err := s.f.verifSvc.CompleteAttempt(s.f.ctx, attempt.ID, verification.CompletionManifest{EvidenceIDs: []domain.ID{recordID}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.f.verifSvc.AcceptTask(s.f.ctx, s.parentTask.ID, verification.AcceptanceRequest{
-		VerifierID: domain.ID("box-implementation-verifier"), VerifierType: "BOX",
-		CriteriaMet: true, EvidenceIDs: []domain.ID{recordID},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
-	if err != nil {
-		t.Fatalf("Prepare must replay a finished pre-F49 fan-out instead of failing it: %v", err)
-	}
-	if !res.Reused || res.Record == nil || len(res.Record.ChangedPaths) != 1 || res.Record.ChangedPaths[0] != "internal/x.go" {
-		t.Fatalf("Prepare must reuse the stored record with its sub_task-scope path, got %+v", res)
-	}
-}
-
-// TestPrepareResumesInflightSubTasksAttemptBeforeHolding is the thread 10
+// TestPrepareRefusesStagedSubTasksRecordOutsideOwnerScope is the thread 10
 // scenario with a staged record: the pre-F49 fan-out emitted its record
 // and crashed before CompleteAttempt, so the task is still Executing with a
-// CurrentAttemptID. Prepare must resume the staged record instead of
-// holding the case and orphaning the attempt.
-func TestPrepareResumesInflightSubTasksAttemptBeforeHolding(t *testing.T) {
+// CurrentAttemptID. F02 removed the legacy scope that used to resume such
+// a record on its sub-task prefix alone: the staged record's paths sit
+// outside the unified owner scope, so resumeStaged refuses it instead of
+// resuming it, and the case is not held.
+func TestPrepareRefusesStagedSubTasksRecordOutsideOwnerScope(t *testing.T) {
 	subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
 	s := readyFanOutStage(t, subTasks, `true`)
 	impl := s.ownerPrefixesImplementer(t)
 	attempt := s.startParentAttempt(t)
 	ws, candidate := stagedWorkspace(t, s.sourceRepo, s.cfg.Source.Commit)
 	s.storePreF49ImplementationRecord(t, attempt, ws, candidate)
-	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
-	if err != nil {
-		t.Fatalf("Prepare must resume the staged pre-F49 record instead of failing it: %v", err)
+	if _, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir()); err == nil || !strings.Contains(err.Error(), "record exceeds owner scope") {
+		t.Fatalf("resumeStaged of a record outside the unified scope must fail, got err=%v", err)
 	}
-	if !res.Reused || res.Record == nil || len(res.Record.ChangedPaths) != 1 || res.Record.ChangedPaths[0] != "internal/x.go" {
-		t.Fatalf("Prepare must resume the staged record with its sub_task-scope path, got %+v", res)
-	}
-	att, err := s.f.execSvc.Attempt(s.f.ctx, attempt.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if att.State != domain.AttemptCompleted {
-		t.Fatalf("resumed attempt must be COMPLETED, got %s", att.State)
-	}
-	task, err := s.f.execSvc.Task(s.f.ctx, s.parentTask.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if task.State != domain.TaskAwaitingVerification {
-		t.Fatalf("resumed task must be AWAITING_VERIFICATION, got %s", task.State)
-	}
-	c, err := s.f.cases.Get(s.f.ctx, s.c.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.State == workflowcase.Blocked {
-		t.Fatal("resumed case must not be held")
+	if c, err := s.f.cases.Get(s.f.ctx, s.c.ID); err != nil || c.State == workflowcase.Blocked {
+		t.Fatalf("refused case must not be held: state=%s err=%v", c.State, err)
 	}
 }
 
-// TestPrepareWaitsForLeaseExpiryBeforeHoldingInflightSubTasksAttempt is the
-// thread 10 scenario with no staged record. While the attempt's lease is
-// live it may belong to a run that is still going (another process or a
-// manual summa42-box implement), so Prepare must return Busy and leave the
-// attempt alone. Once the lease has expired and RecoverExpiredLeases has made
-// the task Eligible, the next Prepare holds the case.
-func TestPrepareWaitsForLeaseExpiryBeforeHoldingInflightSubTasksAttempt(t *testing.T) {
+// TestPrepareFailsInflightSubTasksAttemptAfterLeaseExpiry is the thread 10
+// scenario with no staged record. While the attempt's lease is live it may
+// belong to a run that is still going (another process or a manual
+// summa42-box implement), so Prepare must return Busy and leave the attempt
+// alone. Once the lease has expired and RecoverExpiredLeases has made the
+// task Eligible, the next Prepare runs it through the unified owner scope:
+// the sub-task prefix sits outside the plan contract, so it fails with a
+// scope error instead of being held.
+func TestPrepareFailsInflightSubTasksAttemptAfterLeaseExpiry(t *testing.T) {
 	subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
 	s := readyFanOutStage(t, subTasks, `true`)
-	impl := newFanoutImplementer(t, s.f)
+	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
 	attempt := s.startParentAttempt(t)
 	res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
 	if err != nil || !res.Busy || res.Held {
@@ -1357,9 +1261,8 @@ func TestPrepareWaitsForLeaseExpiryBeforeHoldingInflightSubTasksAttempt(t *testi
 	if _, err := wake.New(s.f.store, s.f.clock, nil).RecoverExpiredLeases(s.f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	res, err = impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
-	if err != nil || !res.Held {
-		t.Fatalf("after lease recovery the sub_tasks case must be held: res=%+v err=%v", res, err)
+	if _, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir()); err == nil || !strings.Contains(err.Error(), "scope exceeds owner scope") {
+		t.Fatalf("after lease recovery the out-of-scope sub_tasks case must fail with a scope error, got err=%v", err)
 	}
 	task, err := s.f.execSvc.Task(s.f.ctx, s.parentTask.ID)
 	if err != nil {
@@ -1372,77 +1275,64 @@ func TestPrepareWaitsForLeaseExpiryBeforeHoldingInflightSubTasksAttempt(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held.State != workflowcase.Blocked {
-		t.Fatalf("recovered in-flight case must be BLOCKED, got %s", held.State)
+	if held.State == workflowcase.Blocked {
+		t.Fatalf("recovered out-of-scope case must not be BLOCKED, got %s", held.State)
 	}
 }
 
-// TestHoldSubTasksPlanKeepsProgressSignature pins that the hold carries the
-// case's stored ProgressSignature, like the plan-review holds: Assess writes
-// the request's signature, so without it the hold would clear the signature
-// and no-progress detection would have nothing to compare against after an
-// operator unblocks the case.
-func TestHoldSubTasksPlanKeepsProgressSignature(t *testing.T) {
-	subTasks := []PlanSubTask{{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}}}
-	s := readyFanOutStage(t, subTasks, `true`)
-	if _, err := s.f.store.DB().ExecContext(s.f.ctx, `UPDATE workflow_cases SET progress_signature=? WHERE case_id=?`, "sig-before-hold", s.c.ID); err != nil {
-		t.Fatal(err)
-	}
-	c, err := s.f.cases.Get(s.f.ctx, s.c.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	held, err := newFanoutImplementer(t, s.f).holdSubTasksPlan(s.f.ctx, c, s.planObj)
-	if err != nil || !held {
-		t.Fatalf("hold: held=%v err=%v", held, err)
-	}
-	after, err := s.f.cases.Get(s.f.ctx, s.c.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.State != workflowcase.Blocked || after.ProgressSignature != "sig-before-hold" {
-		t.Fatalf("hold must block and keep the progress signature: state=%s signature=%q", after.State, after.ProgressSignature)
-	}
-}
+// TestReplayUsesSameScopeAsCollection (F02): replay of a stored
+// implementation record uses the same unified owner scope (plan ∩ manifest)
+// as collection. A record whose paths sit inside the scope replays; a
+// pre-F49 record whose paths were covered only by a sub-task prefix —
+// outside the plan contract — is refused instead of replayed.
+func TestReplayUsesSameScopeAsCollection(t *testing.T) {
+	t.Run("in scope replays", func(t *testing.T) {
+		subTasks := []PlanSubTask{{Objective: "Write README", DoneWhen: "done", AllowedPaths: []string{"README.md"}}}
+		s := readyFanOutStage(t, subTasks, `true`)
+		impl := newFanoutImplementer(t, s.f)
+		attempt := s.startParentAttempt(t)
+		recordID := s.storePreF49ImplementationRecord(t, attempt, "", repoworkspace.Candidate{
+			BaseSHA: s.cfg.Source.Commit, CandidateSHA: s.cfg.Source.Commit, TreeSHA: s.cfg.Source.Commit,
+			DiffHash: strings.Repeat("b", 64), ChangedPaths: []string{"README.md"},
+		})
+		if _, err := s.f.verifSvc.CompleteAttempt(s.f.ctx, attempt.ID, verification.CompletionManifest{EvidenceIDs: []domain.ID{recordID}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.f.verifSvc.AcceptTask(s.f.ctx, s.parentTask.ID, verification.AcceptanceRequest{
+			VerifierID: domain.ID("box-implementation-verifier"), VerifierType: "BOX",
+			CriteriaMet: true, EvidenceIDs: []domain.ID{recordID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+		if err != nil {
+			t.Fatalf("Prepare must replay a finished record inside the owner scope: %v", err)
+		}
+		if !res.Reused || res.Record == nil || len(res.Record.ChangedPaths) != 1 || res.Record.ChangedPaths[0] != "README.md" {
+			t.Fatalf("Prepare must reuse the stored record, got %+v", res)
+		}
+	})
 
-// TestHoldSubTasksPlanOnSupersededRevision is the thread 11 scenario at
-// the site Opus flagged: the issue already has a newer revision, so Assess
-// with RequireLatestRevision would fail. The hold must still land — like
-// the plan-review hold, it carries no revision requirement — and must not
-// be reported as a policy refusal.
-//
-// Note: this tests the hold itself, not Prepare end to end. Prepare on a
-// superseded case still fails earlier, in loadInput/loadPlan with
-// "newer issue revision exists", for every plan (not only sub_tasks ones);
-// that pre-existing path is out of scope here, and the driver supersedes
-// such cases on its own tick.
-func TestHoldSubTasksPlanOnSupersededRevision(t *testing.T) {
-	subTasks := []PlanSubTask{{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}}}
-	s := readyFanOutStage(t, subTasks, `true`)
-	s.f.registerNewerRevision(t)
-	impl := newFanoutImplementer(t, s.f)
-	held, err := impl.holdSubTasksPlan(s.f.ctx, s.c, s.planObj)
-	if err != nil {
-		t.Fatalf("hold must land even on a superseded revision, got: %v", err)
-	}
-	if errors.Is(err, ErrSubTasksRefused) {
-		t.Fatal("a stale-revision hold must not be labelled a policy refusal")
-	}
-	if !held {
-		t.Fatal("superseded-revision sub_tasks case must be held")
-	}
-	heldCase, err := s.f.cases.Get(s.f.ctx, s.c.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if heldCase.State != workflowcase.Blocked {
-		t.Fatalf("superseded-revision sub_tasks case must be BLOCKED, got %s", heldCase.State)
-	}
-	records, err := s.f.cases.ListAssessments(s.f.ctx, s.c.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(records) == 0 || !strings.Contains(records[len(records)-1].RequestJSON, SubTasksRefusedImplementationReason) {
-		t.Fatalf("hold must record %q", SubTasksRefusedImplementationReason)
-	}
+	t.Run("out of scope refused", func(t *testing.T) {
+		subTasks := []PlanSubTask{{Objective: "Write internal/alpha", DoneWhen: "done", AllowedPrefixes: []string{"internal/"}}}
+		s := readyFanOutStage(t, subTasks, `true`)
+		impl := newFanoutImplementer(t, s.f)
+		attempt := s.startParentAttempt(t)
+		recordID := s.storePreF49ImplementationRecord(t, attempt, "", repoworkspace.Candidate{
+			BaseSHA: s.cfg.Source.Commit, CandidateSHA: s.cfg.Source.Commit, TreeSHA: s.cfg.Source.Commit,
+			DiffHash: strings.Repeat("b", 64), ChangedPaths: []string{"internal/x.go"},
+		})
+		if _, err := s.f.verifSvc.CompleteAttempt(s.f.ctx, attempt.ID, verification.CompletionManifest{EvidenceIDs: []domain.ID{recordID}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.f.verifSvc.AcceptTask(s.f.ctx, s.parentTask.ID, verification.AcceptanceRequest{
+			VerifierID: domain.ID("box-implementation-verifier"), VerifierType: "BOX",
+			CriteriaMet: true, EvidenceIDs: []domain.ID{recordID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir()); err == nil || !strings.Contains(err.Error(), "record exceeds owner scope") {
+			t.Fatalf("replay of a record outside the unified scope must fail, got err=%v", err)
+		}
+	})
 }

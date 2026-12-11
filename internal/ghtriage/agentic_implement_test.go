@@ -211,3 +211,165 @@ func (*nopUsageSink) SettleRequest(context.Context, domain.ID, domain.ID, string
 func (*nopUsageSink) RecordEgressDenied(context.Context, domain.ID, string, string) error {
 	return nil
 }
+
+// writeAgenticMockDocker writes the mock Docker binary the single-sandbox
+// agentic path shells out to, parameterized by the file the fake agent
+// commits inside /workspace. It mirrors the mock in
+// TestAgentCanBuildAndRunTestsInsideAndResultIsReadFromGitNotFromAgentClaim:
+// image inspection, container create/inspect/start, and an export step that
+// bundles the agent's commit. Every invocation is appended to dockerLog.
+func writeAgenticMockDocker(t *testing.T, tmp, digest, dockerLog, commit, writtenFile string) string {
+	t.Helper()
+	mockDocker := filepath.Join(tmp, "docker")
+	script := `#!/bin/sh
+set -eu
+cmd="$1"
+shift
+echo "$cmd $*" >> "` + dockerLog + `"
+case "$cmd" in
+  info) echo "29.1.3" ;;
+  image)
+    cat <<'EOF'
+[{"Id":"sha256:` + digest + `","Config":{"Entrypoint":["/usr/local/bin/s42-entrypoint"],"Volumes":null}}]
+EOF
+    ;;
+  create)
+    cidfile=""
+    for arg in "$@"; do
+      case "$arg" in --cidfile=*) cidfile="${arg#--cidfile=}" ;; esac
+    done
+    printf 'cid-impl-%s\n' "$(wc -l < "` + dockerLog + `")" > "$cidfile"
+    cat "$cidfile"
+    ;;
+  inspect)
+    cid="$1"
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "$out_src" ]; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif [ -n "$proxy_src" ]; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}]}]
+EOF
+    else
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true}]}]
+EOF
+    fi
+    ;;
+  start)
+    last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+    proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    if [ -n "$out_src" ]; then
+      git -C "$ws_src" bundle create "$out_src/candidate.bundle" "` + commit + `..HEAD"
+    elif [ -n "$proxy_src" ]; then
+      if env | grep -q 'sk-ant-live-secret'; then echo "LEAKED_CREDENTIAL" >&2; exit 9; fi
+      python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
+      printf 'package test\n// agentic built and tested\n' > "$ws_src/` + writtenFile + `"
+      git -C "$ws_src" add ` + writtenFile + `
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "agentic change"
+      echo '{"summary":"FAKE_CLAIM: edited other.go","all_passed":true}'
+    else
+      echo "OK"
+    fi
+    ;;
+  kill|rm) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(mockDocker, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return mockDocker
+}
+
+// TestAgenticCandidateOutsidePlanScopeRefused (F02): the agent's candidate
+// edits a file the manifest allows but the grounded plan contract never
+// named, so the unified owner scope (plan ∩ manifest) refuses the candidate
+// at collection instead of letting it through on the manifest scope alone.
+func TestAgenticCandidateOutsidePlanScopeRefused(t *testing.T) {
+	f, cfg, caseID := readyImplementation(t)
+	tmp := t.TempDir()
+	digest := strings.Repeat("c", 64)
+	dockerLog := filepath.Join(tmp, "agent-impl.log")
+	mockDocker := writeAgenticMockDocker(t, tmp, digest, dockerLog, cfg.Source.Commit, "other.go")
+
+	// Set a host credential env variable that MUST NOT enter the sandbox.
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
+
+	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		Mode:         "required",
+		DockerBinary: mockDocker,
+		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:   "/usr/local/bin/s42-entrypoint",
+		CostControl:  "PREPAID_QUOTA",
+		Model:        "claude-sonnet-4-5",
+		// Manifest scope is WIDER than the plan contract: it allows other.go,
+		// which the plan (code.go, code_test.go) never named.
+		AllowedPaths:  append(append([]string(nil), cfg.AllowedPaths...), "other.go"),
+		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:     &nopUsageSink{},
+		WatchInterval: 100 * time.Millisecond,
+		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+			if !inspectOK || !egressOK {
+				return nil, errors.New("not verified")
+			}
+			return []string{"-p", "--model", model, "--dangerously-skip-permissions"}, nil
+		},
+	})
+
+	if _, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "exceeds allowed paths/prefixes") {
+		t.Fatalf("expected collection refusal for a candidate outside the plan scope, got err=%v", err)
+	}
+}
+
+// TestEmptyScopeRefuses (F02): the plan contract and the manifest scope are
+// disjoint, so the unified owner scope is empty and the run must fail closed
+// before any sandbox starts — no attempt is consumed and no container is
+// created (the Docker log may hold only the provider availability probe).
+func TestEmptyScopeRefuses(t *testing.T) {
+	f, cfg, caseID := readyImplementation(t)
+	tmp := t.TempDir()
+	digest := strings.Repeat("c", 64)
+	dockerLog := filepath.Join(tmp, "agent-impl.log")
+	mockDocker := writeAgenticMockDocker(t, tmp, digest, dockerLog, cfg.Source.Commit, "code.go")
+
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
+
+	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		Mode:         "required",
+		DockerBinary: mockDocker,
+		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:   "/usr/local/bin/s42-entrypoint",
+		CostControl:  "PREPAID_QUOTA",
+		Model:        "claude-sonnet-4-5",
+		// Manifest scope is disjoint from the plan contract (code.go,
+		// code_test.go): the intersection is empty.
+		AllowedPaths:  []string{"other.go"},
+		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:     &nopUsageSink{},
+		WatchInterval: 100 * time.Millisecond,
+		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+			if !inspectOK || !egressOK {
+				return nil, errors.New("not verified")
+			}
+			return []string{"-p", "--model", model, "--dangerously-skip-permissions"}, nil
+		},
+	})
+
+	if _, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "empty owner scope") {
+		t.Fatalf("expected empty-scope refusal before any sandbox starts, got err=%v", err)
+	}
+	log, err := os.ReadFile(dockerLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(log), "create ") {
+		t.Fatalf("empty scope must refuse before any sandbox container is created, docker log:\n%s", log)
+	}
+}

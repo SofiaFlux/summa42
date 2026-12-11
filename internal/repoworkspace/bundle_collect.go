@@ -402,7 +402,12 @@ func isSuspiciousRepoControlPath(p string) bool {
 }
 
 func pathPermitted(p string, opts CollectBundleOptions) bool {
-	if opts.Greenfield || (len(opts.AllowedPaths) == 0 && len(opts.AllowedPrefixes) == 0) {
+	// F02 (C5:22): an empty scope refuses everything — a bundle collected
+	// with no allowed paths, no allowed prefixes and no greenfield has
+	// nothing it may contain. Greenfield still allows every non-pipeline
+	// path (pipeline paths are filtered where the bundle is collected,
+	// not here).
+	if opts.Greenfield {
 		return true
 	}
 	for _, ap := range opts.AllowedPaths {

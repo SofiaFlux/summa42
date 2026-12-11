@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -38,14 +37,15 @@ func (i *Implementer) runFanOutAttempt(
 	fail func(error) (ImplementationResult, error),
 ) (ImplementationResult, error) {
 	subTasks := input.Plan.SubTasks
-	// F49/F00(b): a child may write only inside the owner scope. Without
-	// this, a non-greenfield child could commit under its own model-written
-	// prefix, the fresh run would pass, and replay/resumeStaged would later
-	// reject the same record as exceeding owner scope. Refuse before any
-	// child task exists. F02 replaces this with a real scope intersection.
+	// F02: a child may write only inside the unified owner scope
+	// (plan ∩ manifest, minus pipeline paths). Without this, a
+	// non-greenfield child could commit under its own model-written
+	// prefix, the fresh run would pass, and replay/resumeStaged would
+	// later reject the same record as exceeding owner scope. Refuse
+	// before any child task exists, with a plain scope error.
 	for idx, st := range subTasks {
 		if !i.subTaskInOwnerScope(input.Plan, st) {
-			return fail(fmt.Errorf("sub_task %d scope exceeds owner scope: %w", idx, ErrSubTasksRefused))
+			return fail(fmt.Errorf("sub_task %d scope exceeds owner scope", idx))
 		}
 	}
 	childTasks := make([]domain.Task, len(subTasks))
@@ -131,17 +131,14 @@ func (i *Implementer) runFanOutAttempt(
 				return
 			}
 
-			allowedPaths := st.AllowedPaths
-			allowedPrefixes := st.AllowedPrefixes
-			greenfield := i.agentic.Greenfield
-			if len(allowedPaths) == 0 && len(allowedPrefixes) == 0 && !greenfield {
-				allowedPaths = i.agentic.AllowedPaths
-				allowedPrefixes = i.agentic.AllowedPrefixes
-			}
-			// If subtask specifies its own prefix/path narrowing inside a greenfield parent, enforce it!
-			if len(allowedPaths) > 0 || len(allowedPrefixes) > 0 {
-				greenfield = false
-			}
+			// F02: the child sandbox writes exactly the sub-task scope
+			// intersected with the unified owner scope — no manifest
+			// inheritance, no greenfield carry-over. A sub-task without
+			// its own scope inherits the whole owner scope.
+			childScope := OwnerScope(input.Plan, i.agentic).ChildScope(st)
+			allowedPaths := childScope.Paths
+			allowedPrefixes := []string(nil)
+			greenfield := false
 
 			childWorkRepo, childCollected, execErr := i.executeSandboxBundleAttempt(fanCtx, sandboxBundleParams{
 				c:               c,
@@ -237,42 +234,23 @@ func (i *Implementer) runFanOutAttempt(
 }
 
 // subTaskInOwnerScope reports whether every path a sub_task may write is
-// also in the owner scope that pathInOwnerScope later checks the merged
-// record against. A sub_task without its own scope inherits the owner scope.
+// also in the unified owner scope (F02) that pathInOwnerScope later checks
+// the merged record against. A sub-task without its own scope inherits the
+// owner scope: its paths were already checked above, and an empty scope
+// refuses everything at the runAgenticAttempt gate.
 func (i *Implementer) subTaskInOwnerScope(plan Plan, st PlanSubTask) bool {
+	var manifest *AgenticConfig
+	if i != nil {
+		manifest = i.agentic
+	}
+	scope := OwnerScope(plan, manifest)
 	for _, p := range st.AllowedPaths {
-		if !i.pathInOwnerScope(plan, p) {
+		if !scope.Contains(p) {
 			return false
 		}
 	}
-	if len(st.AllowedPrefixes) == 0 {
-		// No prefixes of its own: the sub_task inherits the owner scope
-		// (its paths were already checked above).
-		return true
-	}
-	if i == nil || i.agentic == nil {
-		// Without an owner scope to check against, a sub_task carrying
-		// prefixes cannot be shown inside it. Approving it here would
-		// reopen the guard/replay gap this check exists to close:
-		// pathInOwnerScope returns false for the same input.
-		return false
-	}
-	if i.agentic.Greenfield {
-		// Greenfield owner scope is every non-protected path; the merged
-		// record is still checked path by path in validateImplementationRecord.
-		return true
-	}
 	for _, pref := range st.AllowedPrefixes {
-		clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
-		inside := false
-		for _, owner := range i.agentic.AllowedPrefixes {
-			o := strings.TrimSuffix(strings.TrimSpace(owner), "/")
-			if o != "" && clean != "" && (clean == o || strings.HasPrefix(clean, o+"/")) {
-				inside = true
-				break
-			}
-		}
-		if !inside {
+		if !scope.PrefixInside(pref) {
 			return false
 		}
 	}
