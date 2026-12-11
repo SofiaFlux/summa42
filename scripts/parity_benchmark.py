@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -311,6 +312,40 @@ def run_bare_task(
     return result
 
 
+def run_summa42_acceptance(
+    image: str,
+    checkout: str,
+    acceptance_argv: list[str],
+    acceptance_timeout_seconds: int = 900,
+) -> int:
+    """Run the task's acceptance command in the same image on the candidate checkout.
+
+    This is the Summa42 half's measure of "completed": the same `acceptance_argv`
+    the bare half runs, in the same pinned image, against a checkout of the
+    Summa42 candidate commit. Returns the acceptance exit code.
+    """
+    if not Path(checkout).is_absolute():
+        raise ValueError("candidate checkout must be an absolute path")
+    if not isinstance(acceptance_argv, list) or not acceptance_argv:
+        raise ValueError("acceptance_argv must be a non-empty list")
+    name = f"s42-parity-s42-accept-{os.getpid()}"
+    with tempfile.TemporaryDirectory(prefix="s42-parity-s42-accept-") as proxy_dir:
+        acceptance = run_container(
+            build_bare_sandbox_docker_cmd(
+                image=image,
+                workspace=checkout,
+                proxy_dir=proxy_dir,
+                harness_argv=[str(part) for part in acceptance_argv],
+                wall_seconds=acceptance_timeout_seconds,
+                name=name,
+            ),
+            stdin_bytes=b"",
+            timeout=acceptance_timeout_seconds + 120,
+            name=name,
+        )
+    return acceptance.returncode
+
+
 def fetch_case_report(
     case_id: str,
     summa42_bin: str = "summa42",
@@ -338,17 +373,28 @@ def summarize_case_comparison(
     category: str,
     bare_result: dict[str, Any],
     case_report: dict[str, Any],
+    summa42_acceptance_exit_code: int | None = None,
 ) -> dict[str, Any]:
-    """Build one parity comparison row from bare baseline + real case report."""
+    """Build one parity comparison row from bare baseline + real case report.
+
+    `summa42_completed` is defined by the acceptance run on the Summa42
+    candidate checkout, not by the case state alone: a case in
+    READY_FOR_VERIFICATION whose acceptance fails is not completed. A
+    candidate state with no measured acceptance is not completed either.
+    """
     model_total = case_report.get("model_total") or {}
     interventions = case_report.get("owner_interventions") or {}
     waiting_on = case_report.get("waiting_on") or []
     s42_state = str(case_report.get("state") or "")
-    s42_completed = s42_state in {"CLOSED", "READY_FOR_VERIFICATION"}
+    has_candidate = s42_state in {"CLOSED", "READY_FOR_VERIFICATION"}
+    s42_completed = has_candidate and summa42_acceptance_exit_code == 0
     bare_completed = bool(bare_result.get("completed", False))
     gap = ""
     if bare_completed and not s42_completed:
-        gap = str(bare_result.get("gap_cause") or f"summa42 state={s42_state}")
+        gap = str(
+            bare_result.get("gap_cause")
+            or f"summa42 state={s42_state}, acceptance exit={summa42_acceptance_exit_code}"
+        )
     return {
         "task": task_name,
         "category": category,
@@ -359,6 +405,7 @@ def summarize_case_comparison(
         "summa42_case_id": case_report.get("case_id", ""),
         "summa42_state": s42_state,
         "summa42_completed": s42_completed,
+        "summa42_acceptance_exit_code": summa42_acceptance_exit_code,
         "summa42_wall_seconds": float(case_report.get("wall_seconds", 0.0)),
         "summa42_input_tokens": int(model_total.get("input_tokens", 0)),
         "summa42_output_tokens": int(model_total.get("output_tokens", 0)),
@@ -418,12 +465,50 @@ def harvest_benchmark(
                     "record real measurements (R4), do not leave zeros"
                 )
         report = fetch_case_report(item["case_id"], summa42_bin=summa42_bin, home=home)
+        state = str(report.get("state") or "")
+        acceptance_exit_code: int | None = None
+        if state in {"CLOSED", "READY_FOR_VERIFICATION"}:
+            checkout = item.get("summa42_checkout")
+            if not checkout:
+                raise ValueError(
+                    f"task {item['name']!r} is {state} but the spec has no "
+                    "'summa42_checkout': the Summa42 candidate must be scored "
+                    "by its acceptance run (F09)"
+                )
+            checkout_path = Path(str(checkout))
+            if not checkout_path.is_absolute():
+                checkout_path = spec_path.parent / checkout_path
+            if not checkout_path.is_dir():
+                raise ValueError(
+                    f"task {item['name']!r} summa42_checkout "
+                    f"{str(checkout_path)!r} is not a directory"
+                )
+            acceptance_argv = item.get("acceptance_argv")
+            if not isinstance(acceptance_argv, list) or not acceptance_argv:
+                raise ValueError(
+                    f"task {item['name']!r} needs a non-empty acceptance_argv list"
+                )
+            image = str(spec.get("image") or "")
+            if REQUIRED_IMAGE_DIGEST_MARKER not in image:
+                raise ValueError(
+                    "spec 'image' must be pinned by @sha256: digest so both "
+                    "halves run in the same image (F09)"
+                )
+            acceptance_exit_code = run_summa42_acceptance(
+                image=image,
+                checkout=str(checkout_path.resolve()),
+                acceptance_argv=[str(part) for part in acceptance_argv],
+                acceptance_timeout_seconds=int(
+                    item.get("acceptance_timeout_seconds", 900)
+                ),
+            )
         rows.append(
             summarize_case_comparison(
                 task_name=item["name"],
                 category=item["category"],
                 bare_result=bare,
                 case_report=report,
+                summa42_acceptance_exit_code=acceptance_exit_code,
             )
         )
     return rows
