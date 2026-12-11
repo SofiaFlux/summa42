@@ -130,6 +130,8 @@ class ParityBenchmarkTests(unittest.TestCase):
 
     def test_harvest_reads_bare_result_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "candidate"
+            checkout.mkdir()
             spec_path = Path(tmp) / "spec.json"
             (Path(tmp) / "bare.json").write_text(
                 json.dumps(
@@ -145,11 +147,14 @@ class ParityBenchmarkTests(unittest.TestCase):
             spec_path.write_text(
                 json.dumps(
                     {
+                        "image": "ghcr.io/sofiaflux/sandbox@sha256:" + "a" * 64,
                         "tasks": [
                             {
                                 "name": "feature-1",
                                 "category": "feature",
                                 "case_id": "case_2",
+                                "acceptance_argv": ["go", "test", "./..."],
+                                "summa42_checkout": str(checkout),
                                 "bare_result_file": "bare.json",
                             }
                         ]
@@ -170,6 +175,79 @@ class ParityBenchmarkTests(unittest.TestCase):
                 rows = parity_benchmark.harvest_benchmark(spec_path)
             self.assertEqual(rows[0]["bare_wall_seconds"], 61.5)
             self.assertEqual(rows[0]["summa42_completed"], True)
+
+    def test_summa42_completed_requires_acceptance_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "candidate"
+            checkout.mkdir()
+            spec_path = Path(tmp) / "spec.json"
+            image = "ghcr.io/sofiaflux/sandbox@sha256:" + "a" * 64
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "image": image,
+                        "tasks": [
+                            {
+                                "name": "bugfix-1",
+                                "category": "bugfix",
+                                "case_id": "case_1",
+                                "acceptance_argv": ["go", "test", "./..."],
+                                "summa42_checkout": str(checkout),
+                                "bare_result": {
+                                    "completed": True,
+                                    "wall_seconds": 42.0,
+                                    "input_tokens": 1000,
+                                    "output_tokens": 300,
+                                },
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_report = {
+                "case_id": "case_1",
+                "state": "READY_FOR_VERIFICATION",
+                "wall_seconds": 55.0,
+                "model_total": {"input_tokens": 1200, "output_tokens": 400},
+                "owner_interventions": {"total": 0},
+                "waiting_on": [],
+            }
+
+            def run_harvest(acceptance_exit):
+                seen_cmds = []
+
+                def fake_run(cmd, **kwargs):
+                    seen_cmds.append(cmd)
+                    if cmd[0] == "summa42":
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=json.dumps(fake_report),
+                            stderr="",
+                        )
+                    return mock.Mock(
+                        returncode=acceptance_exit, stdout=b"", stderr=b""
+                    )
+
+                with mock.patch(
+                    "parity_benchmark.subprocess.run", side_effect=fake_run
+                ):
+                    rows = parity_benchmark.harvest_benchmark(spec_path)
+                return rows, seen_cmds
+
+            rows, cmds = run_harvest(1)
+            self.assertEqual(rows[0]["summa42_state"], "READY_FOR_VERIFICATION")
+            self.assertFalse(rows[0]["summa42_completed"])
+            self.assertEqual(rows[0]["summa42_acceptance_exit_code"], 1)
+            docker_cmds = [cmd for cmd in cmds if cmd[0] == "docker"]
+            self.assertEqual(len(docker_cmds), 1)
+            self.assertIn(image, docker_cmds[0])
+            self.assertIn(f"type=bind,src={checkout},dst=/workspace", docker_cmds[0])
+            self.assertEqual(docker_cmds[0][-3:], ["go", "test", "./..."])
+
+            rows, _ = run_harvest(0)
+            self.assertEqual(rows[0]["summa42_acceptance_exit_code"], 0)
+            self.assertTrue(rows[0]["summa42_completed"])
 
     def test_harvest_uses_real_case_report_json_and_records_gap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
