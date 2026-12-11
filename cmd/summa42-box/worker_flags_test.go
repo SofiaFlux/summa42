@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"testing"
@@ -25,9 +26,82 @@ func TestParseWorkerFlagsDefaults(t *testing.T) {
 	}
 }
 
+// Opus re-review of #204 (F05), thread 23: running a manifest-less
+// Project must not be reachable from the CLI. The coordinator opts in on
+// the pass context (withManifestlessOptIn); run-worker has no flag for it.
+func TestParseWorkerFlagsHasNoManifestlessFlag(t *testing.T) {
+	_, err := parseWorkerFlagsCtx(context.Background(), []string{"--workspace-root=/tmp/ws", "--project-id=project_default", "--allow-manifest-less"})
+	if err == nil || !strings.Contains(err.Error(), "allow-manifest-less") {
+		t.Fatalf("parseWorkerFlagsCtx(--allow-manifest-less) err = %v, want an unknown-flag error", err)
+	}
+	if manifestlessOptIn(context.Background()) {
+		t.Fatal("a plain context carries the manifest-less opt-in")
+	}
+	if !manifestlessOptIn(withManifestlessOptIn(context.Background())) {
+		t.Fatal("withManifestlessOptIn did not set the opt-in")
+	}
+}
+
 func TestParseWorkerFlagsRejectsNonPositivePoll(t *testing.T) {
 	if _, _, _, err := parseWorkerFlags([]string{"--poll-interval=0"}); err == nil {
 		t.Fatal("expected error for zero poll interval")
+	}
+}
+
+// F05: multi-project serve scopes a pass with --project-id, which the worker
+// carries to the scheduler; --project (manifest expansion) and --project-id
+// together are refused before the expansion can drop the id.
+func TestParseWorkerFlagsAcceptsProjectID(t *testing.T) {
+	wf, err := parseWorkerFlagsCtx(context.Background(), []string{"--workspace-root=/tmp/ws", "--project-id=project_alpha"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wf.projectID != "project_alpha" {
+		t.Fatalf("projectID = %q, want project_alpha", wf.projectID)
+	}
+	if wf.projectSlug != "" {
+		t.Fatalf("projectSlug = %q, want empty", wf.projectSlug)
+	}
+}
+
+func TestParseWorkerFlagsRejectsProjectWithProjectID(t *testing.T) {
+	_, err := parseWorkerFlagsCtx(context.Background(), []string{"--project", "alpha", "--project-id=project_alpha", "--once"})
+	if err == nil {
+		t.Fatal("expected an error for --project combined with --project-id")
+	}
+	if !strings.Contains(err.Error(), "--project-id") {
+		t.Fatalf("error = %q, want it to name --project-id", err)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 11: the old hasProjectIDFlag helper
+// missed Go's single-dash form -project-id=..., which only the generic
+// --project rejection in resolveManifestFlagArgs caught. Removing the helper
+// must not regress that case.
+func TestParseWorkerFlagsRejectsProjectWithSingleDashProjectID(t *testing.T) {
+	_, err := parseWorkerFlagsCtx(context.Background(), []string{"--project", "alpha", "-project-id=project_alpha", "--once"})
+	if err == nil {
+		t.Fatal("expected an error for --project combined with -project-id")
+	}
+	if !strings.Contains(err.Error(), "--project-id") {
+		t.Fatalf("error = %q, want it to name --project-id", err)
+	}
+}
+
+// Opus re-review of #204 (F05), thread 8: an empty --project-id silently
+// disabled scoping and the worker leased every Project's tasks. A flag that
+// was set but trims to blank is a misconfiguration, not "no filter".
+func TestParseWorkerFlagsRejectsBlankProjectID(t *testing.T) {
+	for _, args := range [][]string{
+		{"--workspace-root=/tmp/ws", "--project-id="},
+		{"--workspace-root=/tmp/ws", "--project-id", "  "},
+		{"--workspace-root=/tmp/ws", "-project-id="},
+	} {
+		if _, err := parseWorkerFlagsCtx(context.Background(), args); err == nil {
+			t.Fatalf("parseWorkerFlagsCtx(%v) = nil, want an error naming --project-id", args)
+		} else if !strings.Contains(err.Error(), "--project-id") {
+			t.Fatalf("parseWorkerFlagsCtx(%v) error = %q, want it to name --project-id", args, err)
+		}
 	}
 }
 

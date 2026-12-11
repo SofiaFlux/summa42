@@ -68,6 +68,29 @@ func parsedPipeline(t *testing.T, args []string) (*pipeline, *bytes.Buffer) {
 	return p, &stderr
 }
 
+// Opus re-review of #204 (F05), thread 18: projectIDFromArgs did not
+// handle the single-dash -project-id=x form, so a recover stage with that
+// argv would silently run unscoped. Every dash form must resolve the id.
+func TestProjectIDFromArgsForms(t *testing.T) {
+	cases := []struct {
+		args []string
+		want domain.ID
+	}{
+		{[]string{"--project-id=project_alpha"}, "project_alpha"},
+		{[]string{"--project-id", "project_alpha"}, "project_alpha"},
+		{[]string{"-project-id=project_alpha"}, "project_alpha"},
+		{[]string{"-project-id", "project_alpha"}, "project_alpha"},
+		{[]string{"--project-id=  project_alpha  "}, "project_alpha"},
+		{[]string{"--once"}, ""},
+		{[]string{}, ""},
+	}
+	for _, c := range cases {
+		if got := projectIDFromArgs(c.args); got != c.want {
+			t.Fatalf("projectIDFromArgs(%v) = %q, want %q", c.args, got, c.want)
+		}
+	}
+}
+
 func TestPipelineStageErrorDoesNotSkipLaterStages(t *testing.T) {
 	p, stderr := parsedPipeline(t, validPipelineArgs(t))
 	f := &fakePipeline{fail: map[string]error{"plan": errors.New("model timed out\nsecond line")}}
@@ -226,6 +249,30 @@ func TestRunGHImplementBusyExitsThree(t *testing.T) {
 	}
 	if err := implementOutcome(ghtriage.ImplementationResult{}); exitStatus(err, &bytes.Buffer{}) != 0 {
 		t.Fatalf("idle implement err = %v", err)
+	}
+}
+
+// F02 removed the F49 distinct failure for a held sub_tasks plan: a hold
+// waits for the Owner and is a normal exit, like the dependency-gate hold.
+func TestRunGHImplementHeldSucceeds(t *testing.T) {
+	err := implementOutcome(ghtriage.ImplementationResult{Held: true, HeldReason: "implementation-held:waiting", EvidenceID: "plan-1"})
+	if err != nil {
+		t.Fatalf("held implement err = %v, want nil", err)
+	}
+	if code := exitStatus(err, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("held implement exit = %d, want 0", code)
+	}
+}
+
+// A dependency-gate hold waits for the Owner; it was a normal exit before
+// F49 and must stay one, not be reported as a sub_tasks refusal.
+func TestRunGHImplementDependencyHoldSucceeds(t *testing.T) {
+	err := implementOutcome(ghtriage.ImplementationResult{Held: true, HeldReason: "implementation-held:new-dependency (1 new dependency packets)", EvidenceID: "gate-1"})
+	if err != nil {
+		t.Fatalf("dependency hold err = %v, want nil", err)
+	}
+	if code := exitStatus(err, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("dependency hold exit = %d, want 0", code)
 	}
 }
 

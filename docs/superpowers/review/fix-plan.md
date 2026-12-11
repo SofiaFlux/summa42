@@ -1,0 +1,603 @@
+# Review results, recommendations and fix plan
+
+Scope: every change from the development plan (`2db7d4a`, 2026-11-11) to `c68858f` (2026-12-03), reviewed in eight
+clusters. The findings are in `C1.md` to `C8.md` in this directory. A reference like `C5.md:21` points to the finding
+that starts at that line.
+
+This file has three parts:
+
+1. Verdicts and a recommendation for each review.
+2. Rules for the agent that fixes the code. They are written so that Sonnet or a cheaper model can follow them.
+3. Fix cards, in order of execution.
+
+## 1. Verdicts and recommendations
+
+| Cluster | Scope | Verdict | H | Recommendation |
+|---|---|---|---|---|
+| C5 | M1A-T3 agentic implement | BLOCK | 3 | Do not run `agentic: required/preferred` on any real repository until F01, F02, F10 to F14 are merged. Mark the README row "partly wired" now (F48). |
+| C6 | M1A-T4 checkpoints, T7 dependency gate, T5 large/greenfield | BLOCK | 2 | Get the Owner's decision on the T5 spec first (F00). Then close the two holes that widen authority: F02 (sub-task scope) and F03 (dependency gate fails open). Until then, keep `publish_mode: git_push` and fan-out disabled in manifests. |
+| C8 | M2 Projects | REVISE | 3 | Run multi-project `serve` with one Project only until F05 and F06 are merged. Do not use `data_class: private` with fallback reviewers until F07 is merged. |
+| C4 | M1A-T2 leases, M1A-T8 proxy | REVISE | 1 | M1A-T2 is fine and can stay. The proxy needs F04 (one line, do it first), then F18 to F22. |
+| C3 | M9 containment | REVISE | 1 | F08 is a one-line fix that unblocks every install, so do it immediately. The rest are hardening (F34 to F37). |
+| C7 | M1A-T6 parity benchmark, #193 audit | REVISE | 1 | Do not start live benchmark runs until F09 and F45 are merged: the numbers would favour Summa42 for the wrong reasons. Correct the README claims now (F48). |
+| C1 | #186 guardrails, backups, notifications | REVISE | 0 | The gates work. The real control (CODEOWNERS and required checks) is narrower than the gate, which needs the Owner (F41, F42). Do not rely on `backup restore` for a live recovery until F43 is merged. |
+| C2 | Approval outlives Attempt | REVISE | 0 | The core is sound. Add the missing lifecycle (F38 to F40). These are small, low-risk cards. |
+
+General observations, for the next round of implementation:
+
+- **Mock-only tests.** The main pattern behind the BLOCKs is that tests passed against a fake `docker`, a stub runner or a direct function call, while the production path was never exercised. A new card should not be accepted without one test that goes through the `cmd/` entry point (R3) and, for OCI, one real-daemon test (F12).
+- **Fail-open defaults.** These recur in 8 places: errors swallowed with `_ =`, a nil recorder, a missing file read as an empty list, and an interface check that returns "allow". Section 2 makes "fail closed on error" a rule for every card.
+- **Claim drift.** The README and `current_state.md` were updated to "Runs" on the strength of mock tests. F48 fixes the text now, and each card updates its own README row when it lands.
+- **Process.** The T5 BUILD cards merged on a spec still marked Draft (R10). Several commits exceed R8. Several named card tests do not exist. The fixer should check the card's named tests as part of Done.
+
+## 2. Rules for the fixing agent
+
+Read this section and AGENTS.md before every card. Plan rules R1 to R12 still apply.
+
+1. **One card per branch and draft PR.** Branch name: `fix/<card-id>-<short-name>`, from the current `main`. Do not mix cards.
+2. **Test first.** Write the test named in the card. Run it and see it fail for the reason the finding gives. Then change the code. Then see the test pass. Paste both runs, the failing one and the passing one, into the PR body.
+3. **Stay inside the card.** Change only the files the card lists, plus their `_test.go` files. If a fix needs another file, stop and write down why in the PR. Do not refactor nearby code.
+4. **Fail closed.** When something cannot be read, parsed, verified or recorded, return an error, hold or refuse. Never `continue`, never `_ =` on a gate, and never default to "allow".
+5. **Verification before Done:**
+   ```
+   export GOCACHE=/tmp/summa42-full-go-cache
+   gofmt -l . ; go build ./... && go vet ./... && go test ./<touched packages> -count=1
+   ```
+   As root, tests that use `summa42-validate-test` fail with "can read ... refusing to start". That is environment noise. Run those tests as a non-root user, or say in the PR that they could not run. Never mark them as passed.
+6. **Docs.** If the card changes behaviour that README.md or `docs/superpowers/specs/current_state.md` describes, fix that sentence in the same PR. Run `python3 scripts/verify_docs.py <changed .md files>`.
+7. **Tiers.** Each card has a tier:
+   - `S`: Sonnet or a cheaper model can do it alone.
+   - `S+`: Sonnet does it, and Opus (or a second, different model) reviews the diff before merge.
+   - `O`: needs a design decision. Opus or the Owner writes a short decision note first, in the card's PR or a spec amendment. After that, the build part is `S`.
+   - `OWNER`: touches a protected path (R5), or needs the Owner's signature or decision. Prepare the PR, but do not merge it.
+
+   A weaker model must skip `O` and `OWNER` cards rather than guess. Section 2.1 lists exactly when to stop and hand over.
+8. **Ordering.** Waves run in order. Cards inside a wave are independent unless `After:` says otherwise, so they can be done in parallel or in any order.
+9. **Done.** The card is done when all of these hold: its test passes, verification passes, the docs are fixed, and the finding lines in the card are addressed. Then set the card's status in the table at the end of this file.
+
+### 2.1 Stop and hand over to Opus
+
+This applies to Antigravity, Gemini, Sonnet, DeepSeek, Big Pickle and every other model that is not Opus. When any
+trigger below fires, **stop writing code at once**. Do not try a workaround, do not guess, and do not "fix it a little".
+Write the handover described below, set the card's status to `needs Opus`, and end the session. Stopping is the correct
+outcome, not a failure.
+
+**Stop before starting the card if:**
+
+- S1. The card's tier is `O`, and the card's PR has no decision note from Opus or the Owner yet.
+- S2. The card's tier is `OWNER`. Prepare the branch if the card says so, but do not merge, and say that the Owner must act.
+- S3. An `After:` card is not merged yet.
+
+**Stop during the card if:**
+
+- S4. The test-first step cannot be made to fail for the reason the finding gives. Either the test passes on unchanged
+  code, or it fails for another reason. The finding may be wrong or the code may have moved.
+- S5. The code at the cited `file:line` does not match the finding, and you cannot find the same code within about
+  50 lines or by grep.
+- S6. The fix needs a file the card does not list, or a new migration, or a new package. The exception is a `_test.go`
+  file next to a listed file.
+- S7. The fix touches a protected path (`scripts/check_protected_paths.py` lists them). Examples: `AGENTS.md`,
+  `internal/modelrun/`, `internal/approvals/`, `internal/emergency/`, `.github/`, `go.mod`, `Makefile`,
+  `scripts/setup-model-user.sh`.
+- S8. The fix would change what a gate allows, beyond what the card's Change line says. A gate is a security check,
+  scope check, policy, approval, data class or containment check.
+- S9. Two attempts to make the new test pass have failed. Another attempt means a third.
+- S10. An existing test fails, other than the known root noise ("can read ... refusing to start"), and the cause is not
+  obvious from the card's change.
+- S11. The card, the spec and the code disagree on what the behaviour should be.
+- S12. You are not sure. If you would have to write "I assume", "probably" or "it seems" in the PR, that is a stop.
+
+**Stop after the card if:**
+
+- S13. The card's tier is `S+`. Open the PR as a draft, fill in the handover with "ready for Opus review", and do not
+  merge. Opus (or the Owner) reviews the diff and merges.
+
+**Handover.** Put it at the top of the draft PR body, or in `docs/superpowers/review/handover/<card>.md` when there is no
+PR yet:
+
+```
+## HANDOVER TO OPUS
+Card: F<nn>   Trigger: S<n>   Model: <your model name>
+Branch / commit: <branch> @ <sha>
+Done so far: <one line per finished step; "nothing" is fine>
+Stopped because: <the exact observation: file:line, command, output (shortest relevant part)>
+Question for Opus: <one question that, once answered, lets a cheap model continue>
+Do not: <anything you suspect is a trap, e.g. "do not widen the scope check">
+```
+
+Then set the card's row in the status table to `needs Opus (S<n>)`.
+
+When Opus answers, it writes the decision under the handover. The card goes back to `todo` with the same tier, or to
+`S` if the decision removes the need for judgement, and any model can continue from the decision.
+
+## 3. Fix cards
+
+Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change**, **Done when**.
+
+### Wave 0: decisions (no code)
+
+**F00 `OWNER`: decisions. Done on 2026-12-07.** The Owner decided:
+- (a) The M1A-T5 spec is **approved with amendments**. They are recorded in its §7 (one scope, F02; shared limits, F26; full greenfield, F27; separate registry and fetch caps, F21).
+- (b) The planner does **not** produce `sub_tasks` until F02 is merged. Production refuses a plan carrying them (new card F49).
+- (c) Registry and fetch requests are **not** charged to the model envelope. They get their own per-Attempt request and byte caps (F21).
+- (d) Notifications go **through `internal/operations`**: a send is an external operation with reconciliation, and no deviation is accepted (F44 becomes `O` then `S+`).
+- (e) Greenfield grounding is **implemented in full**, per spec §3.1 and §3.2.3 (F27 becomes `O` then `S+`).
+- (f) A multi-project `serve` pass **starts or continues a lease and yields**. Execution runs under its own lease and the manifest wall time, not under the pass deadline (F32 becomes `S+`).
+
+### Wave 1: authority and security holes (H findings, small fixes first)
+
+**F04 `S`: fetch uses the repository's effective data class.**
+- Findings: C4.md:18.
+- Files: `cmd/summa42-box/ghimplement.go` (around line 177).
+- Test first: `TestFetchRefusedForPrivateRepoInPublicProject`. The Project is `public` and the repository is `private`. A `/s42/fetch` call must be refused.
+- Change: `DataClass: string(r.EffectiveDataClass(m.DataClass))`.
+- Done when: the test passes, and grep shows no other `string(m.DataClass)` passed to fetch or registry config.
+
+**F08 `S`: setup script exits 0 after a successful run.**
+- Findings: C3.md:22.
+- Files: `scripts/setup-model-user.sh` (around line 479), `scripts/test_setup_model_user.py`.
+- Test first: a Python test that defines a bash function which calls `purge_overscoped_logins` and then returns. Under `set -u`, the exit status must be 0.
+- Change: remove the `trap ... RETURN`. Call `rm -f -- "$tmp"` explicitly before every `return` in that function.
+- Done when: the test passes and `bash -n` is clean.
+
+**F03 `S`: dependency gate fails closed and parses real cases.**
+- Findings: C6.md:32, C6.md:37.
+- Files: `internal/repoworkspace/dependency_gate.go`, `internal/repoworkspace/dependency_gate_test.go`.
+- Test first:
+  - `TestUnreadableManifestHolds`: a `package.json` larger than 256 KiB, a non-UTF-8 file, and invalid JSON. Each case must produce a hold packet.
+  - `TestAliasAndUrlSpecsHold`: `npm:evil@4.0.0`, `git+https://...`, `file:../x`.
+  - `TestTildeEqualsMajorChangeHolds`: `foo~=1.2` changed to `foo~=2.0`.
+  - `TestRequirementsOptionLinesHold`: new `-e`, `--extra-index-url` and `-r` lines.
+  - `TestCargoAllDependencyTables`: dev, build and `[dependencies.x]` tables.
+- Change:
+  - Where the tip manifest is changed but unreadable or unparseable, emit an "unparseable manifest" packet. Do not `continue`.
+  - Any version spec that is not a plain semver range holds.
+  - Fix the operator list typo `~=,>=`.
+  - Hold on option lines.
+  - Parse every Cargo dependency table.
+- Done when: all five tests pass and the existing T7 tests still pass.
+
+**F07 `S`: private Projects never use non-ZDR fallback reviewers.**
+- Findings: C8.md:19.
+- Files: `internal/project/manifest.go` (validation near lines 323-329), `cmd/summa42-box/project_manifest.go` (around lines 245-247), tests.
+- Test first:
+  - `TestPrivateProjectRejectsFallbackReviewers`: the manifest validation fails.
+  - `TestManifestModeNeverUsesDefaultFallbackFile`: in manifest mode the default file is not used.
+- Change: in validation, refuse a non-empty `fallback_reviewers_file` when the effective data class of any repository is `private`. In manifest mode, never fall back to the `~/.summa42/fallback-reviewers.json` default.
+- Done when: both tests pass.
+
+**F05 `S+`: a Project pass runs only that Project's tasks.**
+- Findings: C8.md:17.
+- Files: `internal/scheduler/service.go` (`loadEligibleTasks`), `cmd/summa42-box/main.go` (`runWorker` flags), `cmd/summa42-box/serve.go` (around lines 478-490).
+- Test first: `TestProjectPassDoesNotLeaseOtherProjectsTask`. Create two Projects, each with one eligible task. Run `runWorker --once --project A`. It must lease A's task and leave B's task `ELIGIBLE`.
+- Change: add a `--project` filter that reaches `scheduler.Next`, using a `WHERE` clause on the resolved project id. Multi-project `serve` passes it for each pass.
+- Done when: the test passes through `runWorker`, not through a stub.
+
+**F06 `S+`: the fairness cursor survives across passes.**
+- After: F05.
+- Findings: C8.md:18.
+- Files: `internal/scheduler/service.go`, `cmd/summa42-box/serve.go`, a new migration (next free number), and the acceptance schema test.
+- Test first: `TestBusyProjectDoesNotStarveQuietOneAcrossPasses`. Project A has 5 tasks and Project B has 1. Run real `runWorker --once` passes. B's task must be leased within 2 passes.
+- Change: since F05 makes each pass project-scoped, the fairness order lives in `serve`'s coordinator: rotate through Projects and remember the last served Project in the coordinator, not in `scheduler.Service`. Add a migration only if the order must survive a restart. Recommended: in memory in the coordinator, because `serve` is one process.
+- Done when: the test passes with real tasks, not a stub runner.
+
+**F02 `O` then `S+`: one scope function for collection, replay and fan-out.**
+- Findings: C5.md:22, C6.md:28, C6.md:33, C6.md:51.
+- Decision (Opus): the allowed scope is (plan `AllowedPaths`) ∩ (manifest `allowed_paths` ∪ `allowed_prefixes`), minus pipeline paths. An empty scope refuses. Greenfield replaces only the manifest part, and only for a repository marked greenfield in the signed manifest. Sub-task paths must be a subset of this scope.
+- Files: `internal/ghtriage/implementation.go` (`pathInOwnerScope`), `internal/ghtriage/agentic_implement.go` (lines 174-175, 450-451), `internal/repoworkspace/bundle_collect.go:405` (`pathPermitted`), `internal/ghtriage/agentic_fanout.go:123-133`, `internal/ghtriage/plan.go` (`pathOutside`).
+- Test first:
+  - `TestAgenticCandidateOutsidePlanScopeRefused`
+  - `TestEmptyScopeRefuses`
+  - `TestSubTaskPathOutsidePlanScopeRejectedAtPlanning`
+  - `TestReplayUsesSameScopeAsCollection`
+- Change: add a function `OwnerScope(plan, manifest) Scope` in one place and call it from all four sites.
+- Done when: the four tests pass, and grep shows no other scope check in those files.
+
+**F01 `S+`: the write-mode gate uses real evidence.**
+- Findings: C5.md:21, C5.md:32.
+- Files: `internal/ghtriage/agentic_implement.go:355`, `cmd/summa42-box/agentic_probe.go` (copy its pattern from around line 206), `internal/teb` (probe).
+- Test first: `TestWriteArgsRefusedWithoutEgressAssessment`. When the inspect or the egress probe fails, `ResolveWriteArgs` is not reached and the Attempt fails closed.
+- Change: run the pre-start inspect and an in-container negative egress probe (a public IP and the host must be unreachable) first. Pass the real `InspectVerified` and `egress.Verified()` values. Set `DirectGeneralEgressBlocked` from the probe, not from the inspect.
+- Done when: the test passes, and grep finds no literal `true, true` passed to `ResolveWriteArgs`.
+
+**F09 `S`: parity halves are scored by the same measure.**
+- Findings: C7.md:27.
+- Files: `scripts/parity_benchmark.py`, `scripts/test_parity_benchmark.py`.
+- Test first: `test_summa42_completed_requires_acceptance_pass`. A case in `READY_FOR_VERIFICATION` whose acceptance command fails must be `completed: false`.
+- Change: run the same `acceptance_argv` in the same image on a checkout of the Summa42 candidate commit. Define `summa42_completed` from that exit code.
+- Done when: the test passes.
+
+**F49 `S`: production refuses `sub_tasks` until F02 is merged.**
+- Decision F00(b).
+- Findings: C6.md:33, C6.md:40.
+- Files: `internal/ghtriage/plan.go` (plan validation), `internal/ghtriage/agentic_implement.go:161`.
+- Test first: `TestPlanWithSubTasksRefusedInProduction`. A plan carrying `sub_tasks` fails validation, and no fan-out runs.
+- Change: reject a non-empty `SubTasks` in plan validation, with an error naming this card. The fan-out tests construct their input directly and keep running.
+- Done when: the test passes. F02's PR removes this refusal, and says so in its body.
+
+### Wave 2: make the agentic path real (C5)
+
+**F13 `S`: agentic config errors fail closed.**
+- Findings: C5.md:24.
+- Files: `cmd/summa42-box/ghimplement.go:129-145`.
+- Test first: `TestAgenticRequiredFailsClosedOnConfigError`. When `VerifyActiveManifest` fails for a Project that binds this repository, the command exits non-zero, and no JSON-stage implementation runs.
+- Change: return these errors. When the result is `preferred` and a fallback happens, record `implementation.fallback.v1` evidence.
+
+**F10 `S`: the agent receives the accepted plan.**
+- Findings: C5.md:23.
+- Files: `internal/ghtriage/agentic_implement.go:355-376`, `internal/teb/oci.go` (mount).
+- Test first: `TestAcceptedPlanReachesHarness`. The fake docker script must find the plan text in the read-only mounted file, or on stdin, and fail otherwise.
+- Change: write the plan to a Box-owned file, mount it read-only at `/task/plan.md`, and pass the prompt "Implement the plan in /task/plan.md" as the harness's task argument. Follow the fan-out `extraEnv` pattern in `agentic_fanout.go:147` for the variable name.
+
+**F11 `S`: no provider route without a credential.**
+- Findings: C5.md:25, C4.md:21.
+- Files: `internal/teb/agentic_proxy.go:104-113`, `cmd/summa42-box/ghimplement.go:154-183`.
+- Test first:
+  - `TestProviderRouteWithoutTokenProviderRefused`: the constructor returns an error.
+  - `TestImplementRouteInjectsOAuth`: the route built in `cmd/` carries the T8-b `TokenProvider`.
+- Change: require a `TokenProvider` on every provider route. Wire the OAuth provider in `cmd/summa42-box`. Add the `/v1/messages/count_tokens` route.
+
+**F14 `S`: image audit and helper containers fail closed and are killable.**
+- Findings: C5.md:30, C5.md:31.
+- Files: `internal/teb/image_audit.go`, `internal/teb/bundle_export.go:80`.
+- Test first:
+  - `TestImageAuditFailsWithoutOKSentinel`: empty output gives `Passed: false`.
+  - `TestExportContainerKilledOnFreeze`.
+- Change: require the `OK` line and exit code 0. Mount an empty temp directory instead of the workspace. Run both containers through `WatchAndRun` with the Attempt's `CheckAlive`.
+
+**F15 `S`: checkpoints do not block the kill check, and failures are signalled.**
+- Findings: C5.md:33, C6.md:35, C6.md:45.
+- Files: `internal/teb/sandbox_watcher.go:241-249`, `internal/ghtriage/agentic_checkpoint.go`.
+- Test first:
+  - `TestKillLatencyBoundedDuringCheckpoint`: a freeze during a slow checkpoint kills the sandbox within 5 s.
+  - `TestRejectedCheckpointEmitsHygieneSignal`.
+  - `TestCheckpointNotStoredAfterLeaseLoss`.
+- Change:
+  - Run the checkpoint in its own goroutine with a context that is cancelled when `CheckAlive` fails.
+  - Pass the error to a handler that records evidence and emits the hygiene signal.
+  - Check the fence inside the transaction that stores the checkpoint.
+
+**F16 `S`: workspace size is bounded.**
+- Findings: C5.md:29.
+- Files: `internal/teb/oci.go`, `cmd/summa42-box/ghimplement.go:164-169`.
+- Test first: `TestDockerArgsCarryFsizeUlimit`. The argv includes `--ulimit fsize=<workspace_quota_bytes>`.
+- Change: pass the manifest's `workspace_quota_bytes` as `--ulimit fsize` and set `nofile`. A real quota-backed volume is left to F12.
+
+**F12 `O` then `S+`: real-daemon OCI test and workspace ownership.**
+- Findings: C5.md:26, C5.md:27, C5.md:28.
+- Decision (Opus): pick an ownership scheme from spec §2.1.3, `chown` to 65532 or a group-writable checkout, that works on rootful Docker (CI) and on rootless Docker.
+- Files: `internal/repoworkspace/candidate.go`, `internal/ghtriage/agentic_implement.go`, `.github/workflows/ci.yml`. CI is a protected path, so this card is also `OWNER`.
+- Test first: `TestOCIAgentBuildsGoModuleAndCommits` behind `-tags=oci`. It uses the real audited image and a fake model through the proxy that writes one file and commits. The candidate bundle must be collected. Add the missing named tests: `TestNoCredentialReachableInside`, `TestOnlyAllowlistedHostsReachable`, `TestDockerArgsRefusesNonPlaceholderCredentialEnv`.
+- Done when: the tagged test runs in CI against a real daemon, and README.md:122 matches what is tested.
+
+### Wave 3: proxy correctness (C4)
+
+**F18 `S`: SSE is streamed.**
+- Findings: C4.md:19.
+- Files: `internal/teb/agentic_proxy.go:402-410`.
+- Test first: `TestSSEFirstEventArrivesWhileUpstreamHoldsStream`. The client reads the first event within 1 s while the upstream keeps the stream open.
+- Change: add `Unwrap() http.ResponseWriter` and `Flush()` to `statusRecorder`.
+
+**F19 `S`: settlement survives client disconnect.**
+- Findings: C4.md:20, C4.md:32.
+- Files: `internal/teb/agentic_proxy.go:290`, `registry_proxy.go:129`, `mediated_fetch.go:146,233`, `internal/runtime/proxy_usage.go:107`.
+- Test first: `TestEarlyDisconnectSettlesUnknown`. The client closes mid-stream. The reservation must not stay `HELD`, and the usage row must be `UNKNOWN`.
+- Change: settle with `context.WithoutCancel(r.Context())` and a 10 s timeout. Log settlement errors and raise a signal on them. Never use `_ =`.
+
+**F20 `S`: fetch evidence is required.**
+- Findings: C4.md:22.
+- Files: `internal/teb/mediated_fetch.go:220-228`, `internal/runtime/proxy_usage.go:148-150`, `cmd/summa42-box/ghimplement.go:150-153`, `cmd/summa42-box/agentic_proxy.go:96-99`.
+- Test first: `TestFetchRefusedWhenEvidenceCannotBeRecorded`.
+- Change: `newMediatedFetcher` refuses a nil recorder. A recording error refuses the response and settles `UNKNOWN`.
+
+**F22 `S`: OAuth credential file is safe across processes.**
+- Findings: C4.md:26 to C4.md:29.
+- Files: `internal/teb/oauth_token.go`.
+- Test first:
+  - `TestConcurrentRefreshRotatesOnce`: two providers on one file perform one refresh.
+  - `TestRefreshPersistsBeforeSwap`
+  - `TestRefreshWithoutExpiresInRefused`
+  - `TestCredentialFileSymlinkRefused`
+- Change: take an exclusive `flock`, re-read the file, and refresh only if the token is still expired. Write the file first, then swap the in-memory credentials. Open with `O_NOFOLLOW` and `fstat` the mode and UID.
+
+**F21 `S+`: wire the registry proxy.**
+- Decision F00(c): registry and fetch requests have their own caps and are not charged to the model envelope.
+- Findings: C4.md:23 to C4.md:25.
+- Files: `cmd/summa42-box/ghimplement.go:154-182`, `internal/teb/registry_proxy.go`, `internal/teb/agentic_proxy.go:333-335`.
+- Test first:
+  - `TestImplementConfigBuildsRegistryFromManifest`
+  - `TestScopedNpmPackageAllowed` (request path `/@scope%2fname`)
+  - `TestRegistryCapsSeparateFromModelEnvelope`
+- Change: build `RegistryConfig` from `registry_allowlist`, `EffectiveDataClass` and the pinned BaseSHA. Set `GOPROXY` and `npm_config_registry` in the container. Decode one `%2f` after `@scope` on the npm route. Add separate request and byte counters, and wrap the body in `io.LimitReader`.
+
+### Wave 4: checkpoints, fan-out, large work (C6)
+
+**F23 `S`: a resumed Attempt must add a commit.**
+- Findings: C6.md:34.
+- Files: `internal/ghtriage/agentic_implement.go:432-442`, `internal/ghtriage/agentic_checkpoint.go:49-60`.
+- Test first: `TestResumedAttemptWithNoNewCommitIsNotAResult`. Attempt 2 exits 0 without committing, and the result must be refused.
+- Change: call `ValidateAttemptCheckpointResult` on the production path, and refuse when the tip equals the resume commit.
+
+**F25 `S`: fan-out obeys the parent's lease and real verdicts.**
+- After: F02.
+- Findings: C6.md:38, C6.md:39, C6.md:42, C6.md:53.
+- Files: `internal/ghtriage/agentic_fanout.go`.
+- Test first:
+  - `TestParentLeaseLossCancelsChildren`, which freezes through the execution service, not through a context cancel.
+  - `TestChildrenNotAcceptedBeforeParentValidation`
+  - `TestChildCheckpointsEnabled`
+- Change: when renewal fails, call `cancelChildren()` and fail. Accept children only with the parent's combined validation evidence. Set `enableCheckpoints: true` for each child.
+
+**F24 `O` then `S`: dependency approvals release the held candidate.**
+- Findings: C6.md:36.
+- Decision (Opus): record approved `(ecosystem, name, major)` tuples as Owner-signed evidence. The gate consults them. A held candidate is resumed from its stored bundle, not re-run. `Held` exits with a distinct non-zero code.
+
+**F26 `S` (shared defaults) / `O` (chunked review).**
+- Findings: C6.md:41.
+- `S` part: one constant for the path and byte limits, shared by implement and review, in `internal/repoworkspace/review.go` and `internal/ghtriage/codereview.go`. Test: `TestImplementAndReviewLimitsMatch`.
+- `O` part: the chunked review projection from spec §2.2. Until it exists, refuse limits above the review limits in manifest validation.
+
+**F28 `S`: create-only push and publish mode.**
+- Findings: C6.md:48 to C6.md:50.
+- Files: `internal/repoworkspace/push.go:76-91`, `internal/ghtriage/publication.go:237-266`, `internal/ghtriage/agentic_fanout.go:219-224`.
+- Test first:
+  - `TestPushRefusesBranchCreatedConcurrently`
+  - `TestApiModeNeverFallsBackToPush`
+  - `TestMergedCandidateCountsDiffBytes`
+- Change: use `--force-with-lease=refs/heads/<head>:`. Fall back to push only when the mode allows it and the cause is the size limit. Compute the merged diff bytes.
+
+**F27 `O` then `S+`: full greenfield grounding.**
+- Decision F00(e): implement spec §3.1 and §3.2.3 in full.
+- Findings: C6.md:43.
+- Decision (Opus), before the build: a short note in the PR fixing what `Capture` pins for an empty or scaffold-only repository (marker file or empty-tree snapshot), how the planner grounds on it, and how replay checks it.
+- Files: `internal/repoworkspace` (`Capture`), `internal/ghtriage/planner.go`, the greenfield tests.
+- Test first:
+  - `TestGreenfieldEmptyRepositoryPlansAndPublishes`: starts from an empty repository, not a seeded one.
+  - `TestGreenfieldScaffoldOnlyGrounding`
+  - `TestGreenfieldPinnedSnapshotCheckedOnReplay`
+- Done when: the tests pass, and the spec's §3 matches the code.
+
+### Wave 5: Projects (C8)
+
+**F29 `S`: pause stops everything.**
+- Findings: C8.md:20.
+- Files: `internal/project/manifest.go:665-667` (`VerifyActiveManifest`), `cmd/summa42-box/serve.go:275-291`, `internal/execution/service.go:809` (`insertTaskTx`), `internal/ghtriage/planner.go`.
+- Test first:
+  - `TestIntakeRefusedForPausedProject`
+  - `TestPlannerSkipsPausedProject`
+  - `TestServeProjectRechecksStateEachTick`
+- Change: refuse `PAUSED` in `VerifyActiveManifest` and in `insertTaskTx`. Have the planner check Project state. Have `serve --project` re-verify state and hash on every tick.
+
+**F30 `S`: legacy envelopes belong to the default Project.**
+- Findings: C8.md:21.
+- Files: a new migration (next free number), `internal/ghissue/observe.go:340`.
+- Test first: `TestPauseDefaultStopsLegacyEnvelopeWork`.
+- Change: set `project_id = 'project_default'` on rootless envelopes, and handle the lookup error.
+
+**F31 `S`: the Owner sees all authority before signing.**
+- Findings: C8.md:22.
+- Files: `internal/project/manifest.go:715-725`, `cmd/summa42/project_cmd.go:237-243`.
+- Test first: `TestApplyPromptListsEveryAuthorityField`. Every authority-bearing field of a fixture manifest must appear in the prompt.
+- Change: print the canonical JSON, or every authority field, before the `yes` prompt.
+
+**F33 `S`: board sync and pause tests.**
+- Findings: C8.md:24, C8.md:25.
+- Files: `internal/workflowcase/assessment.go:173-177`, `internal/project/lifecycle_test.go:211-229`.
+- Test first:
+  - `TestBoardMoveFailureIsReconciled`
+  - `TestDispatchOnPausedProjectReturnsErrProjectPaused` (the lease is still valid, and the test asserts with `errors.Is`)
+  - the same test for `Prepare`
+- Change: move the card inside the assessment transaction, or reconcile on replay.
+
+**F32 `S+`: a Project pass starts work and yields.**
+- After: F05, F06.
+- Decision F00(f): the pass only starts or continues a lease and moves to the next Project. Execution runs under its own lease and the manifest wall time.
+- Findings: C8.md:23.
+- Files: `cmd/summa42-box/serve.go` (lines 348 and 425-426), `cmd/summa42-box/project_manifest.go:263-265`.
+- Test first: `TestLongWorkerStepNotCancelledByPassTimeout`. A worker step longer than `--project-timeout` keeps running, and the next Project's pass still starts on time.
+- Change: launch the worker step detached from the pass context. The step is bound by its lease and wall time. Track running steps per Project so that a Project with a running step is not started twice.
+
+**F50 `O` then `S+`: gh-pipeline per-case stages run only the pass Project's cases.**
+- After: F05.
+- Findings: PR #204 (F05) review, threads 14 and 25. No C8.md line: found while reviewing F05.
+- Problem: a pipeline scoped with `--project-id` scopes only its recover and worker stages. Triage-review, plan, plan-review, implement, code-review and publish pick cases by Mission (`workflowcase.Service.ListActive` and the other list methods), and `workflow_cases` has no `project_id`. Projects share the collective Mission, so Project A's pass can process Project B's cases, send B's issue text to A's model, and publish B's change with A's `--repository` and `--credential-file`. This is the same leak class as F05, outside the scheduler.
+- Decision needed (Opus or Owner), before any code:
+  - Where a case's Project comes from. Recommended: record it at intake from the observing Project (`internal/ghissue/observe.go:303`, `EnsureAndMaterialize`) and store it on the case. Existing rows are backfilled from their task's Project or envelope, else `project_default`.
+  - What a scoped pass does with another Project's case. Recommended: skip it, never fail or hold it.
+- Files: a new migration (next free number), `internal/workflowcase/service.go` (`Case`, `Ensure`, the insert, the list methods), `internal/ghissue/observe.go`, `cmd/summa42-box/ghpipeline.go` (`implementationCases` and each stage's case selection), `internal/ghtriage/driver.go:77`, `internal/ghtriage/planning.go:59`, `internal/ghtriage/planreview.go:157`, and the acceptance schema test.
+- Test first:
+  - `TestIntakeRecordsCaseProject`: a case observed by Project A carries A's id.
+  - `TestScopedPipelineSkipsOtherProjectsCases`: two Projects share one Mission, each with an ACTIVE case at implementation. A `run-gh-pipeline --once --project-id <B>` pass advances only B's case. A's case keeps its phase and gets no new evidence.
+  - `TestScopedPipelineNeverPublishesOtherProjectsCase`: A's case is never published with B's `--repository` or `--credential-file`.
+- Change: add `project_id` to `workflow_cases` with the backfill. When the pipeline is scoped, filter every case selection by that Project, with the same resolved-Project rule as the scheduler.
+- Done when: the tests pass through `runGHPipeline` and the real stages, not through stubs, and grep shows no Mission-only case selection left on the scoped pipeline path.
+
+### Wave 6: containment (C3)
+
+**F34 `S`: login scope audit uses an allowlist.**
+- Findings: C3.md:23, C3.md:27.
+- Files: `scripts/setup-model-user.sh:180,195-223`, `scripts/test_setup_model_user.py`.
+- Test first:
+  - `test_repo_status_scope_dropped`
+  - `test_unparseable_json_login_dropped`
+- Change: keep only `read:*` scopes and an explicit read-only list. Drop everything else. A JSON login file that fails to parse is dropped.
+
+**F35 `S`: role-home probes are registered per command.**
+- Findings: C3.md:24.
+- Files: `cmd/summa42-box/main.go:1081-1094,1136`, `cmd/summa42-box/ghpipeline.go:480-481`.
+- Test first: `TestWorkerLoopRestartKeepsPipelineProbe`.
+- Change: pass the homes in `Spec.Unreadable` for each launch, and remove the global `RegisterRoleHomes`.
+
+**F36 `S`: standalone review commands require a distinct producer user.**
+- Findings: C3.md:25.
+- Files: `cmd/summa42-box/main.go:1042-1078`.
+- Test first: `TestStandaloneReviewRefusesWithoutProducerUser`.
+- Change: require `SUMMA42_MODEL_USER` or `--producer-user`, and refuse when it does not resolve.
+
+**F37 `S`: hygiene covers sub-tasks and scans only added lines.**
+- Findings: C3.md:26, C3.md:28.
+- Files: `internal/ghtriage/hygiene.go`.
+- Test first:
+  - extend `TestReviewerDirectedInstructionFlagged` with a case in `sub_tasks`
+  - `TestExistingDirectiveTextInTouchedFileNotFlagged`
+- Change: scan `SubTasks[].objective` and `done_when`. Scan only lines that are new relative to `Before`.
+
+### Wave 7: approvals (C2)
+
+**F38 `S`: approvals end with their Task.**
+- Findings: C2.md:32.
+- Files: `internal/casereport/report.go:233-255`, `internal/approvals/service.go`, `internal/notify/notify.go:143`.
+- Test first:
+  - `TestApprovalOfFailedTaskNotListedAsWaiting`
+  - `TestNotifySkipsExpiredApproval`
+- Change: list only approvals whose newest operation is `PREPARED` and whose Task is not terminal. Add `expires_at > now` to notify. Void approvals when their slot's Task ends.
+
+**F39 `S`: an already-signed approval is never discarded.**
+- Findings: C2.md:40.
+- Files: `internal/operations/approval_gate.go:221-224`.
+- Test first: `TestApprovedWithTenMinutesLeftIsAdopted`.
+- Change: apply the 15-minute floor only to `PENDING`. When a fresh request replaces an old one, mark the old one `EXPIRED`.
+
+**F40 `S`: adoption binds attributes and risk.**
+- Findings: C2.md:46, plus the test gaps in C2.md:57.
+- Files: `internal/operations/approval_gate.go:198-232`.
+- Test first:
+  - `TestAdoptionRefusedWhenAttributesDiffer`
+  - `TestAdoptionRefusedWhenRiskDiffers`
+  - `TestDispatchRefusesForgedSubjectFromOtherSlot`
+- Change: pass the attributes and risk into `adoptableApprovalInTx`, and require that they equal the subject operation's stored values.
+
+### Wave 8: guardrails (C1)
+
+**F41 `OWNER`: CODEOWNERS covers everything the gate protects.**
+- Findings: C1.md:18.
+- Files: `.github/CODEOWNERS`, `scripts/check_protected_paths.py`, `scripts/test_check_protected_paths.py`.
+- Test first: `test_codeowners_equals_json_derived_set`.
+- Change: derive the patterns from `protected_pipeline_paths.json`, and fail when the JSON is missing (C1.md:80, C5.md:41).
+
+**F42 `OWNER`: the CI gate is required and fails closed.**
+- Findings: C1.md:27, C1.md:53.
+- Files: `.github/workflows/ci.yml`, plus the runbook text for M0-T5.
+- Change:
+  - Fail when the base commit lacks the script, unless the base is the commit that introduced it.
+  - Add `verify_docs.py` over all tracked `.md` files to the `test` job.
+  - The Owner adds `protected-paths` to the required checks.
+
+**F43 `S+`: restore neutralises open operations.**
+- Findings: C1.md:35.
+- Files: `internal/backup/backup.go:363-432`, `cmd/summa42/backup_cmd_test.go`.
+- Test first: `TestRestoreReconcilesInsteadOfReplaying`. After a restore, a `PREPARED` operation is `OUTCOME_UNKNOWN` with `reconciliation_required = 1`, and approvals consumed after the backup are not usable.
+- Change: mark open operations for reconciliation during restore. Refuse a backup older than the newest known one unless `--allow-older` is given.
+
+**F44 `O` then `S+`: notifications go through the commitment boundary.**
+- Decision F00(d): a notification send is an external operation in `internal/operations` (LOW risk), and a lost acknowledgement is reconciled. No deviation is accepted.
+- Findings: C1.md:46, plus the L findings at C1.md:65 and C1.md:69.
+- Decision (Opus), before the build: name the provider and descriptor type for a Discord send, decide what the reconciliation lookup is (Discord gives no lookup by our ID, so a lost acknowledgement may have to become "sent at most once, outcome UNKNOWN, shown to the Owner"), and decide how the existing outbox rows migrate.
+- Files: `internal/notify`, `cmd/summa42-box/notifier.go`, `internal/operations` (a new provider registration).
+- Test first:
+  - `TestNotificationDispatchedThroughOperation`
+  - `TestLostNotificationAckIsReconciledNotDropped`
+  - `TestUnknownNotificationVisibleInStatus`
+- Change: route each send through `Prepare`/`Dispatch`. Add the "backup fails" event kind. Set `CheckRedirect` to refuse redirects.
+
+### Wave 9: benchmark and docs (C7)
+
+**F45 `S`: the parity runner is honest.**
+- After: F09.
+- Findings: C7.md:37, C7.md:49, C7.md:59, C7.md:66, C7.md:74, C7.md:81.
+- Files: `scripts/parity_benchmark.py`, its test, `internal/casereport/report.go` (`proxy_usage` totals).
+- Tests first: one test per finding. Examples:
+  - `test_inline_bare_result_rejected`
+  - `test_stale_usage_json_rejected`
+  - `test_missing_budget_rejected`
+  - `test_acceptance_must_fail_on_pristine`
+  - `test_bare_run_uses_pull_never`
+  - `test_case_report_includes_proxy_usage`
+- Change: as each finding's Fix line says. Record the image digest, model, harness version and timestamp in every result.
+
+**F46 `S`: the proxy-serve socket is private.**
+- Findings: C7.md:90.
+- Files: `cmd/summa42-box/agentic_proxy_serve.go:176`.
+- Test first: `TestProxyServeSocketNotWorldWritable`.
+- Change: set the socket to 0660 in a directory owned by the runner's group, or use a private mount as the Box does with `ProxyDir`.
+
+**F47 `S`: the sandbox image is reproducible and verified.**
+- Findings: C7.md:97, plus the L findings at C7.md:119 and C7.md:126.
+- Files: `deploy/sandbox/Dockerfile`, `deploy/sandbox/README.md`.
+- Change:
+  - Verify the harness tarball against the registry `dist.integrity` (sha512), or against a committed checksum.
+  - Pin the base images as `tag@sha256:...`.
+  - Drop `|| true` from the setuid strip and add a `find -perm /6000` assertion.
+  - Remove the third-party mirror advice.
+- Done when: the image builds and `agentic-probe` passes. If no Docker is available, say so in the PR.
+
+**F48 `S`: correct the README and current_state claims now.**
+- Do this first, in parallel with Wave 1.
+- Findings: the claim-drift table in C7.md:152-179, C7.md:105, C7.md:114, C3.md:35.
+- Files: `README.md`, `docs/superpowers/specs/current_state.md`, `docs/superpowers/specs/process_state.md`.
+- Change: every row in the C7 table becomes "Partly wired" or names the open card (F01, F02, ...). Fix README.md:209, :256 and :354. Set `process_state.md` to "M1A blocked by review C5/C6".
+- Done when: `verify_docs.py` passes, and a grep for "Runs" in README.md lists only the rows that have a real end-to-end test.
+
+### L findings
+
+The L findings in C1.md to C8.md are not cards. After Waves 1 to 9, give one session per cluster with the instruction:
+"Fix the L findings of C<n>.md that touch only one file each. One commit per finding, with a test where the finding names one. Skip any that need a design decision and list them."
+Tier `S`.
+
+## 4. Status
+
+| Card | Tier | Status |
+|---|---|---|
+| F00 | OWNER | done (2026-12-07) |
+| F01 | S+ | todo |
+| F02 | O→S+ | S6 decided (Opus): planner/review gap accepted, follow-ups recorded; diff approved, awaiting merge (#207) |
+| F03 | S | todo |
+| F04 | S | todo |
+| F05 | S+ | todo |
+| F06 | S+ | S6 approved (Opus), rejection of 2026-12-10 overruled; fix in review (#206) |
+| F07 | S | todo |
+| F08 | S | todo |
+| F09 | S | todo |
+| F10 | S | todo |
+| F11 | S | todo |
+| F12 | O→S+, OWNER | todo |
+| F13 | S | todo |
+| F14 | S | todo |
+| F15 | S | todo |
+| F16 | S | todo |
+| F18 | S | todo |
+| F19 | S | todo |
+| F20 | S | todo |
+| F21 | S+ | todo |
+| F22 | S | todo |
+| F23 | S | todo |
+| F24 | O→S | todo |
+| F25 | S | todo |
+| F26 | S / O | todo |
+| F27 | O→S+ | todo |
+| F28 | S | todo |
+| F29 | S | todo |
+| F30 | S | todo |
+| F31 | S | todo |
+| F32 | S+ | todo |
+| F33 | S | todo |
+| F34 | S | todo |
+| F35 | S | todo |
+| F36 | S | todo |
+| F37 | S | todo |
+| F38 | S | todo |
+| F39 | S | todo |
+| F40 | S | todo |
+| F41 | OWNER | todo |
+| F42 | OWNER | todo |
+| F43 | S+ | todo |
+| F44 | O→S+ | todo |
+| F45 | S | todo |
+| F46 | S | todo |
+| F47 | S | todo |
+| F48 | S | done |
+| F49 | S | todo |
+| F50 | O→S+ | todo |
+
+Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
+Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, and on reviewing the `S+` diffs.

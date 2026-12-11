@@ -368,12 +368,35 @@ type RecoveryReport struct {
 // operations by provider lookup (never by redispatch). Call it at start and on
 // every worker tick; errors are returned, not swallowed.
 func (b *Box) Recover(ctx context.Context) (RecoveryReport, error) {
+	return b.recover(ctx, "")
+}
+
+// RecoverForProject is Recover scoped to one Project: only expired leases of
+// that Project's tasks (plus project-less collective work, the same scope a
+// project-filtered worker leases) are expired and requeued. The operations
+// half stays unscoped on purpose: external_operations carries no Project
+// attribution, and ReconcilePending never leases, requeues, or redispatches
+// tasks — it only reconciles a dispatched operation's provider outcome — so
+// it cannot move another Project's task work.
+func (b *Box) RecoverForProject(ctx context.Context, projectID domain.ID) (RecoveryReport, error) {
+	if strings.TrimSpace(string(projectID)) == "" {
+		return RecoveryReport{}, errors.New("project id is required for scoped recovery")
+	}
+	return b.recover(ctx, projectID)
+}
+
+func (b *Box) recover(ctx context.Context, projectID domain.ID) (RecoveryReport, error) {
 	var report RecoveryReport
 	if b == nil || b.Wake == nil || b.Operations == nil {
 		return report, errors.New("runtime box is not configured for recovery")
 	}
 	var err error
-	if report.ExpiredLeases, err = b.Wake.RecoverExpiredLeases(ctx); err != nil {
+	if strings.TrimSpace(string(projectID)) == "" {
+		report.ExpiredLeases, err = b.Wake.RecoverExpiredLeases(ctx)
+	} else {
+		report.ExpiredLeases, err = b.Wake.RecoverExpiredLeasesForProject(ctx, projectID)
+	}
+	if err != nil {
 		return report, fmt.Errorf("recover expired leases: %w", err)
 	}
 	result, err := operations.NewReconciler(b.Operations).ReconcilePending(ctx, b.leaseDuration)

@@ -321,6 +321,9 @@ func (m *Manifest) validate() error {
 		}
 	}
 	if hasPrivate {
+		if strings.TrimSpace(m.Models.FallbackReviewersFile) != "" {
+			return fmt.Errorf("%w: fallback_reviewers_file must be empty for private data_class: fallback reviewers are non-ZDR by construction", ErrManifestInvalid)
+		}
 		for label, mod := range map[string]ModelSpec{"producer": m.Models.Producer, "reviewer": m.Models.Reviewer} {
 			if err := checkPrivateModel(label, mod); err != nil {
 				return err
@@ -652,15 +655,26 @@ func (s *Service) ApplyManifestSigned(ctx context.Context, cmd ApplyCommand) (Pr
 	if err != nil {
 		return Project{}, err
 	}
-	return s.Get(ctx, string(cmd.ProjectID))
+	return s.GetByID(ctx, cmd.ProjectID)
 }
 
 // VerifyActiveManifest checks recorded signature hash, file digest equality,
 // strict schema validity, and active policy compliance.
 func (s *Service) VerifyActiveManifest(ctx context.Context, home, slug string, eng policy.PolicyEngine) (Project, Manifest, string, error) {
-	proj, err := s.Get(ctx, slug)
+	proj, err := s.GetBySlug(ctx, slug)
 	if err != nil {
-		return Project{}, Manifest{}, "", err
+		if errors.Is(err, ErrProjectNotFound) {
+			// --project historically accepted an id too: Get matched
+			// project_id OR slug. Keep that working, so --project <id>
+			// still resolves for run-gh-intake, run-gh-pipeline,
+			// run-worker, serve, inbox intake and agentic-probe (F05
+			// review). Only the not-found case falls back; any other
+			// error (a failing store) still fails.
+			proj, err = s.GetByID(ctx, domain.ID(slug))
+		}
+		if err != nil {
+			return Project{}, Manifest{}, "", err
+		}
 	}
 	if proj.State == StateArchived {
 		return Project{}, Manifest{}, "", fmt.Errorf("project %s is archived", proj.Slug)

@@ -245,6 +245,13 @@ func (r *PlanReviewer) loadPlan(ctx context.Context, c workflowcase.Case) (Plan,
 	if !bytes.Equal(canonical, raw) || plan.Schema != PlanSchemaV2 || plan.Source == nil || plan.CaseID != c.ID || plan.Repository != repo || plan.Issue != issue || plan.Revision != c.RevisionID || string(plan.SnapshotEvidenceID) != c.ObservationEvidenceID {
 		return fail(errors.New("plan is ungrounded or differs from current case"))
 	}
+	// F02 removed the F49 sub_tasks refusal: the shared loader never
+	// refused plans carrying sub_tasks, and reviewCase and
+	// Implementer.Prepare no longer hold them. A sub_tasks plan is gated
+	// by the unified owner scope instead — subTaskOutside at planning,
+	// OwnerScope at collection, replay and fan-out — and a pre-F49 fan-out
+	// whose work is already done is still reviewed and published, subject
+	// to that scope at replay.
 	indexRaw, found, err := findAcceptedIndex(ctx, r.evidence, c)
 	if err != nil {
 		return fail(err)

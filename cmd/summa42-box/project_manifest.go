@@ -53,25 +53,32 @@ func extractProjectFlag(args []string) (slug string, rest []string, err error) {
 
 // manifestArgsForProject verifies slug's signed manifest against disk and DB,
 // then builds equivalent run-gh-intake, run-gh-pipeline, and run-worker argv.
-func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Config, slug string, once bool) (intake, pipeline, worker []string, err error) {
+// It also returns the verified Project's id, so callers scope the worker to
+// exactly the Project whose manifest was verified — no second, independent
+// lookup that could resolve the slug to a different Project.
+func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Config, slug string, once bool) (intake, pipeline, worker []string, projID domain.ID, err error) {
 	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
 	defer store.DB().Close()
 	eng, _, err := project.LoadActivePolicyEngine(ctx, store)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
 	proj, m, _, err := project.New(store, clock.System{}).VerifyActiveManifest(ctx, home, slug, eng)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, "", err
 	}
 	missionID, _, err := purpose.New(store, clock.System{}).ActiveMission(ctx)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("read active Mission: %w", err)
+		return nil, nil, nil, "", fmt.Errorf("read active Mission: %w", err)
 	}
-	return buildManifestArgs(proj, m, missionID, once)
+	intake, pipeline, worker, err = buildManifestArgs(proj, m, missionID, once)
+	if err != nil {
+		return nil, nil, nil, "", err
+	}
+	return intake, pipeline, worker, proj.ID, nil
 }
 
 // resolveManifestFlagArgs expands --project <slug> into the argv for kind
@@ -94,6 +101,12 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 			i++
 			interval = strings.TrimSpace(rest[i])
 		default:
+			// Name the flag specifically: the generic message would
+			// render "-project-id=..." without the double dash, and
+			// this combination is the one callers hit most often.
+			if name, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "="); name == "project-id" {
+				return nil, errors.New("--project cannot be combined with --project-id")
+			}
 			return nil, fmt.Errorf("--project cannot be combined with flag %q", a)
 		}
 	}
@@ -108,7 +121,7 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 	if err != nil {
 		return nil, fmt.Errorf("load initialized Collective: %w", err)
 	}
-	intake, pipeline, worker, err := manifestArgsForProject(ctx, home, cfg, slug, once)
+	intake, pipeline, worker, projID, err := manifestArgsForProject(ctx, home, cfg, slug, once)
 	if err != nil {
 		return nil, err
 	}
@@ -119,9 +132,21 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 		argv = intake
 	case "pipeline":
 		argv = pipeline
+		// The pipeline's worker and recovery stages run as separate
+		// invocations without the slug, so carry the verified id
+		// explicitly (F05): without it the pipeline would lease and
+		// recover across Projects.
+		argv = append(argv, "--project-id="+string(projID))
 		intervalFlag = "--interval"
 	case "worker":
 		argv = worker
+		// The worker argv carries no Project scope of its own, so carry
+		// the verified id explicitly (F05): without it runWorker would
+		// re-look the raw --project value up by slug, which fails when
+		// --project names an id and could resolve to a different
+		// Project than the manifest was verified for. Same pattern as
+		// the pipeline kind above and serve's single-project sections.
+		argv = append(argv, "--project-id="+string(projID))
 	default:
 		return nil, fmt.Errorf("unsupported project manifest loop kind %q", kind)
 	}
@@ -242,9 +267,10 @@ func buildManifestArgs(proj project.Project, m project.Manifest, missionID domai
 	if gh.Validation.Timeout != "" {
 		pipeline = append(pipeline, "--validation-timeout="+gh.Validation.Timeout)
 	}
-	if m.Models.FallbackReviewersFile != "" {
-		pipeline = append(pipeline, "--fallback-reviewers="+m.Models.FallbackReviewersFile)
-	}
+	// F07: manifest mode never falls back to the ~/.summa42/fallback-reviewers.json
+	// default. An empty value means no fallback list; loadFallbackReviewers
+	// treats a missing file as none, and an empty path as missing.
+	pipeline = append(pipeline, "--fallback-reviewers="+m.Models.FallbackReviewersFile)
 
 	worker = slices.Concat([]string{
 		"--workspace-root=" + m.WorkspaceRoot,

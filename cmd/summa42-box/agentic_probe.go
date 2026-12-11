@@ -158,6 +158,26 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 	if err != nil {
 		return err
 	}
+	entrypointPath := strings.TrimSpace(*entrypoint)
+
+	// F01: the egress assessment comes from the pre-start negative egress
+	// probe (a public IP and the host must be unreachable, the mediated
+	// proxy path must answer), not from the inspect. The probe runs in
+	// its own container before the main run, under the same enforced
+	// proxy profile.
+	probeRes, probeErr := prov.ProbeEgress(ctx, teb.EgressProbeRequest{
+		AttemptID:  attID,
+		Image:      image,
+		Workspace:  ws,
+		ProxyDir:   proxyDir,
+		Entrypoint: entrypointPath,
+		Limits:     limits,
+	}, proxy)
+	if probeErr != nil {
+		return probeErr
+	}
+	egress := probeRes.Assessment()
+
 	cmdArgs := flags.Args()
 	if len(cmdArgs) == 0 {
 		cmdArgs = []string{"true"}
@@ -170,7 +190,7 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 		Image:         image,
 		Workspace:     ws,
 		ProxyDir:      proxyDir,
-		Entrypoint:    strings.TrimSpace(*entrypoint),
+		Entrypoint:    entrypointPath,
 		Command:       cmdArgs,
 		Profile:       teb.EnforcedProxyProfile(),
 		Limits:        limits,
@@ -183,14 +203,9 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 		return err
 	}
 
-	egress := teb.ModelEgressAssessment{
-		DirectGeneralEgressBlocked:     res.InspectVerified,
-		RequiredModelEndpointsViaProxy: res.InspectVerified && proxy.ProbeObserved(),
-		Evidence:                       append([]string(nil), res.Evidence...),
-	}
-	if proxy.ProbeObserved() {
-		egress.Evidence = append(egress.Evidence, "proxy:/s42/probe:ok")
-	}
+	// The main run's inspect stays the reported inspect evidence; the
+	// egress assessment itself comes from the probe above.
+	egress.Evidence = append(egress.Evidence, res.Evidence...)
 	verifiedLevel, verifyErr := teb.VerifyEnforcedExecution(res, egress)
 
 	var resolvedWriteArgv []string

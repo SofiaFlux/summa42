@@ -174,7 +174,7 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 					MaxDiffBytes:         r.Sandbox.MaxDiffBytes,
 					MaxParallelSandboxes: r.Sandbox.MaxParallelSandboxes,
 					Fetch: &teb.MediatedFetchConfig{
-						DataClass:        string(m.DataClass),
+						DataClass:        r.EffectiveDataClass(m.DataClass),
 						Allowlist:        append([]string(nil), r.Sandbox.FetchAllowlist...),
 						EvidenceRecorder: evRec,
 					},
@@ -261,7 +261,10 @@ func splitPathList(raw string) []string {
 }
 
 // implementOutcome is the command's error for a Prepare result: busy when
-// another claimant holds the implementation task.
+// another claimant holds the implementation task. Other holds (the
+// new-dependency gate) wait for the Owner and stay a normal exit. F02
+// removed the F49 sub_tasks hold, so there is no distinct failure for a
+// held sub_tasks plan here anymore.
 func implementOutcome(result ghtriage.ImplementationResult) error {
 	if result.Busy {
 		return errBusy

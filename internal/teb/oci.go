@@ -22,6 +22,11 @@ const (
 	// environment variable names passed into an OCI agentic sandbox.
 	PlaceholderCredential = "s42-placeholder"
 
+	// PlanMountPath is the read-only mount point of the accepted plan file
+	// inside an agentic sandbox (F10). The agent reads the accepted plan
+	// from this path; SUMMA42_PLAN_PATH names it in the container env.
+	PlanMountPath = "/task/plan.md"
+
 	streamRingBufferBytes = 256 * 1024
 	defaultShmBytes       = 64 << 20
 )
@@ -46,12 +51,17 @@ type OCIRequest struct {
 	WorkspaceReadOnly bool
 	ExportDir         string
 	ProxyDir          string
-	Entrypoint        string
-	Command           []string
-	Profile           Profile
-	NetworkName       string
-	Limits            ResourceLimits
-	Environment       map[string]string
+	// PlanFile, when set, is the Box-owned file holding the accepted plan
+	// (JSON from Plan.Canonical()). It is mounted read-only at
+	// PlanMountPath in the agent container; it is never mounted in the
+	// export container.
+	PlanFile    string
+	Entrypoint  string
+	Command     []string
+	Profile     Profile
+	NetworkName string
+	Limits      ResourceLimits
+	Environment map[string]string
 	// WallTime is exported to the entrypoint as S42_WALL_SECONDS.
 	WallTime time.Duration
 }
@@ -120,6 +130,9 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 		if request.ProxyDir != "" || request.NetworkName != "" || request.Profile.Guarantees[GuaranteeModelEgressMediated] {
 			return nil, errors.New("OCI export container must be strictly offline without proxy mounts")
 		}
+		if request.PlanFile != "" {
+			return nil, errors.New("OCI export container must not mount the plan file")
+		}
 	}
 	if request.Profile.Guarantees[GuaranteeModelEgressMediated] {
 		if request.NetworkName == "" && request.ProxyDir == "" {
@@ -163,6 +176,16 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 			return nil, fmt.Errorf("resolve OCI proxy dir: %w", err)
 		}
 		if err := validateMountSource(proxyDir, true); err != nil {
+			return nil, err
+		}
+	}
+	var planFile string
+	if request.PlanFile != "" {
+		planFile, err = filepath.Abs(request.PlanFile)
+		if err != nil {
+			return nil, fmt.Errorf("resolve OCI plan file: %w", err)
+		}
+		if err := validatePlanFile(planFile); err != nil {
 			return nil, err
 		}
 	}
@@ -232,6 +255,9 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 	}
 	if proxyDir != "" {
 		args = append(args, "--mount=type=bind,src="+proxyDir+",dst=/run/s42-proxy,readonly")
+	}
+	if planFile != "" {
+		args = append(args, "--mount=type=bind,src="+planFile+",dst="+PlanMountPath+",readonly")
 	}
 	if request.ContainerName != "" {
 		args = append(args, "--name="+request.ContainerName)
@@ -410,6 +436,26 @@ func validateEnvironment(env map[string]string) error {
 			continue
 		}
 		return fmt.Errorf("container environment key %q is forbidden (credentials must stay in the Box proxy)", k)
+	}
+	return nil
+}
+
+// validatePlanFile requires the plan file to be an existing regular file,
+// never a symlink or a directory, and runs the shared mount-source
+// checks over it.
+func validatePlanFile(planFile string) error {
+	info, err := os.Lstat(planFile)
+	if err != nil {
+		return fmt.Errorf("stat OCI plan file %s: %w", planFile, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("OCI plan file must not be a symlink: %s", planFile)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("OCI plan file must be a regular file: %s", planFile)
+	}
+	if err := validateMountSource(planFile, false); err != nil {
+		return err
 	}
 	return nil
 }

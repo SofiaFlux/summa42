@@ -30,3 +30,50 @@ func TestParsePlanOutputRequiresAConcreteBoundedPlan(t *testing.T) {
 		t.Fatal("accepted a plan with nine steps")
 	}
 }
+
+func TestParsePlanOutputKeepsSubTasksForPlannerScopeCheck(t *testing.T) {
+	// The parser is structural only. A plan carrying sub_tasks parses, and
+	// the planner scope-checks it (TestPlannerRefusesSubTaskOutsidePlanScope),
+	// so the adapter never spends repair prompts on a plan the planner would
+	// refuse anyway.
+	raw := `{"summary":"Fix","steps":[{"objective":"Do it","done_when":"Done"}],"sub_tasks":[{"objective":"part","done_when":"done"}]}`
+	got, err := ghtriage.ParsePlanOutput([]byte(raw))
+	if err != nil {
+		t.Fatalf("structurally valid plan with sub_tasks must parse (refusal lives in the planner): %v", err)
+	}
+	if len(got.SubTasks) != 1 || got.SubTasks[0].Objective != "part" {
+		t.Fatalf("parsed plan lost its sub_tasks: %+v", got)
+	}
+}
+
+func TestPlannerRefusesSubTaskOutsidePlanScope(t *testing.T) {
+	// F02 replaced the F49 blanket refusal of model-returned sub_tasks
+	// plans: the planner now scope-checks them. A sub-task prefix outside
+	// the pinned contract fails validation as a plan failure.
+	f, model := readyPlannerFixture(t)
+	model.output = ghtriage.PlanOutput{
+		Summary: "Fix the save crash",
+		Steps:   []ghtriage.PlanStep{{Objective: "Fix save", DoneWhen: "The regression test passes"}},
+		SubTasks: []ghtriage.PlanSubTask{{
+			Objective:       "Implement the fix",
+			DoneWhen:        "The fix is committed",
+			AllowedPrefixes: []string{"internal/"},
+		}},
+	}
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	// The check needs the pinned contract: without grounding the planner
+	// stores an ungrounded plan and the downstream OwnerScope fails closed.
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Planned != 0 || len(result.Failures) != 1 {
+		t.Fatalf("a model-returned sub_task outside the plan scope must be refused as a plan failure: result=%+v", result)
+	}
+	if !strings.Contains(result.Failures[0], "outside the plan scope") || strings.Contains(result.Failures[0], "sub_tasks") {
+		t.Fatalf("refusal must name the out-of-scope path, not refuse sub_tasks: %q", result.Failures[0])
+	}
+}

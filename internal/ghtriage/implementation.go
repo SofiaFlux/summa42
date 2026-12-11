@@ -97,9 +97,12 @@ type ImplementationRecord struct {
 	AllPassed bool                          `json:"all_passed"`
 }
 type ImplementationResult struct {
-	Busy              bool                  `json:"busy"`
-	Reused            bool                  `json:"reused"`
-	Held              bool                  `json:"held,omitempty"`
+	Busy   bool `json:"busy"`
+	Reused bool `json:"reused"`
+	Held   bool `json:"held,omitempty"`
+	// HeldReason is the assessment reason of a hold (today only the
+	// new-dependency gate holds; F02 removed the F49 sub_tasks hold).
+	HeldReason        string                `json:"held_reason,omitempty"`
 	EvidenceID        domain.ID             `json:"evidence_id,omitempty"`
 	DependencyPackets []domain.ID           `json:"dependency_packets,omitempty"`
 	ChildTaskIDs      []domain.ID           `json:"child_task_ids,omitempty"`
@@ -237,6 +240,11 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 			return recovered, err
 		}
 	}
+	// F02: a pre-F49 sub_tasks attempt that left no staged record falls
+	// through to Busy like any other Executing task. Its lease may still be
+	// live (another process or a manual run), so it is never failed here.
+	// Once the lease expires, RecoverExpiredLeases makes the task Eligible
+	// and the next Prepare runs it through the unified owner scope.
 	if task.State == domain.TaskExecuting {
 		return ImplementationResult{Busy: true}, nil
 	}
@@ -322,7 +330,15 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 			return fail(err)
 		}
 
-		cand, err := repoworkspace.PrepareCandidate(runCtx, destination, cfg.Commit, input.Plan.Source.AllowedPaths, output.Edits)
+		// F02 review round: the candidate is built against the same unified
+		// owner scope replay checks (pathInOwnerScope), not the plan contract
+		// alone. PrepareCandidate enforces exact membership in `allowed`, so
+		// an edit to a path the plan names but the manifest does not allow —
+		// or to a manifest pipeline path — is refused here, before any record
+		// is stored, instead of passing validation and failing later at
+		// replay as "record exceeds owner scope". An empty owner scope fails
+		// closed in ValidateEdits ("bounded allowed paths ... required").
+		cand, err := repoworkspace.PrepareCandidate(runCtx, destination, cfg.Commit, OwnerScope(input.Plan, i.agentic).Paths, output.Edits)
 		if err != nil {
 			return fail(err)
 		}
@@ -381,6 +397,7 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 
 	return ImplementationResult{EvidenceID: object.ID, Record: &expected}, nil
 }
+
 func (i *Implementer) replay(ctx context.Context, task domain.Task, expected ImplementationRecord, plan Plan) (ImplementationResult, error) {
 	ids, err := i.verify.CompletionEvidence(ctx, task.ID, task.CurrentAttemptID)
 	if err != nil {
@@ -395,35 +412,19 @@ func (i *Implementer) replay(ctx context.Context, task domain.Task, expected Imp
 	}
 	return validateImplementationRecord(object, raw, task, expected, plan, i.pathInOwnerScope)
 }
+
+// pathInOwnerScope is the scope check for a stored implementation record
+// re-read in replay/resumeStaged: the single unified owner scope (F02),
+// the plan contract intersected with the manifest scope, minus pipeline
+// paths. A record whose paths were covered only by a sub-task prefix fails
+// as exceeding owner scope.
 func (i *Implementer) pathInOwnerScope(plan Plan, p string) bool {
-	if contains(plan.Source.AllowedPaths, p) {
-		return true
+	if i == nil {
+		return OwnerScope(plan, nil).Contains(p)
 	}
-	for _, st := range plan.SubTasks {
-		if contains(st.AllowedPaths, p) {
-			return true
-		}
-		for _, pref := range st.AllowedPrefixes {
-			clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
-			if clean != "" && (p == clean || strings.HasPrefix(p, clean+"/")) {
-				return true
-			}
-		}
-	}
-	if i == nil || i.agentic == nil {
-		return false
-	}
-	if i.agentic.Greenfield {
-		return !repoworkspace.IsProtectedPipelinePath(p, i.agentic.PipelinePaths)
-	}
-	for _, pref := range i.agentic.AllowedPrefixes {
-		clean := strings.TrimSuffix(strings.TrimSpace(pref), "/")
-		if clean != "" && (p == clean || strings.HasPrefix(p, clean+"/")) {
-			return true
-		}
-	}
-	return false
+	return OwnerScope(plan, i.agentic).Contains(p)
 }
+
 func validateImplementationRecord(object evidence.EvidenceObject, raw []byte, task domain.Task, expected ImplementationRecord, plan Plan, inScope ...func(Plan, string) bool) (ImplementationResult, error) {
 	var record ImplementationRecord
 	if err := decodeExactlyOne(raw, &record); err != nil {

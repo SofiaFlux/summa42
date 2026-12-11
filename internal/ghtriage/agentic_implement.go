@@ -140,6 +140,15 @@ func (i *Implementer) runAgenticAttempt(
 	lease := ImplementationLease(i.modelTimeout, len(input.Plan.Source.ValidationCommands), i.validator.Timeout())
 	wallTime := i.agenticWallTime()
 
+	// F02: the unified owner scope (plan ∩ manifest, minus pipeline paths)
+	// is computed once, before any attempt is consumed. An empty scope
+	// fails closed: no sandbox, no attempt, no JSON fallback — falling
+	// back would implement plan paths outside the manifest scope.
+	scope := OwnerScope(input.Plan, i.agentic)
+	if scope.Empty() {
+		return ImplementationResult{}, errors.New("agentic implementation refused: empty owner scope (plan scope and manifest scope do not intersect)")
+	}
+
 	attempt, err := i.exec.StartAttempt(ctx, task.ID, "github-issue-agentic-implementer", lease)
 	if err != nil {
 		current, getErr := i.exec.Task(ctx, task.ID)
@@ -158,8 +167,22 @@ func (i *Implementer) runAgenticAttempt(
 	runCtx, cancel := context.WithTimeout(ctx, wallTime)
 	defer cancel()
 
+	// F02: a sub_tasks plan fans out into parallel child sandboxes, each
+	// confined to the sub-task scope intersected with the unified owner
+	// scope (see runFanOutAttempt). Keep this dispatch: it is the only
+	// production caller of runFanOutAttempt, and removing it would let a
+	// sub_tasks plan silently run in a single sandbox with its sub_tasks
+	// ignored.
 	if len(input.Plan.SubTasks) > 0 {
 		return i.runFanOutAttempt(runCtx, ctx, prov, c, task, attempt, lease, input, sourceRepo, root, expected, cfg, sourceState, fail)
+	}
+
+	// F10: the agent receives the accepted plan. Serialize the accepted
+	// plan (JSON, already validated); a serialization failure fails the
+	// attempt — there is no silent run without a plan.
+	planBytes, err := input.Plan.Canonical()
+	if err != nil {
+		return fail(fmt.Errorf("agentic implementation refused: accepted plan cannot be serialized: %w", err))
 	}
 
 	boxRepo, collected, err := i.executeSandboxBundleAttempt(runCtx, sandboxBundleParams{
@@ -171,11 +194,12 @@ func (i *Implementer) runAgenticAttempt(
 		sourceRepo:        sourceRepo,
 		root:              root,
 		sourceState:       sourceState,
-		allowedPaths:      i.agentic.AllowedPaths,
-		allowedPrefixes:   i.agentic.AllowedPrefixes,
-		greenfield:        i.agentic.Greenfield,
+		allowedPaths:      scope.Paths,
+		allowedPrefixes:   nil,
+		greenfield:        false,
 		enableCheckpoints: true,
 		wallTime:          wallTime,
+		planText:          planBytes,
 	}, prov)
 	if err != nil {
 		return fail(err)
@@ -285,6 +309,12 @@ type sandboxBundleParams struct {
 	extraEnv          map[string]string
 	enableCheckpoints bool
 	wallTime          time.Duration
+	// planText, when non-empty, is the accepted plan (JSON from
+	// Plan.Canonical()) the agent container receives as a read-only
+	// file mounted at teb.PlanMountPath (F10). Only the non-fan-out
+	// path sets it; fan-out children keep it empty and receive no
+	// mounted plan.
+	planText []byte
 }
 
 func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sandboxBundleParams, prov *teb.DockerProvider) (string, repoworkspace.CollectBundleResult, error) {
@@ -352,7 +382,29 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	defer proxy.Close()
 	_ = os.Chmod(filepath.Join(proxyDir, "proxy.sock"), 0o666)
 
-	cmdArgv, err := i.agentic.ResolveWriteArgs(i.agentic.Model, true, true)
+	// F01: the write-mode gate uses real evidence. Before any write-mode
+	// argument is resolved, run the pre-start inspect and the in-container
+	// negative egress probe (a public IP and the host must be
+	// unreachable, the mediated proxy path must answer). When either
+	// fails, the Attempt fails closed here — ResolveWriteArgs is never
+	// reached and no agent container starts.
+	probeRes, probeErr := prov.ProbeEgress(runCtx, teb.EgressProbeRequest{
+		AttemptID:  p.attempt.ID,
+		Image:      i.agentic.Image,
+		Workspace:  destination,
+		ProxyDir:   proxyDir,
+		Entrypoint: entrypoint,
+		Limits:     i.agentic.Limits,
+	}, proxy)
+	if probeErr != nil {
+		return "", repoworkspace.CollectBundleResult{}, probeErr
+	}
+	egress := probeRes.Assessment()
+	if !probeRes.InspectVerified || !egress.Verified() {
+		return "", repoworkspace.CollectBundleResult{}, fmt.Errorf("agentic implementation refused: sandbox egress assessment not verified (pre-start inspect or negative egress probe failed; evidence: %s)", strings.Join(probeRes.Evidence, ","))
+	}
+
+	cmdArgv, err := i.agentic.ResolveWriteArgs(i.agentic.Model, probeRes.InspectVerified, egress.Verified())
 	if err != nil {
 		return "", repoworkspace.CollectBundleResult{}, err
 	}
@@ -397,6 +449,30 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		}
 	}
 
+	// F10: the agent receives the accepted plan. When the caller passes
+	// the accepted plan text (non-fan-out path only), write it to a
+	// Box-owned file the agent UID (65532) can read (0444, with an
+	// explicit chmod so the host umask cannot narrow it), mount it
+	// read-only at /task/plan.md, and tell the harness to implement it.
+	// The file lives in its own temp dir, removed on return.
+	var planFile string
+	if len(p.planText) > 0 {
+		planDir, err := os.MkdirTemp("", "s42-plan-")
+		if err != nil {
+			return "", repoworkspace.CollectBundleResult{}, err
+		}
+		defer os.RemoveAll(planDir)
+		planFile = filepath.Join(planDir, "plan.md")
+		if err := os.WriteFile(planFile, p.planText, 0o444); err != nil {
+			return "", repoworkspace.CollectBundleResult{}, err
+		}
+		if err := os.Chmod(planFile, 0o444); err != nil {
+			return "", repoworkspace.CollectBundleResult{}, err
+		}
+		cmdArgv = append(cmdArgv, "Implement the plan in "+teb.PlanMountPath)
+		envVars["SUMMA42_PLAN_PATH"] = teb.PlanMountPath
+	}
+
 	execRes, execErr := prov.WatchAndRun(runCtx, teb.ExecutionRequest{
 		AttemptID:     p.attempt.ID,
 		ContainerName: "s42-attempt-" + string(p.attempt.ID),
@@ -404,6 +480,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		Image:         i.agentic.Image,
 		Workspace:     destination,
 		ProxyDir:      proxyDir,
+		PlanFile:      planFile,
 		Entrypoint:    entrypoint,
 		Command:       cmdArgv,
 		Profile:       teb.EnforcedProxyProfile(),
