@@ -281,6 +281,15 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Change: give `Planner` (and, if wanted, `PlanReviewer`) the verified manifest for the repository, and reject at planning any sub-task outside `OwnerScope(plan, manifest)`. The manifest present at implementation time still governs the write; the planner check is an early failure, not a replacement. This card is for whoever writes the decision on turning sub-tasks on in the planner prompt (spec §7 item 2): until the prompt asks for `sub_tasks`, the check is dormant but tested.
 - Done when: both tests pass, and a plan with an out-of-manifest sub-task fails before any model review call or Attempt starts.
 
+**F56 `S`: the parity benchmark does not assume `--oauth-cred-file` is optional.**
+- After: F11.
+- Findings: PR #215 (F11) independent review, 2026-12-12. No C5.md line: found while reviewing F11.
+- Problem: `scripts/parity_benchmark.py` treats `--oauth-cred-file` as optional in three places: the flag itself (`:528`, `default=None`), `run_bare_task` (`:219`, default `None`), and `start_bare_proxy` (`:172-173`), which passes the flag to `agentic-proxy-serve` only when a file is given. Since F11, `agentic-proxy-serve` requires `--oauth-cred-file` and exits early with a clear error without it. A bare benchmark run without the flag therefore fails at proxy start with the generic `agentic-proxy-serve exited early; see <log>` instead of a clear config error. This is hygiene, not security: the run fails, it does not silently run without a credential.
+- Files: `scripts/parity_benchmark.py`, `scripts/test_parity_benchmark.py`.
+- Test first: `test_bare_proxy_requires_oauth_cred_file`: starting the bare proxy (or running a bare task) without a credential file fails closed with a clear config error naming the missing credential file, before any container work.
+- Change: require a credential file for the bare half — either make `--oauth-cred-file` required, or read `SUMMA42_OAUTH_CRED_FILE` the way F11's `cmd/` path does — and refuse with a clear error naming the missing credential before launching `agentic-proxy-serve`.
+- Done when: the test passes, and a bare benchmark run without a credential file fails with a clear config error instead of the generic early-exit message.
+
 **F53 `OWNER`: the egress probe runs in CI against a real daemon and the sandbox image.**
 - After: F01.
 - Findings: PR #208 (F01) review, 2026-12-11. No C5.md line: found while reviewing F01.
@@ -640,6 +649,7 @@ Tier `S`.
 | F52 | S | todo |
 | F53 | OWNER | todo |
 | F54 | S | todo |
+| F56 | S | todo |
 
 Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
 Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, and on reviewing the `S+` diffs.
