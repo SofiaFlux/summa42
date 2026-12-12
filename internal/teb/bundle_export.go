@@ -23,6 +23,11 @@ type BundleExportRequest struct {
 	BaseSHA     string
 	MemoryBytes int64
 	CPUs        float64
+	// CheckAlive, when set, is polled by the freeze watcher while the export
+	// container runs; a failure kills the container at once (F14). Callers
+	// running under an Attempt pass the Attempt's lease check here. A nil
+	// CheckAlive keeps the current behaviour (bounded only by ctx).
+	CheckAlive func(ctx context.Context) error
 }
 
 // BundleExportResult describes whether the container wrote /out/candidate.bundle.
