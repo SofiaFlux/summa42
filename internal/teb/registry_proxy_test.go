@@ -49,6 +49,7 @@ func startRegistryProxy(t *testing.T, reg *teb.RegistryConfig, sink teb.ProxyUsa
 			{
 				Prefix:       "/provider/anthropic",
 				Provider:     "anthropic",
+				NoCredential: true,
 				Upstream:     anth,
 				AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
 				Transport:    http.DefaultTransport,

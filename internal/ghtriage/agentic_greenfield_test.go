@@ -109,17 +109,18 @@ func TestProtectedPipelineFilesRejectedInGreenfieldProject(t *testing.T) {
 `
 			mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
 			impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-				Mode:          "required",
-				DockerBinary:  mockDocker,
-				Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-				Entrypoint:    "/usr/local/bin/s42-entrypoint",
-				CostControl:   "PREPAID_QUOTA",
-				Model:         "claude-sonnet-4-5",
-				Greenfield:    true,
-				PipelinePaths: []string{"ops/deploy.yml"},
-				Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-				UsageSink:     &nopUsageSink{},
-				WatchInterval: 50 * time.Millisecond,
+				ProviderRoutes: testProviderRoutes(),
+				Mode:           "required",
+				DockerBinary:   mockDocker,
+				Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+				Entrypoint:     "/usr/local/bin/s42-entrypoint",
+				CostControl:    "PREPAID_QUOTA",
+				Model:          "claude-sonnet-4-5",
+				Greenfield:     true,
+				PipelinePaths:  []string{"ops/deploy.yml"},
+				Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+				UsageSink:      &nopUsageSink{},
+				WatchInterval:  50 * time.Millisecond,
 				ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
 					return []string{"-p", "--model", model}, nil
 				},
@@ -172,6 +173,7 @@ func TestGreenfieldEndToEndPublishesWithoutAllowedPaths(t *testing.T) {
 `
 	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
 	agCfg := ghtriage.AgenticConfig{
+		ProviderRoutes:  testProviderRoutes(),
 		Mode:            "required",
 		DockerBinary:    mockDocker,
 		Image:           "ghcr.io/sofiaflux/sandbox@sha256:" + digest,

@@ -27,6 +27,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -660,6 +662,7 @@ func (s *fanoutStage) implementerMode(t *testing.T, reg *teb.WatcherRegistry, wa
 	t.Helper()
 	digest := strings.Repeat("d", 64)
 	return newFanoutImplementer(t, s.f).WithAgentic(AgenticConfig{
+		ProviderRoutes:       testCredentialedProviderRoutes(),
 		Mode:                 mode,
 		DockerBinary:         s.mockDocker,
 		Image:                "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
@@ -1354,3 +1357,20 @@ func TestReplayUsesSameScopeAsCollection(t *testing.T) {
 		}
 	})
 }
+
+// testCredentialedProviderRoutes mirrors testProviderRoutes in the external
+// test package (F11: no provider route without a credential).
+func testCredentialedProviderRoutes() []teb.ProxyRoute {
+	upstream, _ := url.Parse("https://api.anthropic.com")
+	return []teb.ProxyRoute{{
+		Prefix:        "/provider/anthropic",
+		Provider:      "anthropic",
+		Upstream:      upstream,
+		TokenProvider: fanoutStaticToken("test-token"),
+		AllowedPaths:  map[string][]string{"/v1/messages": {http.MethodPost}},
+	}}
+}
+
+type fanoutStaticToken string
+
+func (s fanoutStaticToken) Token(context.Context) (string, error) { return string(s), nil }

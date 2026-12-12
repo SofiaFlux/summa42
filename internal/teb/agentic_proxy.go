@@ -33,11 +33,19 @@ type ProxyUsageSink interface {
 }
 
 // ProxyRoute maps a sandbox proxy path prefix onto a single validated upstream provider.
+//
+// Every route must name its credential (F11): either a TokenProvider, whose
+// host-held token the proxy injects, or NoCredential set explicitly. The
+// proxy strips the sandbox's own Authorization header in both cases, so a
+// NoCredential route forwards requests with no credential at all. It exists
+// for tests and diagnostic commands (agentic-probe, agentic-proxy-check
+// without --oauth-cred-file) only; the production implement path refuses it.
 type ProxyRoute struct {
 	Prefix        string
 	Provider      string
 	Upstream      *url.URL
 	TokenProvider TokenProvider
+	NoCredential  bool
 	RequiredBetas []string
 	AllowedPaths  map[string][]string
 	Transport     http.RoundTripper
@@ -106,6 +114,12 @@ func NewAgenticProxy(cfg AgenticProxyConfig) (*AgenticProxy, error) {
 		r.Prefix = "/" + strings.Trim(strings.TrimSpace(r.Prefix), "/")
 		if r.Prefix == "/" || r.Provider == "" || r.Upstream == nil || r.Upstream.Host == "" {
 			return nil, fmt.Errorf("invalid proxy route at index %d", i)
+		}
+		if r.TokenProvider == nil && !r.NoCredential {
+			return nil, fmt.Errorf("proxy route %s at index %d has no credential: set a TokenProvider (or NoCredential for test/diagnostic routes only)", r.Prefix, i)
+		}
+		if r.TokenProvider != nil && r.NoCredential {
+			return nil, fmt.Errorf("proxy route %s at index %d sets both a TokenProvider and NoCredential", r.Prefix, i)
 		}
 		if r.Transport == nil {
 			r.Transport = newPublicProxyTransport()

@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +75,9 @@ func (i *Implementer) tryPrepareAgentic(
 	if strings.TrimSpace(i.agentic.CostControl) != "PREPAID_QUOTA" {
 		return ImplementationResult{}, true, errors.New("agentic implementation refused: requires cost_control=PREPAID_QUOTA until money ledger ships")
 	}
+	if err := checkAgenticProviderRoutes(i.agentic.ProviderRoutes); err != nil {
+		return ImplementationResult{}, true, err
+	}
 
 	binary := strings.TrimSpace(i.agentic.DockerBinary)
 	if binary == "" {
@@ -98,6 +99,23 @@ func (i *Implementer) tryPrepareAgentic(
 
 	out, err := i.runAgenticAttempt(ctx, prov, c, task, input, sourceRepo, root, expected, cfg, sourceState)
 	return out, true, err
+}
+
+// checkAgenticProviderRoutes enforces F11 (C5.md:25): there is no default
+// provider route. The caller in cmd/summa42-box builds the route with the
+// Box-held OAuth TokenProvider; a missing or credential-less route refuses
+// the Attempt (a config error, in required and preferred mode alike) instead
+// of forwarding model requests with no credential.
+func checkAgenticProviderRoutes(routes []teb.ProxyRoute) error {
+	if len(routes) == 0 {
+		return errors.New("agentic implementation refused: no provider route with a credential is configured")
+	}
+	for _, r := range routes {
+		if r.TokenProvider == nil || r.NoCredential {
+			return fmt.Errorf("agentic implementation refused: provider route %s has no TokenProvider (NoCredential routes are for tests and diagnostics only)", r.Prefix)
+		}
+	}
+	return nil
 }
 
 func (i *Implementer) recordAgenticFallback(ctx context.Context, caseID domain.ID, reason string) error {
@@ -355,15 +373,6 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	}
 
 	routes := i.agentic.ProviderRoutes
-	if len(routes) == 0 {
-		upstream, _ := url.Parse("https://api.anthropic.com")
-		routes = []teb.ProxyRoute{{
-			Prefix:       "/provider/anthropic",
-			Provider:     "anthropic",
-			Upstream:     upstream,
-			AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
-		}}
-	}
 	proxy, err := teb.NewAgenticProxy(teb.AgenticProxyConfig{
 		AttemptID:   p.attempt.ID,
 		SocketPath:  filepath.Join(proxyDir, "proxy.sock"),

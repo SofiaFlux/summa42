@@ -33,6 +33,7 @@ func TestAgenticLargeCandidateAllowedWithGitPushModeAndHeldWithDefaultAPI(t *tes
 	f1, cfg1, caseID1 := readyImplementationWithPlanPaths(t, []string{"code.go", "code_test.go", "pkg/big1.go", "pkg/big2.go"}, []string{"true"})
 	mockDocker1, _ := writeCheckpointMockDocker(t, cfg1.Source.Commit, stepBody)
 	implDefault := newImplementer(t, f1, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes:  testProviderRoutes(),
 		Mode:            "required",
 		DockerBinary:    mockDocker1,
 		Image:           "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
@@ -55,6 +56,7 @@ func TestAgenticLargeCandidateAllowedWithGitPushModeAndHeldWithDefaultAPI(t *tes
 	f2, cfg2, caseID2 := readyImplementationWithPlanPaths(t, []string{"code.go", "code_test.go", "pkg/big1.go", "pkg/big2.go"}, []string{"true"})
 	mockDocker2, _ := writeCheckpointMockDocker(t, cfg2.Source.Commit, stepBody)
 	implPush := newImplementer(t, f2, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes:  testProviderRoutes(),
 		Mode:            "required",
 		DockerBinary:    mockDocker2,
 		Image:           "ghcr.io/sofiaflux/sandbox@sha256:" + digest,

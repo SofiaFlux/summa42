@@ -107,7 +107,7 @@ func executeAgenticProxyServe(ctx context.Context, args []string, out io.Writer)
 	socketPath := flags.String("socket", "", "Unix socket path the sandbox proxy listens on (required)")
 	provider := flags.String("provider", "anthropic", "provider route name")
 	upstreamRaw := flags.String("upstream", "https://api.anthropic.com", "provider base URL")
-	oauthCredFile := flags.String("oauth-cred-file", "", "private OAuth credential JSON file for host-side injection and refresh")
+	oauthCredFile := flags.String("oauth-cred-file", "", "private OAuth credential JSON file for host-side injection and refresh (required)")
 	oauthRefreshURL := flags.String("oauth-refresh-url", "", "optional OAuth refresh endpoint override")
 	attemptID := flags.String("attempt-id", "", "label recorded in usage totals")
 	usageOut := flags.String("usage-out", "", "write request/token totals to this JSON file on exit")
@@ -128,22 +128,22 @@ func executeAgenticProxyServe(ctx context.Context, args []string, out io.Writer)
 		return errors.New("--max-requests and --max-seconds must be non-negative")
 	}
 
-	var tokenProvider teb.TokenProvider
-	var requiredBetas []string
-	if strings.TrimSpace(*oauthCredFile) != "" {
-		oauthClient := (*http.Client)(nil)
-		if strings.TrimSpace(*oauthRefreshURL) != "" {
-			oauthClient = http.DefaultClient
-		}
-		tokenProvider, err = teb.NewFileOAuthTokenProvider(teb.OAuthProviderConfig{
-			CredentialFile: *oauthCredFile,
-			RefreshURL:     *oauthRefreshURL,
-			HTTPClient:     oauthClient,
-		})
-		if err != nil {
-			return err
-		}
-		requiredBetas = []string{"oauth-2025-04-20"}
+	// F11 (C4.md:21): the benchmark proxy forwards real model traffic, so
+	// it injects the Box-held OAuth credential or refuses to start.
+	if strings.TrimSpace(*oauthCredFile) == "" {
+		return errors.New("agentic-proxy-serve requires --oauth-cred-file (no provider route without a credential)")
+	}
+	oauthClient := (*http.Client)(nil)
+	if strings.TrimSpace(*oauthRefreshURL) != "" {
+		oauthClient = http.DefaultClient
+	}
+	tokenProvider, err := teb.NewFileOAuthTokenProvider(teb.OAuthProviderConfig{
+		CredentialFile: *oauthCredFile,
+		RefreshURL:     *oauthRefreshURL,
+		HTTPClient:     oauthClient,
+	})
+	if err != nil {
+		return err
 	}
 
 	if err := os.MkdirAll(filepath.Dir(sock), 0o711); err != nil {
@@ -160,9 +160,12 @@ func executeAgenticProxyServe(ctx context.Context, args []string, out io.Writer)
 			Provider:      strings.TrimSpace(*provider),
 			Upstream:      upstream,
 			TokenProvider: tokenProvider,
-			RequiredBetas: requiredBetas,
+			RequiredBetas: []string{"oauth-2025-04-20"},
+			// Same model paths as the production implement route, so
+			// parity numbers measure the same proxy surface.
 			AllowedPaths: map[string][]string{
-				"/v1/messages": {http.MethodPost},
+				"/v1/messages":              {http.MethodPost},
+				"/v1/messages/count_tokens": {http.MethodPost},
 			},
 		}},
 	})

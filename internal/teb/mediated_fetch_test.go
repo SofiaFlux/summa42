@@ -43,6 +43,7 @@ func startFetchTestProxy(t *testing.T, dataClass string, allowlist []string, sin
 			{
 				Prefix:       "/provider/anthropic",
 				Provider:     "anthropic",
+				NoCredential: true,
 				Upstream:     parsed,
 				AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
 				Transport:    http.DefaultTransport,

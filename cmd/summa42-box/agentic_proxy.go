@@ -139,6 +139,10 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 				Provider:      strings.TrimSpace(*provider),
 				Upstream:      parsed,
 				TokenProvider: tokenProvider,
+				// F11: without --oauth-cred-file this diagnostic check
+				// runs an explicit no-credential route (hygiene, fetch
+				// and registry checks); it is never a production path.
+				NoCredential:  tokenProvider == nil,
 				RequiredBetas: requiredBetas,
 				AllowedPaths: map[string][]string{
 					"/v1/messages":              {http.MethodPost},

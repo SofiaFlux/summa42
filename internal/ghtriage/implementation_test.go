@@ -150,7 +150,8 @@ func TestImplementationProducesBoundCandidateWithoutAcceptingTask(t *testing.T) 
 func TestImplementationRefusesEditInPlanButOutsideManifest(t *testing.T) {
 	f, cfg, id := readyImplementationWithPlanPaths(t, []string{"code.go", "other.go"})
 	impl := newImplementer(t, f, fixedEditModel{path: "other.go"}).WithAgentic(ghtriage.AgenticConfig{
-		AllowedPaths: []string{"code.go"},
+		ProviderRoutes: testProviderRoutes(),
+		AllowedPaths:   []string{"code.go"},
 	})
 	got, err := impl.Prepare(f.ctx, id, cfg.Source.LocalPath, t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "owner scope") {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -62,5 +63,15 @@ func TestAgenticProxyServeValidatesFlags(t *testing.T) {
 	}
 	if err := executeAgenticProxyServe(ctx, []string{"--socket", t.TempDir() + "/proxy.sock", "--upstream", "http://insecure.example"}, io.Discard); err == nil {
 		t.Fatal("expected non-HTTPS upstream to be refused")
+	}
+}
+
+// F11 (C4.md:21): the benchmark proxy forwards real model traffic, so it
+// refuses to start without the OAuth credential instead of running a
+// no-credential provider route.
+func TestAgenticProxyServeRequiresOAuthCredFile(t *testing.T) {
+	err := executeAgenticProxyServe(context.Background(), []string{"--socket", t.TempDir() + "/proxy.sock"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "--oauth-cred-file") {
+		t.Fatalf("executeAgenticProxyServe without --oauth-cred-file = %v, want refusal naming the flag", err)
 	}
 }

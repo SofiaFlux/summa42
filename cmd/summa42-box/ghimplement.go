@@ -6,6 +6,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,6 +127,42 @@ func projectRepoAgenticConfig(ctx context.Context, box *summa42runtime.Box, home
 	return projectAgenticImplementConfig(ctx, box, home, sourceRepo, climodel.Config{})
 }
 
+// oauthCredFileEnv names the private OAuth credential JSON file the Box
+// injects into agentic model requests (same JSON as the --oauth-cred-file
+// flag of agentic-proxy-check and agentic-proxy-serve). The file is
+// host-deployment state, held outside every sandbox, so it is not part of
+// the signed per-Project manifest.
+const oauthCredFileEnv = "SUMMA42_OAUTH_CRED_FILE"
+
+// anthropicOAuthRoute builds the agentic implement path's only provider
+// route: api.anthropic.com with the T8-b file OAuth TokenProvider, the oauth
+// beta, and POST on /v1/messages and /v1/messages/count_tokens.
+func anthropicOAuthRoute() (teb.ProxyRoute, error) {
+	credFile := strings.TrimSpace(os.Getenv(oauthCredFileEnv))
+	if credFile == "" {
+		return teb.ProxyRoute{}, fmt.Errorf("agentic mode requires %s (private OAuth credential file, mode 0600)", oauthCredFileEnv)
+	}
+	tp, err := teb.NewFileOAuthTokenProvider(teb.OAuthProviderConfig{CredentialFile: credFile})
+	if err != nil {
+		return teb.ProxyRoute{}, fmt.Errorf("%s: %w", oauthCredFileEnv, err)
+	}
+	upstream, err := url.Parse("https://api.anthropic.com")
+	if err != nil {
+		return teb.ProxyRoute{}, err
+	}
+	return teb.ProxyRoute{
+		Prefix:        "/provider/anthropic",
+		Provider:      "anthropic",
+		Upstream:      upstream,
+		TokenProvider: tp,
+		RequiredBetas: []string{"oauth-2025-04-20"},
+		AllowedPaths: map[string][]string{
+			"/v1/messages":              {http.MethodPost},
+			"/v1/messages/count_tokens": {http.MethodPost},
+		},
+	}, nil
+}
+
 func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string, mc climodel.Config) (*ghtriage.AgenticConfig, error) {
 	// F13 (C5.md:24): config errors fail closed. Returning nil, nil here
 	// would silently downgrade a Project whose manifest says
@@ -151,6 +189,14 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 		}
 		for _, r := range m.Repositories {
 			if abs, _ := filepath.Abs(r.LocalPath); abs == srcAbs && m.EffectiveAgenticMode() != project.AgenticOff {
+				// F11 (C5.md:25, C4.md:21): the model route carries the
+				// Box-held OAuth credential, or the command refuses to
+				// start. Missing or unreadable credentials are a config
+				// error in required and preferred mode alike (F13).
+				route, err := anthropicOAuthRoute()
+				if err != nil {
+					return nil, fmt.Errorf("agentic project %s: %w", p.Slug, err)
+				}
 				lim := m.EffectiveSandboxLimits()
 				sink := box.ProxyUsageSink()
 				var evRec teb.FetchEvidenceRecorder
@@ -184,8 +230,9 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 						Allowlist:        append([]string(nil), r.Sandbox.FetchAllowlist...),
 						EvidenceRecorder: evRec,
 					},
-					UsageSink:     sink,
-					WatchRegistry: sharedSandboxWatcherRegistry,
+					ProviderRoutes: []teb.ProxyRoute{route},
+					UsageSink:      sink,
+					WatchRegistry:  sharedSandboxWatcherRegistry,
 				}
 				if profName := strings.TrimSpace(mc.Profile); profName != "" {
 					prof, pErr := climodel.FindProfile(profName, mc.ProfileDir)
