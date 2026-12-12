@@ -300,6 +300,25 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Change (probe step, corrected): build the sandbox image in CI from `deploy/sandbox/Dockerfile` at the PR head (F12's test does not exist yet, so there is no F12 image reference to reuse), resolve its digest with `docker image inspect`, and pass `sha256:<digest>` to `agentic-probe --image`. The step first runs `summa42 init` in a temporary `SUMMA42_HOME` (the probe opens the Owner Box, which needs an initialized home). The step asserts on the probe JSON (`egress_verified`, `image_audit_passed`, `inspect_verified`, `exit_code`, empty `enforcement_problem`): `agentic-probe` reports the assessment in JSON and exits 0 on a negative probe, so the plain command alone cannot fail the job.
 - Done when (extension): the probe step runs in CI on a real daemon against the image built from the PR tree, and the job goes red when the probe reports direct egress reachable; the `test` gate is green on a PR that only splits the jobs; a docs-only PR runs only `changes`, `protected-paths` and the gate; a manual dispatch on main runs the full suite.
 
+**F57 `OWNER`: CI triggers match the Owner's intent: push to main runs CI, PR commits do not.**
+- After: F53.
+- Findings: Owner decision 2026-12-12. F53 (PR #217) merged the triggers backwards: `pull_request` + `workflow_dispatch`, no `push`. The intent is: a push to main runs CI; a PR requires green CI (branch protection); but commits in a PR do not auto-trigger the pipeline — the human dispatches the build manually when ready, e.g. after 10 commits. The PR's green CI then comes from a manual dispatch on the PR branch head.
+- Note: `.github/workflows/ci.yml` is a protected path. Prepare the change; the Owner merges.
+- Files: `.github/workflows/ci.yml`, `scripts/ci_changed_files.py`, `scripts/test_ci_changed_files.py`.
+- Test first: `test_ci_changed_files.py` — the helper lists the changed files for the event that triggered the run:
+  - `test_push_lists_files_since_before`: a push with `before=<A>` and head `<B>` lists exactly the files `A...B` changed.
+  - `test_push_zero_before_lists_nothing`: `before` all zeros (a push that creates a branch) lists nothing, so the checker fails closed to the full suite.
+  - `test_dispatch_lists_files_since_merge_base_with_main`: a dispatch on a branch lists exactly the files `merge-base(main, HEAD)...HEAD` changed.
+  - `test_dispatch_on_main_lists_nothing`: a dispatch on main itself lists nothing (the merge-base is HEAD), so the full suite runs.
+  - `test_dispatch_docs_only_branch_lists_only_docs`: a dispatch on a branch whose diff against main is only docs lists only those files, so the unchanged skip conditions run only `changes`, `protected-paths` and the gate.
+  - `test_unknown_event_lists_nothing`: any other event lists nothing (fail closed).
+  For the `protected-paths` job the verification is the CI run itself (no script change: the gate already takes `--base`/`--head` and `PR_LABELS`).
+- Change:
+  - Triggers: `on: push: branches: [main]` + `workflow_dispatch`; remove the `pull_request` trigger. The required check `test` is unchanged; a PR gets its green CI from a manual dispatch on the PR branch head.
+  - `changes` job: replace the PR-only diff with `scripts/ci_changed_files.py`, which prints the changed files for the event (push: `before...sha`; dispatch: `merge-base(origin/main, HEAD)...HEAD`, fetched first). The job feeds the list to `scripts/check_docs_only.py` as before; an empty list fails closed to the full suite. On any git error the helper prints nothing (full suite) and reports to stderr; it never fails the job.
+  - `protected-paths` job: it currently runs only on `pull_request`, so removing that trigger would silently drop the Owner gate from PRs. Make it run on `workflow_dispatch` too: resolve the open PR for the dispatched branch via the API (`pulls?head=<owner>:<branch>&state=open`), then run the base commit's gate with that PR's base/head SHAs and labels (read live, so a re-run after the Owner sets the label sees it). On a push to main, or a dispatch on a branch with no open PR, there is no PR to check, so the job passes with a message. The gate script itself does not change.
+- Done when: YAML parses; the new tests pass; `verify_docs.py` passes; pushing a commit to the PR branch starts no workflow run; a manual dispatch on the PR branch runs the full pipeline and the `test` gate is green on the PR head; a dispatch on a PR touching `.github/workflows/ci.yml` without the label fails `protected-paths`, and passes after the Owner sets `owner-approved-protected`.
+
 ### Wave 3: proxy correctness (C4)
 
 **F18 `S`: SSE is streamed.**

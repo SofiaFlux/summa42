@@ -1,14 +1,20 @@
 name: CI
 
+# Owner decision 2026-12-12 (F57, correcting F53): a push to main runs CI;
+# a PR requires green CI (branch protection), but commits in a PR do not
+# auto-trigger the pipeline — the human dispatches the build manually when
+# ready, e.g. after 10 commits. The PR's green CI then comes from a manual
+# dispatch on the PR branch head.
 on:
-  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 jobs:
-  # Decides whether the PR only touches Markdown under docs/. Every heavy job
-  # below skips on a docs-only PR; protected-paths always runs (it comes from
-  # the base commit, so a PR cannot switch it off). An empty file list is not
-  # docs-only: an empty-commit retrigger must re-run the full suite.
+  # Decides whether the run only touches Markdown under docs/. Every heavy
+  # job below skips on a docs-only run; protected-paths always runs (it comes
+  # from the base commit, so a PR cannot switch it off). An empty file list
+  # is not docs-only: an empty-commit retrigger must re-run the full suite.
   changes:
     runs-on: ubuntu-24.04
     outputs:
@@ -21,13 +27,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" > /tmp/changed.txt
-            if python3 scripts/check_docs_only.py --files-from /tmp/changed.txt; then
-              echo "docs_only=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            fi
+          # The helper prints the changed files for the event (push:
+          # before...sha; dispatch: merge-base(origin/main, HEAD)...HEAD).
+          # It prints nothing when the range cannot be made, so the checker
+          # below fails closed to the full suite. `|| true` guards the
+          # helper itself: a helper crash must not fail the job, because
+          # the empty file list already forces the full suite.
+          args=(--event "${{ github.event_name }}" --sha "${{ github.sha }}")
+          if [ "${{ github.event_name }}" = "push" ]; then
+            args+=(--before "${{ github.event.before }}")
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            args+=(--fetch)
+          fi
+          python3 scripts/ci_changed_files.py "${args[@]}" > /tmp/changed.txt || true
+          if python3 scripts/check_docs_only.py --files-from /tmp/changed.txt; then
+            echo "docs_only=true" >> "$GITHUB_OUTPUT"
           else
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
           fi
@@ -207,9 +221,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Build the sandbox image from the PR tree (not pulled): the probe
-          # must test the image this PR ships. F12's test does not exist yet,
-          # so there is no F12 image reference to reuse.
+          # Build the sandbox image from the checked-out tree (not pulled):
+          # the probe must test the image this run ships. F12's test does
+          # not exist yet, so there is no F12 image reference to reuse.
           docker build -f deploy/sandbox/Dockerfile -t summa42-sandbox:ci .
           digest="$(docker image inspect --format '{{.Id}}' summa42-sandbox:ci)"
           # The probe opens the Owner Box, which needs an initialized home.
@@ -245,34 +259,64 @@ jobs:
   # path needs the Owner. The script and its list of paths come from the base
   # commit, never from the pull request, so a pull request cannot relax its own
   # check. Nothing from the pull request's tree is executed; Git only reads it.
+  # PR pushes do not trigger this workflow (F57), so on a manual dispatch the
+  # job resolves the open PR for the dispatched branch first; a push to main
+  # or a dispatch on a branch with no open PR has nothing to check.
   protected-paths:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read
     steps:
-      - name: Check out the base commit (trusted copy of the gate)
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          path: base
-          persist-credentials: false
-      - name: Check out the pull request head with full history (data only)
-        uses: actions/checkout@v4
-        with:
-          ref: refs/pull/${{ github.event.pull_request.number }}/head
-          path: head
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Run the base commit's gate against the head
+      - name: Resolve the pull request for this ref
+        id: pr
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "number=${{ github.event.pull_request.number }}" >> "$GITHUB_OUTPUT"
+            echo "base=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
+            echo "head=${{ github.event.pull_request.head.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            branch="${GITHUB_REF_NAME}"
+            owner="${REPOSITORY%%/*}"
+            number="$(gh api "repos/$REPOSITORY/pulls?head=$owner:$branch&state=open" --jq '.[0].number // empty')"
+            if [ -z "$number" ]; then
+              echo "no open pull request for branch $branch; nothing to check"
+              echo "number=" >> "$GITHUB_OUTPUT"
+            else
+              echo "number=$number" >> "$GITHUB_OUTPUT"
+              echo "base=$(gh api "repos/$REPOSITORY/pulls/$number" --jq '.base.sha')" >> "$GITHUB_OUTPUT"
+              echo "head=$(gh api "repos/$REPOSITORY/pulls/$number" --jq '.head.sha')" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Check out the base commit (trusted copy of the gate)
+        if: steps.pr.outputs.number != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pr.outputs.base }}
+          path: base
+          persist-credentials: false
+      - name: Check out the pull request head with full history (data only)
+        if: steps.pr.outputs.number != ''
+        uses: actions/checkout@v4
+        with:
+          ref: refs/pull/${{ steps.pr.outputs.number }}/head
+          path: head
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run the base commit's gate against the head
+        if: steps.pr.outputs.number != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          BASE_SHA: ${{ steps.pr.outputs.base }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
         run: |
           set -euo pipefail
           gate=base/scripts/check_protected_paths.py
