@@ -125,16 +125,17 @@ GOCODE
 	impl := newImplementer(t, f, &implementationModel{}).
 		WithAttention(attn).
 		WithAgentic(ghtriage.AgenticConfig{
-			Mode:          "required",
-			DockerBinary:  mockDocker,
-			Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-			Entrypoint:    "/usr/local/bin/s42-entrypoint",
-			CostControl:   "PREPAID_QUOTA",
-			Model:         "claude-sonnet-4-5",
-			AllowedPaths:  cfg.AllowedPaths,
-			Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-			UsageSink:     &nopUsageSink{},
-			WatchInterval: 50 * time.Millisecond,
+			ProviderRoutes: testProviderRoutes(),
+			Mode:           "required",
+			DockerBinary:   mockDocker,
+			Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+			Entrypoint:     "/usr/local/bin/s42-entrypoint",
+			CostControl:    "PREPAID_QUOTA",
+			Model:          "claude-sonnet-4-5",
+			AllowedPaths:   cfg.AllowedPaths,
+			Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+			UsageSink:      &nopUsageSink{},
+			WatchInterval:  50 * time.Millisecond,
 			Fetch: &teb.MediatedFetchConfig{
 				DataClass: "public",
 				Allowlist: []string{"api.deps.dev"},
@@ -200,16 +201,17 @@ func TestPatchUpdateDoesNotHold(t *testing.T) {
 	impl := newImplementer(t, f, &implementationModel{}).
 		WithAttention(attn).
 		WithAgentic(ghtriage.AgenticConfig{
-			Mode:          "required",
-			DockerBinary:  mockDocker,
-			Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-			Entrypoint:    "/usr/local/bin/s42-entrypoint",
-			CostControl:   "PREPAID_QUOTA",
-			Model:         "claude-sonnet-4-5",
-			AllowedPaths:  cfg.AllowedPaths,
-			Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-			UsageSink:     &nopUsageSink{},
-			WatchInterval: 50 * time.Millisecond,
+			ProviderRoutes: testProviderRoutes(),
+			Mode:           "required",
+			DockerBinary:   mockDocker,
+			Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+			Entrypoint:     "/usr/local/bin/s42-entrypoint",
+			CostControl:    "PREPAID_QUOTA",
+			Model:          "claude-sonnet-4-5",
+			AllowedPaths:   cfg.AllowedPaths,
+			Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+			UsageSink:      &nopUsageSink{},
+			WatchInterval:  50 * time.Millisecond,
 			ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
 				return []string{"-p", "--model", model}, nil
 			},
@@ -251,16 +253,17 @@ func TestUnknownLicenceIsReportedAsUnknown(t *testing.T) {
 	impl := newImplementer(t, f, &implementationModel{}).
 		WithAttention(attn).
 		WithAgentic(ghtriage.AgenticConfig{
-			Mode:          "required",
-			DockerBinary:  mockDocker,
-			Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-			Entrypoint:    "/usr/local/bin/s42-entrypoint",
-			CostControl:   "PREPAID_QUOTA",
-			Model:         "claude-sonnet-4-5",
-			AllowedPaths:  cfg.AllowedPaths,
-			Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-			UsageSink:     &nopUsageSink{},
-			WatchInterval: 50 * time.Millisecond,
+			ProviderRoutes: testProviderRoutes(),
+			Mode:           "required",
+			DockerBinary:   mockDocker,
+			Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+			Entrypoint:     "/usr/local/bin/s42-entrypoint",
+			CostControl:    "PREPAID_QUOTA",
+			Model:          "claude-sonnet-4-5",
+			AllowedPaths:   cfg.AllowedPaths,
+			Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+			UsageSink:      &nopUsageSink{},
+			WatchInterval:  50 * time.Millisecond,
 			Fetch: &teb.MediatedFetchConfig{
 				DataClass: "public",
 				Allowlist: []string{"api.deps.dev"},

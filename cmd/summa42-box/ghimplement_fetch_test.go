@@ -31,6 +31,12 @@ func TestFetchRefusedForPrivateRepoInPublicProject(t *testing.T) {
 	if err := os.WriteFile(credFile, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// F11: agentic mode needs the Box-held OAuth credential file.
+	oauthFile := filepath.Join(f.home, "oauth.json")
+	if err := os.WriteFile(oauthFile, []byte(`{"access_token":"t","refresh_token":"r","expires_at":"2999-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SUMMA42_OAUTH_CRED_FILE", oauthFile)
 
 	cmd, err := project.NewCreateCommand(f.owner, domain.ID(f.collectiveID), slug, slug, "create "+slug, time.Now().UTC())
 	if err != nil {

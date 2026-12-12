@@ -167,6 +167,7 @@ func TestResumeStartsFromLastCheckpoint(t *testing.T) {
 `
 	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes:     testProviderRoutes(),
 		Mode:               "required",
 		DockerBinary:       mockDocker,
 		Image:              "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
@@ -253,6 +254,7 @@ func TestCheckpointOfOldAttemptIsNotAResult(t *testing.T) {
 `
 	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes:     testProviderRoutes(),
 		Mode:               "required",
 		DockerBinary:       mockDocker,
 		Image:              "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
@@ -333,6 +335,7 @@ func TestDirtyCheckpointDiscardedWithoutOverwritingValidCheckpoint(t *testing.T)
 `
 	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes:     testProviderRoutes(),
 		Mode:               "required",
 		DockerBinary:       mockDocker,
 		Image:              "ghcr.io/sofiaflux/sandbox@sha256:" + digest,

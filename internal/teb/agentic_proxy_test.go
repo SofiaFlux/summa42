@@ -86,9 +86,10 @@ func startTestAgenticProxy(t *testing.T, upstreamURL string, sink ProxyUsageSink
 		UsageSink:   sink,
 		Routes: []ProxyRoute{
 			{
-				Prefix:   "/provider/anthropic",
-				Provider: "anthropic",
-				Upstream: parsed,
+				Prefix:       "/provider/anthropic",
+				Provider:     "anthropic",
+				NoCredential: true,
+				Upstream:     parsed,
 				AllowedPaths: map[string][]string{
 					"/v1/messages": {http.MethodPost},
 				},

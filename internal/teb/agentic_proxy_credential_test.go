@@ -1,6 +1,7 @@
 package teb
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -45,3 +46,31 @@ func TestProviderRouteWithoutTokenProviderRefused(t *testing.T) {
 		t.Fatalf("refusal error = %q, want it to name the missing credential/token provider", err)
 	}
 }
+
+// The NoCredential marker is an explicit opt-out; setting it together with a
+// TokenProvider is ambiguous and refused.
+func TestProviderRouteWithTokenProviderAndNoCredentialRefused(t *testing.T) {
+	upstream, _ := url.Parse("https://api.anthropic.com")
+	proxy, err := NewAgenticProxy(AgenticProxyConfig{
+		AttemptID:   "attempt-1",
+		SocketPath:  filepath.Join(t.TempDir(), "proxy.sock"),
+		CostControl: "PREPAID_QUOTA",
+		UsageSink:   &fakeProxyUsageSink{},
+		Routes: []ProxyRoute{{
+			Prefix:        "/provider/anthropic",
+			Provider:      "anthropic",
+			Upstream:      upstream,
+			TokenProvider: staticTestToken("t"),
+			NoCredential:  true,
+			AllowedPaths:  map[string][]string{"/v1/messages": {http.MethodPost}},
+		}},
+	})
+	if err == nil {
+		_ = proxy.Close()
+		t.Fatal("NewAgenticProxy accepted a route with both TokenProvider and NoCredential")
+	}
+}
+
+type staticTestToken string
+
+func (s staticTestToken) Token(context.Context) (string, error) { return string(s), nil }

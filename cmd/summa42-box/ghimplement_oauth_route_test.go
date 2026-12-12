@@ -168,3 +168,21 @@ func TestImplementRouteInjectsOAuth(t *testing.T) {
 		}
 	}
 }
+
+// F11: with agentic mode on and no OAuth credential file, the implement
+// config fails closed (config error) instead of building a route with no
+// credential.
+func TestAnthropicOAuthRouteRequiresCredentialFile(t *testing.T) {
+	t.Setenv(oauthCredFileEnv, "")
+	if _, err := anthropicOAuthRoute(); err == nil || !strings.Contains(err.Error(), oauthCredFileEnv) {
+		t.Fatalf("anthropicOAuthRoute with no env = %v, want refusal naming %s", err, oauthCredFileEnv)
+	}
+	loose := filepath.Join(t.TempDir(), "oauth.json")
+	if err := os.WriteFile(loose, []byte(`{"access_token":"x"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(oauthCredFileEnv, loose)
+	if _, err := anthropicOAuthRoute(); err == nil {
+		t.Fatal("anthropicOAuthRoute accepted a group/world-readable credential file")
+	}
+}

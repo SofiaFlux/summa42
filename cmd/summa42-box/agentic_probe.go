@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -134,11 +133,14 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 		SocketPath:  filepath.Join(proxyDir, "proxy.sock"),
 		CostControl: string(resources.CostPrepaidQuota),
 		UsageSink:   box.ProxyUsageSink(),
+		// The probe only needs /s42/probe; it never sends model traffic.
+		// F11: its provider route is an explicit NoCredential route that
+		// allows no path, so it cannot forward anything upstream.
 		Routes: []teb.ProxyRoute{{
 			Prefix:       "/provider/anthropic",
 			Provider:     "anthropic",
 			Upstream:     upstream,
-			AllowedPaths: map[string][]string{"/v1/messages": {http.MethodPost}},
+			NoCredential: true,
 		}},
 	})
 	if err != nil {

@@ -3,6 +3,8 @@ package ghtriage_test
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,13 +22,14 @@ func TestPaidProfileRefusedWithoutMoneyLedger(t *testing.T) {
 	f, cfg, caseID := readyImplementation(t)
 
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-		Mode:          "required",
-		DockerBinary:  "docker",
-		Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
-		CostControl:   "", // NOT PREPAID_QUOTA -> must fail closed!
-		AllowedPaths:  cfg.AllowedPaths,
-		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-		WatchInterval: 50 * time.Millisecond,
+		ProviderRoutes: testProviderRoutes(),
+		Mode:           "required",
+		DockerBinary:   "docker",
+		Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
+		CostControl:    "", // NOT PREPAID_QUOTA -> must fail closed!
+		AllowedPaths:   cfg.AllowedPaths,
+		Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		WatchInterval:  50 * time.Millisecond,
 	})
 	if _, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir()); err == nil || !strings.Contains(err.Error(), "PREPAID_QUOTA") {
 		t.Fatalf("expected refusal for non-PREPAID_QUOTA profile, got err=%v", err)
@@ -39,12 +42,13 @@ func TestAgenticImplementPreferredFallsBackOnDockerUnavailableAndRequiredFailsCl
 
 	// Mode="required" with Docker unavailable must fail closed cleanly with ErrProviderUnavailable.
 	reqImpl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-		Mode:         "required",
-		DockerBinary: missingDocker,
-		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
-		CostControl:  "PREPAID_QUOTA",
-		AllowedPaths: cfg.AllowedPaths,
-		Limits:       teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		ProviderRoutes: testProviderRoutes(),
+		Mode:           "required",
+		DockerBinary:   missingDocker,
+		Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
+		CostControl:    "PREPAID_QUOTA",
+		AllowedPaths:   cfg.AllowedPaths,
+		Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
 		ResolveWriteArgs: func(string, bool, bool) ([]string, error) {
 			return []string{"-p"}, nil
 		},
@@ -56,12 +60,13 @@ func TestAgenticImplementPreferredFallsBackOnDockerUnavailableAndRequiredFailsCl
 	// Mode="preferred" downgrades explicitly to JSON edits and records fallback evidence.
 	f2, cfg2, caseID2 := readyImplementation(t)
 	prefImpl := newImplementer(t, f2, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-		Mode:         "preferred",
-		DockerBinary: missingDocker,
-		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
-		CostControl:  "PREPAID_QUOTA",
-		AllowedPaths: cfg2.AllowedPaths,
-		Limits:       teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		ProviderRoutes: testProviderRoutes(),
+		Mode:           "preferred",
+		DockerBinary:   missingDocker,
+		Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("a", 64),
+		CostControl:    "PREPAID_QUOTA",
+		AllowedPaths:   cfg2.AllowedPaths,
+		Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
 		ResolveWriteArgs: func(string, bool, bool) ([]string, error) {
 			return []string{"-p"}, nil
 		},
@@ -178,16 +183,17 @@ esac
 
 	var invokedModelArgs []string
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-		Mode:          "required",
-		DockerBinary:  mockDocker,
-		Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-		Entrypoint:    "/usr/local/bin/s42-entrypoint",
-		CostControl:   "PREPAID_QUOTA",
-		Model:         "claude-sonnet-4-5",
-		AllowedPaths:  cfg.AllowedPaths,
-		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-		UsageSink:     &nopUsageSink{},
-		WatchInterval: 100 * time.Millisecond,
+		ProviderRoutes: testProviderRoutes(),
+		Mode:           "required",
+		DockerBinary:   mockDocker,
+		Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:     "/usr/local/bin/s42-entrypoint",
+		CostControl:    "PREPAID_QUOTA",
+		Model:          "claude-sonnet-4-5",
+		AllowedPaths:   cfg.AllowedPaths,
+		Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:      &nopUsageSink{},
+		WatchInterval:  100 * time.Millisecond,
 		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
 			if !inspectOK || !egressOK {
 				return nil, errors.New("not verified")
@@ -339,16 +345,17 @@ esac
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
 
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-		Mode:          "required",
-		DockerBinary:  mockDocker,
-		Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-		Entrypoint:    "/usr/local/bin/s42-entrypoint",
-		CostControl:   "PREPAID_QUOTA",
-		Model:         "claude-sonnet-4-5",
-		AllowedPaths:  cfg.AllowedPaths,
-		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-		UsageSink:     &nopUsageSink{},
-		WatchInterval: 100 * time.Millisecond,
+		ProviderRoutes: testProviderRoutes(),
+		Mode:           "required",
+		DockerBinary:   mockDocker,
+		Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:     "/usr/local/bin/s42-entrypoint",
+		CostControl:    "PREPAID_QUOTA",
+		Model:          "claude-sonnet-4-5",
+		AllowedPaths:   cfg.AllowedPaths,
+		Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:      &nopUsageSink{},
+		WatchInterval:  100 * time.Millisecond,
 		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
 			if !inspectOK || !egressOK {
 				return nil, errors.New("not verified")
@@ -492,12 +499,13 @@ func TestAgenticCandidateOutsidePlanScopeRefused(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
 
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-		Mode:         "required",
-		DockerBinary: mockDocker,
-		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-		Entrypoint:   "/usr/local/bin/s42-entrypoint",
-		CostControl:  "PREPAID_QUOTA",
-		Model:        "claude-sonnet-4-5",
+		ProviderRoutes: testProviderRoutes(),
+		Mode:           "required",
+		DockerBinary:   mockDocker,
+		Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:     "/usr/local/bin/s42-entrypoint",
+		CostControl:    "PREPAID_QUOTA",
+		Model:          "claude-sonnet-4-5",
 		// Manifest scope is WIDER than the plan contract: it allows other.go,
 		// which the plan (code.go, code_test.go) never named.
 		AllowedPaths:  append(append([]string(nil), cfg.AllowedPaths...), "other.go"),
@@ -531,12 +539,13 @@ func TestEmptyScopeRefuses(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-live-secret")
 
 	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-		Mode:         "required",
-		DockerBinary: mockDocker,
-		Image:        "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-		Entrypoint:   "/usr/local/bin/s42-entrypoint",
-		CostControl:  "PREPAID_QUOTA",
-		Model:        "claude-sonnet-4-5",
+		ProviderRoutes: testProviderRoutes(),
+		Mode:           "required",
+		DockerBinary:   mockDocker,
+		Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:     "/usr/local/bin/s42-entrypoint",
+		CostControl:    "PREPAID_QUOTA",
+		Model:          "claude-sonnet-4-5",
 		// Manifest scope is disjoint from the plan contract (code.go,
 		// code_test.go): the intersection is empty.
 		AllowedPaths:  []string{"other.go"},
@@ -590,16 +599,17 @@ func TestWriteArgsRefusedWithoutEgressAssessment(t *testing.T) {
 
 			resolveCalled := false
 			impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
-				Mode:          "required",
-				DockerBinary:  mockDocker,
-				Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
-				Entrypoint:    "/usr/local/bin/s42-entrypoint",
-				CostControl:   "PREPAID_QUOTA",
-				Model:         "claude-sonnet-4-5",
-				AllowedPaths:  cfg.AllowedPaths,
-				Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
-				UsageSink:     &nopUsageSink{},
-				WatchInterval: 100 * time.Millisecond,
+				ProviderRoutes: testProviderRoutes(),
+				Mode:           "required",
+				DockerBinary:   mockDocker,
+				Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+				Entrypoint:     "/usr/local/bin/s42-entrypoint",
+				CostControl:    "PREPAID_QUOTA",
+				Model:          "claude-sonnet-4-5",
+				AllowedPaths:   cfg.AllowedPaths,
+				Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+				UsageSink:      &nopUsageSink{},
+				WatchInterval:  100 * time.Millisecond,
 				ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
 					resolveCalled = true
 					return []string{"-p", "--model", model, "--dangerously-skip-permissions"}, nil
@@ -630,3 +640,26 @@ func TestWriteArgsRefusedWithoutEgressAssessment(t *testing.T) {
 		})
 	}
 }
+
+// testProviderRoutes is the credentialed anthropic route the implement tests
+// hand to AgenticConfig (F11: the implement path has no default route and
+// refuses one without a TokenProvider). The fake docker never sends model
+// traffic, so the static token is never used upstream.
+func testProviderRoutes() []teb.ProxyRoute {
+	upstream, _ := url.Parse("https://api.anthropic.com")
+	return []teb.ProxyRoute{{
+		Prefix:        "/provider/anthropic",
+		Provider:      "anthropic",
+		Upstream:      upstream,
+		TokenProvider: staticRouteToken("test-token"),
+		RequiredBetas: []string{"oauth-2025-04-20"},
+		AllowedPaths: map[string][]string{
+			"/v1/messages":              {http.MethodPost},
+			"/v1/messages/count_tokens": {http.MethodPost},
+		},
+	}}
+}
+
+type staticRouteToken string
+
+func (s staticRouteToken) Token(context.Context) (string, error) { return string(s), nil }
