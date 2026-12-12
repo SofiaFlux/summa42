@@ -270,6 +270,27 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Test first: `TestOCIAgentBuildsGoModuleAndCommits` behind `-tags=oci`. It uses the real audited image and a fake model through the proxy that writes one file and commits. The candidate bundle must be collected. Add the missing named tests: `TestNoCredentialReachableInside`, `TestOnlyAllowlistedHostsReachable`, `TestDockerArgsRefusesNonPlaceholderCredentialEnv`.
 - Done when: the tagged test runs in CI against a real daemon, and README.md:122 matches what is tested.
 
+**F51 `S+`: the planner and plan review check sub-tasks against the manifest scope.**
+- After: F02.
+- Findings: F02 OPUS DECISION (c) in `docs/superpowers/review/handover/F02.md`; C5.md:22, C6.md:33.
+- Problem: planning checks sub-tasks only against the plan contract (`planner.go:305`), never against the manifest. A sub-task inside the plan but outside the manifest passes planning and plan review, and fails deterministically only later, at the fan-out pre-check. That is fail-closed, but the cost is one planning model call, one review model call and one failed Attempt for a plan that was doomed at planning time.
+- Files: `internal/ghtriage/planner.go`, `internal/ghtriage/planreview.go`, `cmd/summa42-box/main.go` (planner wiring), `cmd/summa42-box/ghplan_review.go`.
+- Test first:
+  - `TestPlannerRejectsSubTaskOutsideManifestScope`: a plan naming a sub-task inside the plan contract but outside the manifest scope is rejected at planning, before any review call.
+  - `TestPlanReviewRejectsSubTaskOutsideManifestScope`: the same plan is rejected at plan review when the planner is bypassed.
+- Change: give `Planner` (and, if wanted, `PlanReviewer`) the verified manifest for the repository, and reject at planning any sub-task outside `OwnerScope(plan, manifest)`. The manifest present at implementation time still governs the write; the planner check is an early failure, not a replacement. This card is for whoever writes the decision on turning sub-tasks on in the planner prompt (spec §7 item 2): until the prompt asks for `sub_tasks`, the check is dormant but tested.
+- Done when: both tests pass, and a plan with an out-of-manifest sub-task fails before any model review call or Attempt starts.
+
+**F53 `OWNER`: the egress probe runs in CI against a real daemon and the sandbox image.**
+- After: F01.
+- Findings: PR #208 (F01) review, 2026-12-11. No C5.md line: found while reviewing F01.
+- Problem: `ProbeEgress` (`internal/teb/egress_probe.go:145`) was never run against a real Docker daemon with the real sandbox image. The probe script runs `python3 -c` in the image; the image has python3 and its entrypoint starts the bridge before the command, so Opus expects it to work — but that is an expectation, not evidence. F01's test is mock-only (fake docker).
+- Note: `.github/workflows/ci.yml` is a protected path. Prepare the change; the Owner merges.
+- Files: `.github/workflows/ci.yml` (`oci-acceptance` job).
+- Test first: the CI step itself is the test. Add a step to the `oci-acceptance` job that builds `summa42-box` and runs `summa42-box agentic-probe --image <audited sandbox image>` against the real daemon (`cmd/summa42-box/agentic_probe.go` runs the image audit and `ProbeEgress`, and fails closed when the probe is inconclusive or negative). The step must fail the job when direct egress is reachable or the probe cannot run.
+- Change: add the step, using the same pinned sandbox image reference F12's test uses (built or pulled the same way; record which in the PR).
+- Done when: the step runs in CI on a real daemon, and the job goes red when the probe reports direct egress reachable.
+
 ### Wave 3: proxy correctness (C4)
 
 **F18 `S`: SSE is streamed.**
@@ -356,6 +377,23 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
   - `TestGreenfieldScaffoldOnlyGrounding`
   - `TestGreenfieldPinnedSnapshotCheckedOnReplay`
 - Done when: the tests pass, and the spec's §3 matches the code.
+
+**F52 `S`: checkpoint collection uses the owner scope.**
+- After: F02.
+- Findings: F02 OPUS DECISION (e) in `docs/superpowers/review/handover/F02.md`.
+- Files: `internal/ghtriage/agentic_checkpoint.go:141-148` (`CollectBundleOptions`).
+- Test first: `TestCheckpointCollectionUsesOwnerScope`, where an edit to a manifest path that the plan does not name is discarded at checkpoint time.
+- Change: pass `OwnerScope(input.Plan, i.agentic).Paths` (no prefixes, `Greenfield: false`) to `CollectBundleOptions` in `agentic_checkpoint.go`, instead of the manifest scope alone.
+- Done when: the test passes, and a checkpoint bundle contains only plan-named paths. A checkpoint is stored only as evidence and replay still checks the record against `OwnerScope`, so this is defence in depth, not a live leak fix.
+
+**F54 `S`: fan-out children also receive the mounted plan.**
+- After: F10.
+- Findings: PR #210 (F10) review, 2026-12-11. No C5.md line: found while reviewing F10.
+- Problem: the same defect F10 fixed on the parent path exists for fan-out children. A child container gets its sub-task objective only through the `SUMMA42_SUBTASK_OBJECTIVE` environment variable (`internal/ghtriage/agentic_fanout.go:157`), and nothing in the repository reads that variable; the harness argv carries no prompt, so the child agent never sees the accepted plan. F10's plumbing (`sandboxBundleParams.planText`, `teb.PlanFile`, read-only mount at `/task/plan.md`, `SUMMA42_PLAN_PATH`) is already in place — the fan-out call site just does not use it.
+- Files: `internal/ghtriage/agentic_fanout.go`.
+- Test first: `TestChildPlanReachesHarness`, mirroring F10's `TestAcceptedPlanReachesHarness`: the fake docker fails a child container unless a read-only mount `dst=/task/plan.md` is present whose file contains the accepted plan text, the harness argv carries the prompt "Implement the plan in /task/plan.md", and the env carries `SUMMA42_PLAN_PATH=/task/plan.md`.
+- Change: pass the parent plan text as `planText` in the child's `sandboxBundleParams` (the same `input.Plan.Canonical()` the parent path uses). Mount only when there is plan text, as F10 does (`len(planText) > 0`); a child with no plan text keeps the current behaviour. Do not put the plan file inside the child workspace checkout.
+- Done when: the test passes, and a child sandbox receives the same mounted plan as the parent sandbox.
 
 ### Wave 5: Projects (C8)
 
@@ -598,6 +636,10 @@ Tier `S`.
 | F48 | S | done |
 | F49 | S | todo |
 | F50 | O→S+ | todo |
+| F51 | S+ | todo |
+| F52 | S | todo |
+| F53 | OWNER | todo |
+| F54 | S | todo |
 
 Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
 Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, and on reviewing the `S+` diffs.
