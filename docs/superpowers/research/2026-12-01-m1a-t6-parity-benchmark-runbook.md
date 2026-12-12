@@ -119,6 +119,7 @@ against the spec's directory.
       "prompt_file": "prompts/bugfix-1.md",
       "acceptance_argv": ["go", "test", "./..."],
       "acceptance_timeout_seconds": 900,
+      "summa42_checkout": "work/bugfix-1-summa42",
       "case_id": "case_<real-summa42-case-id>",
       "bare_result_file": "runs/bugfix-1/bare.json"
     }
@@ -129,6 +130,20 @@ against the spec's directory.
 `budget.wall_seconds` and `budget.max_requests` must equal the limits the
 Summa42 Project gives the same task. `bare_result_file` is produced by the
 runner below; it is not hand-written.
+
+`summa42_checkout` is the path to the checkout of the candidate commit
+produced by Summa42 for that task — the code whose acceptance run scores the
+Summa42 half, not the bare baseline workspace. Like the other relative paths
+in the spec, it resolves against the spec's directory, and it must point to a
+directory. When the case state is `CLOSED` or `READY_FOR_VERIFICATION`, the
+harvest (`scripts/parity_benchmark.py`, F09) runs the task's
+`acceptance_argv` in that checkout via `run_summa42_acceptance`, in the same
+pinned image as the bare half, and requires the same acceptance command to
+exit `0` for the case to count as completed. If the case is in one of those
+states and the spec has no `summa42_checkout`, the harvest refuses with a
+clear error instead of scoring the bare workspace or guessing a checkout.
+Set the field for every task whose case may reach `CLOSED` or
+`READY_FOR_VERIFICATION` before harvesting.
 
 ## 5. Run the bare baseline
 

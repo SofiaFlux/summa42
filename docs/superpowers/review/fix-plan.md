@@ -587,16 +587,16 @@ Tier `S`.
 | Card | Tier | Status |
 |---|---|---|
 | F00 | OWNER | done (2026-12-07) |
-| F01 | S+ | todo |
-| F02 | O→S+ | S6 decided (Opus): planner/review gap accepted, follow-ups recorded; diff approved, awaiting merge (#207) |
-| F03 | S | todo |
-| F04 | S | todo |
-| F05 | S+ | todo |
-| F06 | S+ | S6 approved (Opus), rejection of 2026-12-10 overruled; fix in review (#206) |
-| F07 | S | todo |
-| F08 | S | todo |
-| F09 | S | todo |
-| F10 | S | todo |
+| F01 | S+ | done (#208) |
+| F02 | O→S+ | done (#207) |
+| F03 | S | done (#202) |
+| F04 | S | done (#199) |
+| F05 | S+ | done (#204) |
+| F06 | S+ | done (#206) |
+| F07 | S | done (#203) |
+| F08 | S | done (#200) |
+| F09 | S | done (#209) |
+| F10 | S | done (#210) |
 | F11 | S | todo |
 | F12 | O→S+, OWNER | todo |
 | F13 | S | todo |
@@ -633,8 +633,8 @@ Tier `S`.
 | F45 | S | todo |
 | F46 | S | todo |
 | F47 | S | todo |
-| F48 | S | done |
-| F49 | S | todo |
+| F48 | S | done (#198) |
+| F49 | S | done (#201) |
 | F50 | O→S+ | todo |
 | F51 | S+ | todo |
 | F52 | S | todo |
