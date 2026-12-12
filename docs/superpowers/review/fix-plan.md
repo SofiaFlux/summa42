@@ -291,6 +291,17 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Change: add the step, using the same pinned sandbox image reference F12's test uses (built or pulled the same way; record which in the PR).
 - Done when: the step runs in CI on a real daemon, and the job goes red when the probe reports direct egress reachable.
 
+**F55 `S`: code review and publish also fail closed on agentic config errors.**
+- After: F13.
+- Findings: independent review of PR #213 (F13), 2026-12-12. No C5.md line: found while reviewing F13; same class as C5.md:24.
+- Problem: F13 makes `run-gh-implement` return agentic configuration errors, but `run-gh-code-review` (`cmd/summa42-box/ghcode_review.go:84`) and `run-gh-publish` (`cmd/summa42-box/ghpublish.go:94`) still ignore the error from `projectRepoAgenticConfig` (`err == nil && agCfg != nil`) and continue without an agentic config. Reviewer and publisher replay therefore run without the manifest scope. The failure direction is safe — the plan scope still applies, and publish `git_push` mode does not engage because `usePush` requires `p.agentic != nil` — but it is inconsistent with F13 and can silently drop a control the manifest asked for.
+- Files: `cmd/summa42-box/ghcode_review.go`, `cmd/summa42-box/ghpublish.go`.
+- Test first:
+  - `TestCodeReviewFailsClosedOnAgenticConfigError`: through the `run-gh-code-review` entry point, with the same corrupted-manifest setup as F13's `TestAgenticRequiredFailsClosedOnConfigError`, the command returns the agentic configuration error and reviewer replay does not run.
+  - `TestPublishFailsClosedOnAgenticConfigError`: through the `run-gh-publish` entry point, with the same setup, the command returns the agentic configuration error and publication does not run.
+- Change: return the `projectRepoAgenticConfig` error in both commands before `reviewer.Review` and `pub.Publish`. A legitimately absent agentic config (`nil, nil`) still continues without one, as today.
+- Done when: both tests pass, and an agentic configuration error ends both commands with an error before replay or publication.
+
 ### Wave 3: proxy correctness (C4)
 
 **F18 `S`: SSE is streamed.**
@@ -640,6 +651,7 @@ Tier `S`.
 | F52 | S | todo |
 | F53 | OWNER | todo |
 | F54 | S | todo |
+| F55 | S | todo |
 
 Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
 Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, and on reviewing the `S+` diffs.
