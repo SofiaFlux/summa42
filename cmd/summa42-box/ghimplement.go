@@ -126,13 +126,19 @@ func projectRepoAgenticConfig(ctx context.Context, box *summa42runtime.Box, home
 }
 
 func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string, mc climodel.Config) (*ghtriage.AgenticConfig, error) {
+	// F13 (C5.md:24): config errors fail closed. Returning nil, nil here
+	// would silently downgrade a Project whose manifest says
+	// agentic: required to the unsandboxed JSON stage, with no fallback
+	// evidence. A broken active manifest therefore stops the command,
+	// even before it is known whether that Project binds this repository:
+	// the binding itself comes from the manifest that failed to verify.
 	projects, err := project.New(box.Store, clock.System{}).List(ctx)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("list projects for agentic config: %w", err)
 	}
 	eng, _, err := project.LoadActivePolicyEngine(ctx, box.Store)
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("load active policy engine for agentic config: %w", err)
 	}
 	srcAbs, _ := filepath.Abs(sourceRepo)
 	for _, p := range projects {
@@ -141,7 +147,7 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 		}
 		_, m, _, err := project.New(box.Store, clock.System{}).VerifyActiveManifest(ctx, home, p.Slug, eng)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("verify active manifest for project %s: %w", p.Slug, err)
 		}
 		for _, r := range m.Repositories {
 			if abs, _ := filepath.Abs(r.LocalPath); abs == srcAbs && m.EffectiveAgenticMode() != project.AgenticOff {
