@@ -1,22 +1,137 @@
 name: CI
 
 on:
-  push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  test:
+  # Decides whether the PR only touches Markdown under docs/. Every heavy job
+  # below skips on a docs-only PR; protected-paths always runs (it comes from
+  # the base commit, so a PR cannot switch it off). An empty file list is not
+  # docs-only: an empty-commit retrigger must re-run the full suite.
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      docs_only: ${{ steps.check.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git diff --name-only "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" > /tmp/changed.txt
+            if python3 scripts/check_docs_only.py --files-from /tmp/changed.txt; then
+              echo "docs_only=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  go-test:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.1'
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
+      - run: go test ./... -count=1
+
+  go-race:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.1'
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
+      - run: go test -race ./... -count=1 -timeout 45m
+
+  acceptance:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.1'
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
+      - run: go test ./tests/acceptance -count=1 -v
+
+  python:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - run: python3 docs/superpowers/research/spikes/2026-09-14-sqlite-persistence-spike.py
+
+  vet-build:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.1'
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       - name: gofmt
         run: test -z "$(gofmt -l .)"
-      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
-      - run: go test ./tests/acceptance -count=1 -v
-      - run: go test ./... -count=1
+      - run: go vet ./...
+      - run: go build ./cmd/summa42 ./cmd/summa42-box
+
+  smoke:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.1'
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       - name: Smoke local bootstrap and control path
         shell: bash
         run: |
@@ -52,20 +167,79 @@ jobs:
           kill -TERM "$pid"
           wait "$pid"
           pid=""
-      - run: go test -race ./... -count=1 -timeout 45m
-      - run: go vet ./...
-      - run: go build ./cmd/summa42 ./cmd/summa42-box
-      - run: python3 docs/superpowers/research/spikes/2026-09-14-sqlite-persistence-spike.py
+
+  # Gate job: keeps the required-check name `test` while the suite runs in
+  # parallel jobs above. It fails when any needed job failed or was cancelled
+  # (including `changes` itself); skipped jobs (docs-only PR) still pass.
+  test:
+    needs: [changes, go-test, go-race, acceptance, python, vet-build, smoke]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail if any test job failed
+        shell: bash
+        run: |
+          if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "true" ]; then
+            echo "a test job failed or was cancelled: ${{ toJSON(needs.*.result) }}"
+            exit 1
+          fi
+          echo "all test jobs passed or were skipped (docs-only)"
 
   oci-acceptance:
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.1'
+      - name: Cache Go build cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-${{ runner.os }}-${{ hashFiles('**/go.sum') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-
       - run: docker version
       - run: go test -tags=oci ./internal/teb ./internal/ghtriage ./tests/acceptance -run 'TestOCIBypass|TestOCIEnforcedProxyTopology|TestReviewedFailureSemantics/[Cc]apability|TestFreezeKillsSandbox|TestContainmentOrBudgetExhaustionKillsSandbox|TestBoxCrashLeavesNoRunningSandbox|TestAgentCanBuildAndRunTestsInside|TestPaidProfileRefusedWithoutMoneyLedger' -count=1 -v
+      - name: ProbeEgress against the real sandbox image (F53)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Build the sandbox image from the PR tree (not pulled): the probe
+          # must test the image this PR ships. F12's test does not exist yet,
+          # so there is no F12 image reference to reuse.
+          docker build -f deploy/sandbox/Dockerfile -t summa42-sandbox:ci .
+          digest="$(docker image inspect --format '{{.Id}}' summa42-sandbox:ci)"
+          # The probe opens the Owner Box, which needs an initialized home.
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          export SUMMA42_HOME="$tmp/home"
+          go build -o "$tmp/summa42" ./cmd/summa42
+          go build -o "$tmp/summa42-box" ./cmd/summa42-box
+          "$tmp/summa42" init
+          # agentic-probe reports the assessment in JSON and exits 0 even on a
+          # negative probe, so assert on the JSON: the job must go red when
+          # direct egress is reachable or the probe cannot run.
+          "$tmp/summa42-box" agentic-probe --image "$digest" > "$tmp/probe.json"
+          python3 - "$tmp/probe.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              report = json.load(fh)
+          checks = {
+              "image_audit_passed": report.get("image_audit_passed") is True,
+              "inspect_verified": report.get("inspect_verified") is True,
+              "egress_verified": report.get("egress_verified") is True,
+              "exit_code": report.get("exit_code") == 0,
+              "enforcement_problem": report.get("enforcement_problem") in ("", None),
+          }
+          bad = [k for k, ok in checks.items() if not ok]
+          if bad:
+              print(f"egress probe FAILED: {bad}: {json.dumps(report, indent=2)}", file=sys.stderr)
+              sys.exit(1)
+          print("egress probe verified: " + json.dumps(checks))
+          PY
 
   # Rule R5 of the development plan: a pull request that changes a protected
   # path needs the Owner. The script and its list of paths come from the base
