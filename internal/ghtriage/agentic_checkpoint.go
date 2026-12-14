@@ -110,6 +110,7 @@ func (i *Implementer) capturePeriodicCheckpoint(
 	cfg repoworkspace.Config,
 	sourceRepo, destination, root, sourceState string,
 	state *checkpointCaptureState,
+	checkAlive func(ctx context.Context) error,
 ) error {
 	state.mu.Lock()
 	defer state.mu.Unlock()
@@ -122,12 +123,13 @@ func (i *Implementer) capturePeriodicCheckpoint(
 	defer os.RemoveAll(exportDir)
 
 	expRes, err := prov.ExportWorkspaceBundle(ctx, teb.BundleExportRequest{
-		AttemptID: attempt.ID,
-		Sequence:  seq,
-		Image:     i.agentic.Image,
-		Workspace: destination,
-		ExportDir: exportDir,
-		BaseSHA:   cfg.Commit,
+		AttemptID:  attempt.ID,
+		Sequence:   seq,
+		Image:      i.agentic.Image,
+		Workspace:  destination,
+		ExportDir:  exportDir,
+		BaseSHA:    cfg.Commit,
+		CheckAlive: checkAlive,
 	})
 	if err != nil || !expRes.Created {
 		return err

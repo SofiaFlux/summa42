@@ -358,7 +358,18 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	if entrypoint == "" {
 		entrypoint = "/usr/local/bin/s42-entrypoint"
 	}
-	if _, err := prov.AuditImage(runCtx, i.agentic.Image, destination, entrypoint); err != nil {
+	// One lease check for the audit, the agent container, checkpoint
+	// exports and the final export: a freeze kills whichever helper
+	// container is running, not just the agent container (F14).
+	checkAlive := func(wCtx context.Context) error {
+		return i.exec.RenewLease(wCtx, p.attempt.ID, p.lease)
+	}
+	if _, err := prov.AuditImage(runCtx, teb.ImageAuditRequest{
+		AttemptID:          p.attempt.ID,
+		Image:              i.agentic.Image,
+		ExpectedEntrypoint: entrypoint,
+		CheckAlive:         checkAlive,
+	}); err != nil {
 		return "", repoworkspace.CollectBundleResult{}, err
 	}
 
@@ -443,9 +454,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	watchCfg := teb.WatchConfig{
 		Registry:     i.agentic.WatchRegistry,
 		PollInterval: i.agentic.WatchInterval,
-		CheckAlive: func(wCtx context.Context) error {
-			return i.exec.RenewLease(wCtx, p.attempt.ID, p.lease)
-		},
+		CheckAlive:   checkAlive,
 	}
 	if p.enableCheckpoints {
 		cpInterval := i.agentic.CheckpointInterval
@@ -454,7 +463,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		}
 		watchCfg.CheckpointInterval = cpInterval
 		watchCfg.OnCheckpoint = func(cpCtx context.Context) error {
-			return i.capturePeriodicCheckpoint(cpCtx, prov, p.c, p.attempt, p.cfg, p.sourceRepo, destination, p.root, p.sourceState, cpState)
+			return i.capturePeriodicCheckpoint(cpCtx, prov, p.c, p.attempt, p.cfg, p.sourceRepo, destination, p.root, p.sourceState, cpState, checkAlive)
 		}
 	}
 
@@ -513,12 +522,13 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	}
 	defer os.RemoveAll(exportDir)
 	expRes, err := prov.ExportWorkspaceBundle(runCtx, teb.BundleExportRequest{
-		AttemptID: p.attempt.ID,
-		Sequence:  int(cpState.seq.Add(1)),
-		Image:     i.agentic.Image,
-		Workspace: destination,
-		ExportDir: exportDir,
-		BaseSHA:   p.cfg.Commit,
+		AttemptID:  p.attempt.ID,
+		Sequence:   int(cpState.seq.Add(1)),
+		Image:      i.agentic.Image,
+		Workspace:  destination,
+		ExportDir:  exportDir,
+		BaseSHA:    p.cfg.Commit,
+		CheckAlive: checkAlive,
 	})
 	if err != nil {
 		return "", repoworkspace.CollectBundleResult{}, err

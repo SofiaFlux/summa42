@@ -156,7 +156,15 @@ func executeAgenticProbe(ctx context.Context, args []string, out io.Writer) erro
 	if !prov.Available(ctx) {
 		return teb.ErrProviderUnavailable
 	}
-	auditReport, err := prov.AuditImage(ctx, image, ws, strings.TrimSpace(*entrypoint))
+	// The probe has no Attempt lease (attID is an invented probe ID), so
+	// CheckAlive stays nil; the watcher still kills the scan container
+	// when ctx is cancelled (F14).
+	auditReport, err := prov.AuditImage(ctx, teb.ImageAuditRequest{
+		AttemptID:          attID,
+		Image:              image,
+		ExpectedEntrypoint: strings.TrimSpace(*entrypoint),
+		CheckAlive:         nil,
+	})
 	if err != nil {
 		return err
 	}
