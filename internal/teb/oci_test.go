@@ -470,3 +470,22 @@ func TestProxyBindsGatewayOnly(t *testing.T) {
 		t.Fatalf("default proxy must bind loopback only, got %q (%v)", endpoint.Address, err)
 	}
 }
+
+// F16 (C5.md:29): a negative fsize/nofile limit must fail closed. Silently
+// omitting the --ulimit flag would run the sandbox with no bound at all.
+func TestDockerArgsRejectsNegativeUlimits(t *testing.T) {
+	for _, limits := range []teb.ResourceLimits{
+		{PIDs: 64, MemoryBytes: 64 << 20, CPUs: 0.5, FileSizeBytes: -1},
+		{PIDs: 64, MemoryBytes: 64 << 20, CPUs: 0.5, NoFile: -1},
+	} {
+		_, err := teb.DockerArgs(teb.OCIRequest{
+			Image:     "local/probe:test",
+			Workspace: t.TempDir(),
+			Profile:   teb.EnforcedOfflineProfile(),
+			Limits:    limits,
+		})
+		if err == nil {
+			t.Fatalf("DockerArgs with limits %+v succeeded; want refusal of a negative ulimit", limits)
+		}
+	}
+}
