@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 
@@ -41,20 +42,34 @@ for base in /root /home/* /tmp; do
 done || true
 echo "OK"`
 
+// ImageAuditRequest configures AuditImage. It mirrors BundleExportRequest so
+// fields can be added without touching callers (F14).
+type ImageAuditRequest struct {
+	// AttemptID is optional and used only for container labels, so an audit
+	// container orphaned by a Box crash is reaped at the next start.
+	AttemptID          domain.ID
+	Image              string
+	ExpectedEntrypoint string
+	// CheckAlive, when set, is polled by the freeze watcher while the scan
+	// container runs; a failure kills the container at once (F14). Callers
+	// running under an Attempt pass the Attempt's lease check here. A nil
+	// CheckAlive bounds the scan by ctx only (killed when ctx is cancelled).
+	CheckAlive func(ctx context.Context) error
+}
+
 // AuditImage inspects image config (no VOLUMEs, expected entrypoint) and runs a
 // hardened read-only offline scan container checking setuid, container/ssh/sudo CLIs,
-// and pre-baked model authentication directories.
-func (p *DockerProvider) AuditImage(ctx context.Context, image, scanWorkspace, expectedEntrypoint string) (ImageAuditReport, error) {
+// and pre-baked model authentication directories. The scan mounts an empty
+// temporary directory as /workspace, never the Attempt workspace, and fails
+// closed unless the scan output ends with the OK sentinel (F14).
+func (p *DockerProvider) AuditImage(ctx context.Context, req ImageAuditRequest) (ImageAuditReport, error) {
 	if p == nil || p.backend == nil || p.backend.binary == "" {
 		return ImageAuditReport{}, ErrProviderUnavailable
 	}
-	image = strings.TrimSpace(image)
-	expectedEntrypoint = strings.TrimSpace(expectedEntrypoint)
+	image := strings.TrimSpace(req.Image)
+	expectedEntrypoint := strings.TrimSpace(req.ExpectedEntrypoint)
 	if image == "" {
 		return ImageAuditReport{}, errors.New("image reference is required for audit")
-	}
-	if strings.TrimSpace(scanWorkspace) == "" {
-		return ImageAuditReport{}, errors.New("workspace directory is required for image audit")
 	}
 
 	inspectCmd := exec.CommandContext(ctx, p.backend.binary, "image", "inspect", image)
@@ -84,9 +99,22 @@ func (p *DockerProvider) AuditImage(ctx context.Context, image, scanWorkspace, e
 			fmt.Errorf("%w: image Entrypoint=%v, want %q", ErrBypassDetected, entry.Config.Entrypoint, expectedEntrypoint)
 	}
 
-	scanRes, scanErr := p.backend.Run(ctx, OCIRequest{
+	scanDir, err := os.MkdirTemp("", "s42-image-audit-")
+	if err != nil {
+		return ImageAuditReport{Image: image, Digest: entry.ID, Entrypoint: gotEntrypoint},
+			fmt.Errorf("create image audit scan directory: %w", err)
+	}
+	defer os.RemoveAll(scanDir)
+
+	// Registry stays nil: WatcherRegistry is a plain set, not a counter, so
+	// a nested registration of the same Attempt would unregister the main
+	// run on return. The audit also runs outside the main run, so
+	// registering it would protect nothing today (F14).
+	scanRes, scanErr := p.WatchAndRun(ctx, ExecutionRequest{
+		AttemptID:  req.AttemptID,
+		Role:       "audit",
 		Image:      image,
-		Workspace:  scanWorkspace,
+		Workspace:  scanDir,
 		Entrypoint: "/bin/sh",
 		Command:    []string{"-c", imageAuditScanScript},
 		Profile:    EnforcedOfflineProfile(),
@@ -95,17 +123,29 @@ func (p *DockerProvider) AuditImage(ctx context.Context, image, scanWorkspace, e
 			MemoryBytes: 256 << 20,
 			CPUs:        0.5,
 		},
-	})
+	}, WatchConfig{CheckAlive: req.CheckAlive})
 	if scanErr != nil {
 		return ImageAuditReport{Image: image, Digest: entry.ID, Entrypoint: gotEntrypoint}, scanErr
 	}
 
 	var findings []string
+	sawOK := false
 	for _, line := range strings.Split(scanRes.Stdout, "\n") {
 		line = strings.TrimSpace(line)
+		if line == "OK" {
+			sawOK = true
+		}
 		if strings.HasPrefix(line, "SETUID:") || strings.HasPrefix(line, "CLI:") || strings.HasPrefix(line, "AUTH:") {
 			findings = append(findings, line)
 		}
+	}
+	if len(findings) == 0 && !sawOK {
+		return ImageAuditReport{
+			Image:      image,
+			Digest:     entry.ID,
+			Entrypoint: gotEntrypoint,
+			Passed:     false,
+		}, fmt.Errorf("%w: image audit scan of %s produced no OK sentinel", ErrBypassDetected, image)
 	}
 	if len(findings) > 0 {
 		return ImageAuditReport{

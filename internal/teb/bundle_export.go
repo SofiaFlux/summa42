@@ -23,6 +23,11 @@ type BundleExportRequest struct {
 	BaseSHA     string
 	MemoryBytes int64
 	CPUs        float64
+	// CheckAlive, when set, is polled by the freeze watcher while the export
+	// container runs; a failure kills the container at once (F14). Callers
+	// running under an Attempt pass the Attempt's lease check here. A nil
+	// CheckAlive bounds the export by ctx only (killed when ctx is cancelled).
+	CheckAlive func(ctx context.Context) error
 }
 
 // BundleExportResult describes whether the container wrote /out/candidate.bundle.
@@ -77,7 +82,10 @@ func (p *DockerProvider) ExportWorkspaceBundle(ctx context.Context, req BundleEx
 		name = fmt.Sprintf("s42-export-%s-%d", req.AttemptID, req.Sequence)
 	}
 
-	ociRes, err := p.backend.Run(ctx, OCIRequest{
+	// Registry stays nil: WatcherRegistry is a plain set, not a counter, so
+	// a checkpoint export nested inside the main run would unregister the
+	// main run's Attempt on return (F14).
+	ociRes, err := p.WatchAndRun(ctx, ExecutionRequest{
 		AttemptID:         req.AttemptID,
 		ContainerName:     name,
 		CIDFile:           req.CIDFile,
@@ -100,7 +108,7 @@ func (p *DockerProvider) ExportWorkspaceBundle(ctx context.Context, req BundleEx
 			"GIT_CONFIG_GLOBAL":      "/dev/null",
 			"GIT_NO_REPLACE_OBJECTS": "1",
 		},
-	})
+	}, WatchConfig{CheckAlive: req.CheckAlive})
 	if err != nil {
 		return BundleExportResult{InspectVerified: ociRes.InspectVerified, Stdout: ociRes.Stdout}, err
 	}

@@ -32,7 +32,12 @@ type ExecutionRequest struct {
 	Role          string
 	Image         string
 	Workspace     string
-	ProxyDir      string
+	// WorkspaceReadOnly and ExportDir are set only by the bundle-export
+	// container (F14): the workspace is mounted read-only and ExportDir is
+	// mounted at /out. Agent containers never set them.
+	WorkspaceReadOnly bool
+	ExportDir         string
+	ProxyDir          string
 	// PlanFile, when set, is the Box-owned file holding the accepted plan
 	// (JSON from Plan.Canonical()). It is mounted read-only at
 	// PlanMountPath in the agent container. It is never mounted in the
