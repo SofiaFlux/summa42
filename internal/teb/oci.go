@@ -29,6 +29,12 @@ const (
 
 	streamRingBufferBytes = 256 * 1024
 	defaultShmBytes       = 64 << 20
+
+	// DefaultNoFileLimit is the --ulimit nofile cap for agentic sandboxes
+	// (F16, C5.md:29). The manifest has no nofile field, so cmd/ applies
+	// this fixed bound: generous enough for compiler/git file churn,
+	// finite so an agent cannot exhaust host file descriptors.
+	DefaultNoFileLimit = 4096
 )
 
 type ResourceLimits struct {
@@ -122,6 +128,11 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 	}
 	if request.Limits.PIDs <= 0 || request.Limits.MemoryBytes <= 0 || request.Limits.CPUs <= 0 {
 		return nil, errors.New("positive PID, memory, and CPU limits are required")
+	}
+	if request.Limits.FileSizeBytes < 0 || request.Limits.NoFile < 0 {
+		// Fail closed (F16): a negative ulimit must not silently drop
+		// the --ulimit flag and run the sandbox unbounded.
+		return nil, errors.New("fsize and nofile ulimits must not be negative")
 	}
 	if request.ExportDir != "" {
 		if !request.WorkspaceReadOnly {

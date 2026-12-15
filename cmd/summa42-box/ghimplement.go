@@ -218,6 +218,14 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 						MemoryBytes: lim.MemoryBytes,
 						CPUs:        lim.CPUs,
 						TmpfsBytes:  lim.TmpfsBytes,
+						// F16 (C5.md:29): enforce the manifest's
+						// workspace_quota_bytes as --ulimit fsize and
+						// cap open files with --ulimit nofile. fsize
+						// bounds any single file, not the aggregate
+						// workspace; a real quota-backed volume is
+						// left to F12.
+						FileSizeBytes: lim.WorkspaceQuotaBytes,
+						NoFile:        teb.DefaultNoFileLimit,
 					},
 					WallTime:             lim.WallDuration,
 					CheckpointInterval:   2 * time.Minute,
