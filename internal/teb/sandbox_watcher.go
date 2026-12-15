@@ -87,6 +87,12 @@ type WatchConfig struct {
 	CheckAlive         func(ctx context.Context) error
 	CheckpointInterval time.Duration
 	OnCheckpoint       func(ctx context.Context) error
+	// OnCheckpointError, when set, receives checkpoint failures (F15) so
+	// the caller can record evidence / emit a hygiene signal. A checkpoint
+	// error never kills the sandbox: the dirty snapshot is discarded and
+	// the run continues from the last valid checkpoint. When nil, the
+	// error is logged to stderr instead of being dropped silently.
+	OnCheckpointError func(ctx context.Context, err error)
 }
 
 // WatchAndRun creates, verifies via inspect, starts, and actively supervises one
@@ -198,6 +204,7 @@ func (p *DockerProvider) WatchAndRun(ctx context.Context, req ExecutionRequest, 
 
 	doneCh := make(chan struct{})
 	var wg sync.WaitGroup
+	var checkpointWG sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -214,9 +221,25 @@ func (p *DockerProvider) WatchAndRun(ctx context.Context, req ExecutionRequest, 
 			defer cpTicker.Stop()
 			cpChan = cpTicker.C
 		}
+		// The checkpoint runs in its own goroutine (F15): a slow export
+		// must never block the kill poll. checkpointCancel cancels the
+		// in-flight checkpoint when the watcher kills the sandbox, so no
+		// post-kill export continues on freeze/containment/lease loss.
+		var checkpointRunning atomic.Bool
+		var checkpointCancelMu sync.Mutex
+		var checkpointCancel context.CancelFunc
+		cancelCheckpoint := func() {
+			checkpointCancelMu.Lock()
+			cancel := checkpointCancel
+			checkpointCancelMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+		}
 		triggerKill := func(cause error) {
 			killedByWatch.Store(true)
 			setWatchErr(cause)
+			cancelCheckpoint()
 			killContainer(p.backend.binary, cid)
 			cancelRun()
 		}
@@ -239,13 +262,32 @@ func (p *DockerProvider) WatchAndRun(ctx context.Context, req ExecutionRequest, 
 					}
 				}
 			case <-cpChan:
-				if watchCfg.OnCheckpoint != nil && !killedByWatch.Load() && ctx.Err() == nil {
+				if watchCfg.OnCheckpoint != nil && !killedByWatch.Load() && ctx.Err() == nil &&
+					checkpointRunning.CompareAndSwap(false, true) {
 					cpTimeout := max(watchCfg.CheckpointInterval, 30*time.Second)
 					cpCtx, cancelCP := context.WithTimeout(ctx, cpTimeout)
-					// Checkpoint inspection/hygiene errors discard only the dirty snapshot
-					// and keep the sandbox alive on its last valid checkpoint.
-					_ = watchCfg.OnCheckpoint(cpCtx)
-					cancelCP()
+					checkpointCancelMu.Lock()
+					checkpointCancel = cancelCP
+					checkpointCancelMu.Unlock()
+					checkpointWG.Add(1)
+					go func() {
+						defer checkpointWG.Done()
+						defer checkpointRunning.Store(false)
+						defer cancelCP()
+						// Checkpoint inspection/hygiene errors discard only
+						// the dirty snapshot and keep the sandbox alive on
+						// its last valid checkpoint, but they are signalled
+						// (F15), never dropped silently. An error caused by
+						// the kill cancelling the checkpoint is not a
+						// checkpoint failure and is not reported.
+						if err := watchCfg.OnCheckpoint(cpCtx); err != nil && !killedByWatch.Load() {
+							if watchCfg.OnCheckpointError != nil {
+								watchCfg.OnCheckpointError(ctx, err)
+							} else {
+								fmt.Fprintf(os.Stderr, "sandbox checkpoint failed (discarded): %v\n", err)
+							}
+						}
+					}()
 				}
 			}
 		}
@@ -254,6 +296,12 @@ func (p *DockerProvider) WatchAndRun(ctx context.Context, req ExecutionRequest, 
 	waitErr := startCmd.Wait()
 	close(doneCh)
 	wg.Wait()
+	// Join an in-flight checkpoint before returning (F15): on a kill its
+	// context is already cancelled, so this only waits for it to unwind;
+	// on normal exit it lets the checkpoint finish persisting instead of
+	// racing the caller's teardown. The container kill itself is not
+	// delayed by this join.
+	checkpointWG.Wait()
 
 	killed := killedByWatch.Load()
 	watchErrMu.Lock()
