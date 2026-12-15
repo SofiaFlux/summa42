@@ -582,3 +582,177 @@ func TestBundleExportScriptSetsUmaskAndRemovesStaleBundle(t *testing.T) {
 		t.Fatalf("export script must umask, then rm -f the stale bundle, then create:\n%s", bundleExportScript)
 	}
 }
+
+// TestMountValidationShallowAfterHandoffDeepBefore is the B1 regression
+// test. After the ownership handoff the workspace is 0700 and the export
+// dir 0711, both owned by UID 65532, so a non-root Box cannot list
+// either mount; a host-side deep walk in DockerCreateArgs therefore
+// failed deterministically on a real daemon (mock tests ran as root
+// and missed it), and it also rejected symlinks/sockets the agent
+// legitimately created inside its own workspace. Post-handoff roles
+// (agent, probe, export, cleanup) and the export dir at ownership time
+// must validate shallowly — the mountpoint itself only, never listing
+// its contents. The planted symlink/socket below prove no listing
+// happens even when the test runs as root (root could list a 0700
+// foreign-owned tree, but a deep walk would still reject the symlink).
+// Deep validation must survive where the Box owns the tree and it has
+// security sense: the workspace before handoff (ownership role), the
+// proxy dir, the plan file, and any role-less/unknown request.
+func TestMountValidationShallowAfterHandoffDeepBefore(t *testing.T) {
+	// Post-handoff tree: real F12 modes, agent-planted symlink and
+	// socket names inside both mounts, plus an unreadable subdir.
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "workspace")
+	out := filepath.Join(parent, "out")
+	proxyDir := filepath.Join(parent, "proxy")
+	for _, dir := range []string{ws, out, proxyDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	outside := filepath.Join(parent, "outside-secret")
+	if err := os.WriteFile(outside, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, "agent-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "docker.sock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(out, "candidate.bundle")); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := filepath.Join(ws, "unreadable")
+	if err := os.MkdirAll(unreadable, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadable, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadable, 0o755) })
+	if err := os.Chmod(parent, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(out, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(proxyDir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+
+	base := OCIRequest{
+		AttemptID: domain.ID("attempt_b1"),
+		Image:     helperImage,
+		Workspace: ws,
+		Limits:    workspaceHelperLimits(),
+	}
+
+	// Post-handoff roles build args without listing either mount.
+	agent := base
+	agent.Role = "agent"
+	agent.ProxyDir = proxyDir
+	agent.Profile = EnforcedProxyProfile()
+	probe := agent
+	probe.Role = "probe"
+	export := base
+	export.Role = "export"
+	export.ExportDir = out
+	export.WorkspaceReadOnly = true
+	export.Profile = EnforcedOfflineProfile()
+	cleanup := base
+	cleanup.Role = "cleanup"
+	cleanup.ExportDir = out
+	cleanup.Profile = workspaceHelperProfile("cleanup")
+	cleanup.ContainerUser = sandboxContainerUser
+	for name, req := range map[string]OCIRequest{
+		"agent": agent, "probe": probe, "export": export, "cleanup": cleanup,
+	} {
+		if _, err := DockerCreateArgs(req); err != nil {
+			t.Fatalf("%s DockerCreateArgs after handoff (0700/0711, agent symlink+socket inside) failed: %v", name, err)
+		}
+	}
+
+	// Ownership: the export dir is validated shallowly (0711, empty by
+	// construction, chown -P never follows), so a planted symlink in
+	// /out alone must not block the handover. The workspace is still
+	// Box-owned before handoff and stays deep (see below), so use a
+	// clean workspace here.
+	cleanWS := filepath.Join(parent, "clean-workspace")
+	if err := os.MkdirAll(cleanWS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ownership := base
+	ownership.Role = "ownership"
+	ownership.Workspace = cleanWS
+	ownership.ExportDir = out
+	ownership.Profile = workspaceHelperProfile("ownership")
+	ownership.ContainerUser = ownershipContainerUser
+	ownership.CapAdd = append([]string(nil), ownershipCapAdd...)
+	if _, err := DockerCreateArgs(ownership); err != nil {
+		t.Fatalf("ownership DockerCreateArgs with symlink only in 0711 export dir failed: %v", err)
+	}
+
+	// Deep validation survives pre-handoff: ownership over the planted
+	// workspace, and a role-less request over it, must both refuse.
+	ownership.Workspace = ws
+	if _, err := DockerCreateArgs(ownership); err == nil {
+		t.Fatal("ownership over workspace containing symlink/docker.sock must be refused (deep pre-handoff walk)")
+	}
+	roleless := base
+	roleless.Profile = EnforcedOfflineProfile()
+	if _, err := DockerCreateArgs(roleless); err == nil {
+		t.Fatal("role-less request over workspace containing symlink/docker.sock must be refused (deep default)")
+	}
+
+	// Shallow still refuses a mountpoint that is itself a symlink, for
+	// both mounts, and a missing mountpoint.
+	wsLink := filepath.Join(parent, "ws-link")
+	if err := os.Symlink(ws, wsLink); err != nil {
+		t.Fatal(err)
+	}
+	badAgent := agent
+	badAgent.Workspace = wsLink
+	if _, err := DockerCreateArgs(badAgent); err == nil {
+		t.Fatal("agent workspace mountpoint symlink must be refused (shallow check)")
+	}
+	outLink := filepath.Join(parent, "out-link")
+	if err := os.Symlink(out, outLink); err != nil {
+		t.Fatal(err)
+	}
+	badCleanup := cleanup
+	badCleanup.ExportDir = outLink
+	if _, err := DockerCreateArgs(badCleanup); err == nil {
+		t.Fatal("cleanup export mountpoint symlink must be refused (shallow check)")
+	}
+	badAgent.Workspace = filepath.Join(parent, "missing")
+	if _, err := DockerCreateArgs(badAgent); err == nil {
+		t.Fatal("missing agent workspace mountpoint must be refused (shallow check)")
+	}
+
+	// The proxy dir stays deep even for the agent role: an extra
+	// symlink/socket next to proxy.sock is refused.
+	if err := os.Symlink(outside, filepath.Join(proxyDir, "extra-link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DockerCreateArgs(agent); err == nil {
+		t.Fatal("agent proxy dir containing an extra symlink must be refused (deep proxy walk)")
+	}
+	if err := os.Remove(filepath.Join(proxyDir, "extra-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	// The plan file stays strict: a symlinked plan file is refused.
+	planLink := filepath.Join(parent, "plan-link.md")
+	if err := os.Symlink(outside, planLink); err != nil {
+		t.Fatal(err)
+	}
+	badPlan := agent
+	badPlan.PlanFile = planLink
+	if _, err := DockerCreateArgs(badPlan); err == nil {
+		t.Fatal("symlinked plan file must be refused")
+	}
+}

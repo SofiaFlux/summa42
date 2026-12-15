@@ -315,24 +315,14 @@ func runF12Sandbox(t *testing.T, bashCommand string, allowedPaths []string) f12R
 			Transport: f12LoopbackTransport(upstreamURL),
 		}},
 		// Use the production claude profile's gated write args so the
-		// test exercises the exact argv production resolves. The
-		// profile's WriteArgs carry no binary (they start at "-p"),
-		// while s42-entrypoint execs argv[0]; prepend the harness
-		// binary when absent so the real container can start. If the
-		// production path learns to prepend it, this stays correct.
+		// test exercises the exact argv production resolves, harness
+		// binary included (AgenticWriteArgs prepends it; F12).
 		ResolveWriteArgs: func(model string, inspectVerified, egressVerified bool) ([]string, error) {
 			prof, err := climodel.FindProfile("claude", "")
 			if err != nil {
 				return nil, err
 			}
-			argv, err := prof.AgenticWriteArgs(model, inspectVerified, egressVerified)
-			if err != nil {
-				return nil, err
-			}
-			if len(argv) == 0 || argv[0] != "claude" {
-				argv = append([]string{"claude"}, argv...)
-			}
-			return argv, nil
+			return prof.AgenticWriteArgs(model, inspectVerified, egressVerified)
 		},
 	})
 

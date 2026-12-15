@@ -404,6 +404,21 @@ func (i *Implementer) recordAgenticEvidence(ctx context.Context, kind string, at
 	return err
 }
 
+// recordDaemonModeEvidence records the daemon mode as evidence only
+// (F12, Opus decision): it never gates the Attempt, so a failure to
+// write the record is deliberately not returned — gating on the
+// evidence write would gate on the daemon mode by the back door. The
+// ownership scheme is identical in every mode, so nothing downstream
+// depends on this record existing.
+func (i *Implementer) recordDaemonModeEvidence(ctx context.Context, attemptID domain.ID, mode string) {
+	_ = i.recordAgenticEvidence(ctx, KindAgenticDaemonMode, attemptID, map[string]any{
+		"schema":     KindAgenticDaemonMode,
+		"attempt_id": attemptID,
+		"mode":       mode,
+		"created_at": time.Now().UTC(),
+	})
+}
+
 func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sandboxBundleParams, prov *teb.DockerProvider) (boxRepo string, collected repoworkspace.CollectBundleResult, err error) {
 	// F12: the workspace and the export dir live inside a per-Attempt
 	// parent (0711, random-hex suffix) under p.root. The Box creates
@@ -543,18 +558,11 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	}
 	handedOff = true
 
-	// F12 daemon mode is evidence only, never a gate: record what the
-	// daemon reports (rootless/rootful/unknown) and proceed identically
-	// either way. Failing to record it fails closed before the agent
-	// run — the Attempt does not proceed unrecorded.
-	if err := i.recordAgenticEvidence(runCtx, KindAgenticDaemonMode, p.attempt.ID, map[string]any{
-		"schema":     KindAgenticDaemonMode,
-		"attempt_id": p.attempt.ID,
-		"mode":       prov.DaemonModeEvidence(runCtx),
-		"created_at": time.Now().UTC(),
-	}); err != nil {
-		return "", repoworkspace.CollectBundleResult{}, fmt.Errorf("record daemon mode evidence: %w", err)
-	}
+	// F12 daemon mode is evidence only, never a gate (Opus decision):
+	// record what the daemon reports (rootless/rootful/unknown) and
+	// proceed identically either way — including when recording the
+	// evidence itself fails, which must not end the Attempt either.
+	i.recordDaemonModeEvidence(runCtx, p.attempt.ID, prov.DaemonModeEvidence(runCtx))
 
 	proxyRunDir, err := os.MkdirTemp("", "s42-agent-proxy-")
 	if err != nil {

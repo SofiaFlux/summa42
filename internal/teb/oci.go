@@ -48,9 +48,14 @@ type ResourceLimits struct {
 }
 
 type OCIRequest struct {
-	AttemptID         domain.ID
-	ContainerName     string
-	CIDFile           string
+	AttemptID     domain.ID
+	ContainerName string
+	CIDFile       string
+	// Role pins the container user/caps allowlist and the mount
+	// validation depth (B1, see workspaceMountShallow): post-handoff
+	// roles (agent, probe, export, cleanup) validate their mounts
+	// shallowly because the Box cannot list the handed-off tree;
+	// ownership/audit/empty/unknown roles stay deep, fail-closed.
 	Role              string
 	Image             string
 	Workspace         string
@@ -204,7 +209,7 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 	if err != nil {
 		return nil, fmt.Errorf("resolve OCI workspace: %w", err)
 	}
-	if err := validateMountSource(workspace, false); err != nil {
+	if err := validateMountSource(workspace, false, workspaceMountShallow(request.Role)); err != nil {
 		return nil, err
 	}
 	var exportDir string
@@ -213,7 +218,7 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 		if err != nil {
 			return nil, fmt.Errorf("resolve OCI export dir: %w", err)
 		}
-		if err := validateMountSource(exportDir, false); err != nil {
+		if err := validateMountSource(exportDir, false, exportMountShallow(request.Role)); err != nil {
 			return nil, err
 		}
 	}
@@ -223,7 +228,9 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 		if err != nil {
 			return nil, fmt.Errorf("resolve OCI proxy dir: %w", err)
 		}
-		if err := validateMountSource(proxyDir, true); err != nil {
+		// The proxy dir is Box-owned for the whole Attempt, so it
+		// always gets the deep walk (exactly proxy.sock, nothing else).
+		if err := validateMountSource(proxyDir, true, false); err != nil {
 			return nil, err
 		}
 	}
@@ -556,9 +563,13 @@ func validateEnvironment(env map[string]string) error {
 }
 
 // validatePlanFile requires the plan file to be an existing regular file,
-// never a symlink or a directory, and runs the shared mount-source
-// checks over it.
+// never a symlink or a directory. The plan file is Box-owned and mounted
+// read-only, so this stays strict; it is a single file, so there is no
+// tree to walk.
 func validatePlanFile(planFile string) error {
+	if filepath.Dir(planFile) == planFile {
+		return errors.New("OCI plan file must not be the filesystem root")
+	}
 	info, err := os.Lstat(planFile)
 	if err != nil {
 		return fmt.Errorf("stat OCI plan file %s: %w", planFile, err)
@@ -569,14 +580,60 @@ func validatePlanFile(planFile string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("OCI plan file must be a regular file: %s", planFile)
 	}
-	if err := validateMountSource(planFile, false); err != nil {
-		return err
+	name := strings.ToLower(filepath.Base(planFile))
+	if name == "docker.sock" || name == "podman.sock" || strings.HasSuffix(name, ".sock") {
+		return fmt.Errorf("OCI plan file must not be a container socket: %s", planFile)
 	}
 	return nil
 }
 
-// validateMountSource refuses symlinks, container-runtime sockets, and root directories.
-func validateMountSource(mountPath string, allowProxySocket bool) error {
+// Mount validation depth (B1). A deep validation walks the whole mount
+// tree on the host and refuses any symlink or socket inside it. That is
+// only possible — and only has security sense — while the Box owns the
+// tree: the workspace before the ownership handoff, the proxy dir, and
+// any role-less/unknown request (fail-closed default). After the F12
+// handoff the workspace is 0700 and the export dir 0711, both owned by
+// UID 65532, so a non-root Box cannot list either mount at all; a deep
+// walk there fails deterministically on a real daemon and also rejects
+// symlinks/sockets the agent legitimately created in its own workspace.
+// Post-handoff roles therefore validate shallowly: the mountpoint
+// itself (absolute path, exists, is a directory, not a symlink, not
+// the filesystem root) and nothing inside it. That loses no protection
+// that matters: symlinks inside a bind mount resolve in the container
+// namespace, not on the host, and every script that acts on the mounts
+// is symlink-safe (chown -R -P, find -P in cleanup, git bundle with
+// hooks disabled in export, rm -f unlinking a planted bundle symlink);
+// the exported bundle is re-verified host-side (O_NOFOLLOW, regular,
+// nlink==1) before use. The export dir is shallow already at ownership
+// time: it is empty by construction (createAttemptParent) and 0711.
+func workspaceMountShallow(role string) bool {
+	switch role {
+	case "agent", "probe", "export", "cleanup":
+		// All run after the ownership handoff in the agentic flow
+		// (probe included: it mounts the handed-off workspace).
+		return true
+	default:
+		// "ownership" (pre-handoff, last Box-side check of the
+		// checkout), "audit" (Box-owned scan dir), "" and unknown
+		// roles stay deep, fail-closed.
+		return false
+	}
+}
+
+func exportMountShallow(role string) bool {
+	switch role {
+	case "ownership", "export", "cleanup":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateMountSource refuses a mountpoint that is the filesystem root,
+// missing, a symlink, or not a directory. Unless shallow is set it also
+// walks the tree and refuses symlinks and container-runtime sockets
+// inside it (see the depth rules above).
+func validateMountSource(mountPath string, allowProxySocket, shallow bool) error {
 	if filepath.Dir(mountPath) == mountPath {
 		return errors.New("OCI mount source must not be the filesystem root")
 	}
@@ -586,6 +643,12 @@ func validateMountSource(mountPath string, allowProxySocket bool) error {
 	}
 	if rootInfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("OCI mount source must not be a symlink: %s", mountPath)
+	}
+	if !rootInfo.IsDir() {
+		return fmt.Errorf("OCI mount source must be a directory: %s", mountPath)
+	}
+	if shallow {
+		return nil
 	}
 	var bad string
 	walkErr := filepath.WalkDir(mountPath, func(path string, d fs.DirEntry, err error) error {
