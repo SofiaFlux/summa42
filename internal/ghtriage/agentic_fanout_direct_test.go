@@ -414,7 +414,7 @@ EOF
     # F12 ownership/cleanup helpers: exactly /workspace + /out, both rw.
     if grep -q -- '--label=summa42.role=ownership' "$argsfile" 2>/dev/null; then
       cat <<EOF
-[{"Id":"$cid","Config":{"User":"0:0","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":["CHOWN","DAC_READ_SEARCH"],"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+[{"Id":"$cid","Config":{"User":"0:0","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":["CAP_CHOWN","CAP_DAC_READ_SEARCH"],"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
 EOF
     elif grep -q -- '--label=summa42.role=cleanup' "$argsfile" 2>/dev/null; then
       cat <<EOF

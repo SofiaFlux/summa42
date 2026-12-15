@@ -56,20 +56,17 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	if req.Profile.Guarantees[GuaranteeReadOnlyRoot] && !hc.ReadonlyRootfs {
 		return fmt.Errorf("%w: ReadonlyRootfs is false", ErrBypassDetected)
 	}
-	if req.Profile.Guarantees[GuaranteeCapabilitiesDropped] && !slices.Equal(hc.CapDrop, []string{"ALL"}) {
+	if req.Profile.Guarantees[GuaranteeCapabilitiesDropped] && !slices.Equal(normalizedCapSet(hc.CapDrop), []string{"ALL"}) {
 		return fmt.Errorf("%w: CapDrop=%v, want [ALL]", ErrBypassDetected, hc.CapDrop)
 	}
 	// CapAdd must match the request exactly (F12): empty for every
 	// container except the ownership helper, whose inspected set must
-	// be exactly [CHOWN DAC_READ_SEARCH] — no more, no fewer.
-	wantCapAdd := make([]string, 0, len(req.CapAdd))
-	for _, capability := range req.CapAdd {
-		wantCapAdd = append(wantCapAdd, strings.TrimSpace(capability))
-	}
-	gotCapAdd := slices.Clone(hc.CapAdd)
-	slices.Sort(wantCapAdd)
-	slices.Sort(gotCapAdd)
-	if !slices.Equal(gotCapAdd, wantCapAdd) {
+	// be exactly [CHOWN DAC_READ_SEARCH] — no more, no fewer. Real
+	// Docker inspect reports caps with the CAP_ prefix
+	// (CAP_CHOWN, CAP_DAC_READ_SEARCH) while requests use bare names,
+	// so both sides are normalized before the exact-set comparison;
+	// normalization never widens the accepted set.
+	if !slices.Equal(normalizedCapSet(hc.CapAdd), normalizedCapSet(req.CapAdd)) {
 		return fmt.Errorf("%w: CapAdd=%v, want exactly %v", ErrBypassDetected, hc.CapAdd, req.CapAdd)
 	}
 	if len(hc.Devices) > 0 {
@@ -232,6 +229,20 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 		}
 	}
 	return nil
+}
+
+// normalizedCapSet returns the sorted capability names with Docker's
+// CAP_ prefix stripped and case folded, so inspect output
+// (CAP_CHOWN) compares equal to the bare request form (CHOWN) while
+// the set itself must still match exactly.
+func normalizedCapSet(caps []string) []string {
+	out := make([]string, 0, len(caps))
+	for _, capability := range caps {
+		name := strings.ToUpper(strings.TrimSpace(capability))
+		out = append(out, strings.TrimPrefix(name, "CAP_"))
+	}
+	slices.Sort(out)
+	return out
 }
 
 func containsTmpfsOpt(opts, target string) bool {

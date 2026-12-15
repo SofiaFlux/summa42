@@ -201,3 +201,118 @@ type inspectMount struct {
 	Destination string
 	RW          bool
 }
+
+// TestInspectCapNamesNormalized (F12): real Docker inspect reports
+// CapAdd with the CAP_ prefix (CAP_CHOWN, CAP_DAC_READ_SEARCH) while
+// the request uses bare names. Inspect validation must normalize cap
+// names (strip CAP_, case-insensitive) for both CapAdd and CapDrop
+// while keeping exact-set, fail-closed semantics: an extra prefixed
+// cap, a missing cap, or a prefixed cap on a container that requested
+// none are all still rejected.
+func TestInspectCapNamesNormalized(t *testing.T) {
+	inspectJSON := func(t *testing.T, capAdd, capDrop []string) []byte {
+		t.Helper()
+		c := inspectContainer{ID: "cid-caps-1"}
+		c.Config.User = "0:0"
+		c.HostConfig.ReadonlyRootfs = true
+		c.HostConfig.CapAdd = capAdd
+		c.HostConfig.CapDrop = capDrop
+		c.HostConfig.SecurityOpt = []string{"no-new-privileges"}
+		c.HostConfig.NetworkMode = "none"
+		c.HostConfig.IpcMode = "private"
+		raw, err := json.Marshal([]inspectContainer{c})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	ownershipReq := OCIRequest{
+		ContainerUser: "0:0",
+		CapAdd:        []string{"CHOWN", "DAC_READ_SEARCH"},
+		Profile: Profile{Guarantees: map[Guarantee]bool{
+			GuaranteeCapabilitiesDropped: true,
+		}},
+	}
+	plainReq := OCIRequest{
+		Profile: Profile{Guarantees: map[Guarantee]bool{
+			GuaranteeCapabilitiesDropped: true,
+		}},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		req     OCIRequest
+		capAdd  []string
+		capDrop []string
+		wantErr bool
+	}{
+		{
+			name:    "CAP_-prefixed ownership caps pass",
+			req:     ownershipReq,
+			capAdd:  []string{"CAP_CHOWN", "CAP_DAC_READ_SEARCH"},
+			capDrop: []string{"ALL"},
+		},
+		{
+			name:    "bare ownership caps still pass",
+			req:     ownershipReq,
+			capAdd:  []string{"DAC_READ_SEARCH", "CHOWN"},
+			capDrop: []string{"ALL"},
+		},
+		{
+			name:    "lowercase prefixed caps pass",
+			req:     ownershipReq,
+			capAdd:  []string{"cap_chown", "cap_dac_read_search"},
+			capDrop: []string{"all"},
+		},
+		{
+			name:    "extra prefixed cap rejected",
+			req:     ownershipReq,
+			capAdd:  []string{"CAP_CHOWN", "CAP_DAC_READ_SEARCH", "CAP_SYS_ADMIN"},
+			capDrop: []string{"ALL"},
+			wantErr: true,
+		},
+		{
+			name:    "missing cap rejected",
+			req:     ownershipReq,
+			capAdd:  []string{"CAP_CHOWN"},
+			capDrop: []string{"ALL"},
+			wantErr: true,
+		},
+		{
+			name:    "prefixed cap on plain container rejected",
+			req:     plainReq,
+			capAdd:  []string{"CAP_CHOWN"},
+			capDrop: []string{"ALL"},
+			wantErr: true,
+		},
+		{
+			name:    "empty CapAdd on plain container passes",
+			req:     plainReq,
+			capAdd:  nil,
+			capDrop: []string{"ALL"},
+		},
+		{
+			name:    "wrong CapDrop rejected",
+			req:     ownershipReq,
+			capAdd:  []string{"CAP_CHOWN", "CAP_DAC_READ_SEARCH"},
+			capDrop: []string{"NET_RAW"},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyContainerInspect(tc.req, inspectJSON(t, tc.capAdd, tc.capDrop))
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected inspect to fail, got nil")
+				}
+				if !errors.Is(err, ErrBypassDetected) {
+					t.Fatalf("expected ErrBypassDetected, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected inspect to pass, got %v", err)
+			}
+		})
+	}
+}
