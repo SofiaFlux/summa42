@@ -489,3 +489,49 @@ func TestDockerArgsRejectsNegativeUlimits(t *testing.T) {
 		}
 	}
 }
+
+// TestDockerArgsRefusesNonPlaceholderCredentialEnv (F12, C5:27): credential
+// environment variables must never reach the sandbox with a real value; the
+// Box proxy injects credentials host-side. Only the exact placeholder value
+// is allowed, and only for the two allowlisted names.
+func TestDockerArgsRefusesNonPlaceholderCredentialEnv(t *testing.T) {
+	base := teb.OCIRequest{
+		Image:     "local/probe:test",
+		Workspace: t.TempDir(),
+		Command:   []string{"true"},
+		Profile:   teb.EnforcedOfflineProfile(),
+		Limits: teb.ResourceLimits{
+			PIDs:        64,
+			MemoryBytes: 64 << 20,
+			CPUs:        0.5,
+		},
+	}
+	refused := []map[string]string{
+		{"ANTHROPIC_AUTH_TOKEN": "sk-ant-real-value"},
+		{"OPENAI_API_KEY": "sk-real-value"},
+		{"ANTHROPIC_AUTH_TOKEN": teb.PlaceholderCredential + "-suffix"},
+		{"AWS_SECRET_ACCESS_KEY": teb.PlaceholderCredential},
+		{"GITHUB_TOKEN": "ghp_real_value"},
+	}
+	for _, env := range refused {
+		req := base
+		req.Environment = env
+		if _, err := teb.DockerArgs(req); err == nil {
+			t.Fatalf("DockerArgs accepted credential env %v", env)
+		}
+		if _, err := teb.DockerCreateArgs(req); err == nil {
+			t.Fatalf("DockerCreateArgs accepted credential env %v", env)
+		}
+	}
+	allowed := base
+	allowed.Environment = map[string]string{
+		"ANTHROPIC_AUTH_TOKEN": teb.PlaceholderCredential,
+		"OPENAI_API_KEY":       teb.PlaceholderCredential,
+	}
+	if _, err := teb.DockerArgs(allowed); err != nil {
+		t.Fatalf("DockerArgs refused placeholder credential env: %v", err)
+	}
+	if _, err := teb.DockerCreateArgs(allowed); err != nil {
+		t.Fatalf("DockerCreateArgs refused placeholder credential env: %v", err)
+	}
+}

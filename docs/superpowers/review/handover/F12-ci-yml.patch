@@ -1,0 +1,20 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index eadf65b..c3d8023 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -217,6 +217,15 @@ jobs:
+             go-build-${{ runner.os }}-
+       - run: docker version
+       - run: go test -tags=oci ./internal/teb ./internal/ghtriage ./tests/acceptance -run 'TestOCIBypass|TestOCIEnforcedProxyTopology|TestReviewedFailureSemantics/[Cc]apability|TestFreezeKillsSandbox|TestContainmentOrBudgetExhaustionKillsSandbox|TestBoxCrashLeavesNoRunningSandbox|TestAgentCanBuildAndRunTestsInside|TestPaidProfileRefusedWithoutMoneyLedger' -count=1 -v
++      - name: F12 real-daemon OCI tests (ownership + agent build/commit)
++        shell: bash
++        run: |
++          set -euo pipefail
++          # Same locally built image as the ProbeEgress step below; the
++          # digest is the audited @sha256: reference the test consumes.
++          docker build -f deploy/sandbox/Dockerfile -t summa42-sandbox:ci .
++          digest="$(docker image inspect --format '{{.Id}}' summa42-sandbox:ci)"
++          SUMMA42_OCI_TEST_IMAGE="$digest" go test -tags=oci ./internal/ghtriage -run 'TestOCIAgentBuildsGoModuleAndCommits|TestNoCredentialReachableInside|TestOnlyAllowlistedHostsReachable' -count=1 -v
+       - name: ProbeEgress against the real sandbox image (F53)
+         shell: bash
+         run: |
