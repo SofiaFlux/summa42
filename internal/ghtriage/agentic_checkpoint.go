@@ -23,7 +23,99 @@ import (
 const (
 	KindAgenticCheckpoint       = "agentic.checkpoint.v1"
 	KindAgenticCheckpointBundle = "agentic.checkpoint.bundle.v1"
+	// KindAgenticCheckpointRejected records a checkpoint discarded for
+	// failing tree inspection or hygiene (F15): the rejection is evidence,
+	// not a silent drop, because hidden runes in a checkpoint are a
+	// hygiene tripwire.
+	KindAgenticCheckpointRejected = "agentic.checkpoint.rejected.v1"
 )
+
+// AgenticCheckpointRejectedRecord is the evidence written when a checkpoint
+// is discarded without overwriting the last valid checkpoint.
+type AgenticCheckpointRejectedRecord struct {
+	Schema    string    `json:"schema"`
+	CaseID    domain.ID `json:"case_id"`
+	TaskID    domain.ID `json:"task_id"`
+	AttemptID domain.ID `json:"attempt_id"`
+	Fence     int64     `json:"fence"`
+	Sequence  int       `json:"sequence"`
+	Error     string    `json:"error"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// recordRejectedCheckpoint writes the rejection evidence for a discarded
+// checkpoint. It is the handler the watcher error path ultimately feeds:
+// capture records the signal itself, so a rejected checkpoint is never
+// dropped silently even though the sandbox keeps running.
+func (i *Implementer) recordRejectedCheckpoint(ctx context.Context, c workflowcase.Case, attempt domain.Attempt, seq int, cause error) error {
+	if i == nil || i.evidence == nil {
+		return errors.New("evidence store is not configured for checkpoint rejection record")
+	}
+	rec := AgenticCheckpointRejectedRecord{
+		Schema:    KindAgenticCheckpointRejected,
+		CaseID:    c.ID,
+		TaskID:    attempt.TaskID,
+		AttemptID: attempt.ID,
+		Fence:     attempt.FenceGeneration,
+		Sequence:  seq,
+		Error:     cause.Error(),
+		CreatedAt: time.Now().UTC(),
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = i.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
+		Kind:      KindAgenticCheckpointRejected,
+		Subject:   fmt.Sprintf("%s:%d", attempt.ID, seq),
+		MediaType: "application/json",
+	})
+	return err
+}
+
+// storeVerifiedCheckpoint persists the checkpoint bundle and record, but
+// only while the Attempt still holds its lease: the lease/fence check
+// (checkAlive, i.e. RenewLease) runs immediately before each store, so a
+// checkpoint that started before a revocation is not persisted after it
+// and the next Attempt cannot resume from a post-kill export (F15). A
+// bundle stored before a lease loss that the record check then catches is
+// orphaned evidence: without the record, latestCheckpoint never sees it.
+func (i *Implementer) storeVerifiedCheckpoint(ctx context.Context, checkAlive func(ctx context.Context) error, bundleSubject string, cleanBundle []byte, rec AgenticCheckpointRecord) error {
+	checkLease := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if checkAlive != nil {
+			return checkAlive(ctx)
+		}
+		return nil
+	}
+	if err := checkLease(); err != nil {
+		return fmt.Errorf("checkpoint not stored, attempt lease lost: %w", err)
+	}
+	bundleObj, err := i.evidence.Put(ctx, bytes.NewReader(cleanBundle), evidence.Metadata{
+		Kind:      KindAgenticCheckpointBundle,
+		Subject:   bundleSubject,
+		MediaType: "application/octet-stream",
+	})
+	if err != nil {
+		return err
+	}
+	if err := checkLease(); err != nil {
+		return fmt.Errorf("checkpoint record not stored, attempt lease lost: %w", err)
+	}
+	rec.BundleEvidenceID = bundleObj.ID
+	rawRec, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = i.evidence.Put(ctx, bytes.NewReader(rawRec), evidence.Metadata{
+		Kind:      KindAgenticCheckpoint,
+		Subject:   bundleSubject,
+		MediaType: "application/json",
+	})
+	return err
+}
 
 // AgenticCheckpointRecord records one Box-verified offline Step-2 checkpoint from an Attempt.
 // Only verified tree state and hygiene-checked commit messages may cross Attempts via this record.
@@ -150,7 +242,12 @@ func (i *Implementer) capturePeriodicCheckpoint(
 		Greenfield:           i.agentic.Greenfield,
 	})
 	if err != nil {
-		// Dirty or invalid checkpoint is discarded without overwriting last valid checkpoint.
+		// Dirty or invalid checkpoint is discarded without overwriting the
+		// last valid checkpoint, but the rejection is recorded as evidence
+		// and signalled (F15), never dropped silently.
+		if recErr := i.recordRejectedCheckpoint(ctx, c, attempt, seq, err); recErr != nil {
+			return errors.Join(err, fmt.Errorf("record rejected checkpoint: %w", recErr))
+		}
 		return err
 	}
 	if collected.TipSHA == state.lastTipSHA && state.lastTipSHA != "" {
@@ -159,45 +256,31 @@ func (i *Implementer) capturePeriodicCheckpoint(
 
 	cleanBundle, err := repoworkspace.CreateCleanCheckpointBundle(ctx, cpWorkRepo, cfg.Commit, collected.Candidate.CandidateSHA)
 	if err != nil {
+		if recErr := i.recordRejectedCheckpoint(ctx, c, attempt, seq, err); recErr != nil {
+			return errors.Join(err, fmt.Errorf("record rejected checkpoint: %w", recErr))
+		}
 		return err
 	}
 	bundleSubject := fmt.Sprintf("%s:%d", attempt.ID, seq)
-	bundleObj, err := i.evidence.Put(ctx, bytes.NewReader(cleanBundle), evidence.Metadata{
-		Kind:      KindAgenticCheckpointBundle,
-		Subject:   bundleSubject,
-		MediaType: "application/octet-stream",
-	})
-	if err != nil {
-		return err
-	}
 
 	rec := AgenticCheckpointRecord{
-		Schema:           KindAgenticCheckpoint,
-		CaseID:           c.ID,
-		WorkID:           c.CurrentWorkID,
-		TaskID:           attempt.TaskID,
-		AttemptID:        attempt.ID,
-		Fence:            attempt.FenceGeneration,
-		SourceRepo:       cfg.Repository,
-		BaseSHA:          cfg.Commit,
-		SourceStateHash:  sourceState,
-		Sequence:         seq,
-		CheckpointSHA:    collected.Candidate.CandidateSHA,
-		TipSHA:           collected.TipSHA,
-		CommitMessages:   collected.CommitMessages,
-		ChangedPaths:     collected.ChangedPaths,
-		BundleEvidenceID: bundleObj.ID,
-		CreatedAt:        time.Now().UTC(),
+		Schema:          KindAgenticCheckpoint,
+		CaseID:          c.ID,
+		WorkID:          c.CurrentWorkID,
+		TaskID:          attempt.TaskID,
+		AttemptID:       attempt.ID,
+		Fence:           attempt.FenceGeneration,
+		SourceRepo:      cfg.Repository,
+		BaseSHA:         cfg.Commit,
+		SourceStateHash: sourceState,
+		Sequence:        seq,
+		CheckpointSHA:   collected.Candidate.CandidateSHA,
+		TipSHA:          collected.TipSHA,
+		CommitMessages:  collected.CommitMessages,
+		ChangedPaths:    collected.ChangedPaths,
+		CreatedAt:       time.Now().UTC(),
 	}
-	rawRec, err := json.Marshal(rec)
-	if err != nil {
-		return err
-	}
-	if _, err := i.evidence.Put(ctx, bytes.NewReader(rawRec), evidence.Metadata{
-		Kind:      KindAgenticCheckpoint,
-		Subject:   bundleSubject,
-		MediaType: "application/json",
-	}); err != nil {
+	if err := i.storeVerifiedCheckpoint(ctx, checkAlive, bundleSubject, cleanBundle, rec); err != nil {
 		return err
 	}
 	state.lastTipSHA = collected.TipSHA

@@ -192,3 +192,78 @@ esac
 		t.Fatalf("reaper killed live watcher container! log:\n%s", string(raw))
 	}
 }
+
+// TestKillLatencyBoundedDuringCheckpoint (F15): a slow checkpoint must not
+// block the kill poll. Freeze (CheckAlive failure) during a checkpoint that
+// would run for 30 s must still kill the sandbox within the 5 s bound, and
+// the checkpoint context must be cancelled.
+func TestKillLatencyBoundedDuringCheckpoint(t *testing.T) {
+	ws := t.TempDir()
+	proxyDir := t.TempDir()
+	dockerBin, logFile := setupWatcherMockDocker(t, ws, proxyDir)
+	prov := teb.NewDockerProvider(dockerBin)
+
+	var frozen atomic.Bool
+	checkpointStarted := make(chan struct{}, 1)
+	checkpointCancelled := make(chan struct{}, 1)
+	go func() {
+		<-checkpointStarted
+		frozen.Store(true)
+	}()
+
+	start := time.Now()
+	res, err := prov.WatchAndRun(context.Background(), teb.ExecutionRequest{
+		AttemptID:     domain.ID("attempt_cp_freeze_1"),
+		ContainerName: "s42-attempt-cp-freeze-1",
+		Role:          "agent",
+		Image:         "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("c", 64),
+		Workspace:     ws,
+		ProxyDir:      proxyDir,
+		Entrypoint:    "/usr/local/bin/s42-entrypoint",
+		Command:       []string{"--run"},
+		Profile:       teb.EnforcedProxyProfile(),
+		Limits:        teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		Environment:   map[string]string{"ANTHROPIC_AUTH_TOKEN": teb.PlaceholderCredential},
+	}, teb.WatchConfig{
+		PollInterval:       30 * time.Millisecond,
+		CheckpointInterval: 50 * time.Millisecond,
+		CheckAlive: func(context.Context) error {
+			if frozen.Load() {
+				return errors.New("collective frozen during checkpoint")
+			}
+			return nil
+		},
+		OnCheckpoint: func(cpCtx context.Context) error {
+			select {
+			case checkpointStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-cpCtx.Done():
+				select {
+				case checkpointCancelled <- struct{}{}:
+				default:
+				}
+				return cpCtx.Err()
+			case <-time.After(30 * time.Second):
+				return nil
+			}
+		},
+	})
+	elapsed := time.Since(start)
+	if err == nil || !res.KilledByWatch {
+		t.Fatalf("expected freeze watch kill during checkpoint, got res=%+v err=%v", res, err)
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("kill latency %s during checkpoint exceeded 5s bound", elapsed)
+	}
+	select {
+	case <-checkpointCancelled:
+	default:
+		t.Fatal("checkpoint context was not cancelled when CheckAlive failed")
+	}
+	calls, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(calls), "kill cid-watch-1") {
+		t.Fatalf("expected docker kill in log, got:\n%s", string(calls))
+	}
+}
