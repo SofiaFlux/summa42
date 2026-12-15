@@ -68,9 +68,33 @@ type OCIRequest struct {
 	NetworkName string
 	Limits      ResourceLimits
 	Environment map[string]string
+	// ContainerUser and CapAdd mirror ExecutionRequest: see there for
+	// the fail-closed allowlist enforced by buildContainerFlags (F12).
+	ContainerUser string
+	CapAdd        []string
 	// WallTime is exported to the entrypoint as S42_WALL_SECONDS.
 	WallTime time.Duration
 }
+
+// The only container users buildContainerFlags will ever emit (F12).
+// sandboxContainerUser is the unprivileged UID every agent, export,
+// audit and cleanup container runs as. ownershipContainerUser is root
+// inside the container and is admitted solely for the ownership helper
+// (Role "ownership") together with exactly ownershipCapAdd, in every
+// daemon mode: rootless maps it to the host user, rootful keeps it
+// contained by cap-drop ALL + CHOWN/DAC_READ_SEARCH, no-new-privileges,
+// a read-only rootfs, no network and exactly the /workspace + /out
+// binds, all verified by inspect before start.
+const (
+	sandboxContainerUser   = "65532:65532"
+	ownershipContainerUser = "0:0"
+)
+
+// ownershipCapAdd is the exact capability set of the ownership helper:
+// CHOWN to hand /workspace and /out to the sandbox UID, DAC_READ_SEARCH
+// so the recursive chown can traverse directories the agent made
+// unreadable. No other CapAdd is accepted for any container.
+var ownershipCapAdd = []string{"CHOWN", "DAC_READ_SEARCH"}
 
 type OCIResult struct {
 	ContainerID     string
@@ -117,6 +141,7 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 	request.CIDFile = strings.TrimSpace(request.CIDFile)
 	request.Entrypoint = strings.TrimSpace(request.Entrypoint)
 	request.Role = strings.TrimSpace(request.Role)
+	request.ContainerUser = strings.TrimSpace(request.ContainerUser)
 	if request.Image == "" {
 		return nil, errors.New("OCI image is required")
 	}
@@ -134,8 +159,20 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 		// the --ulimit flag and run the sandbox unbounded.
 		return nil, errors.New("fsize and nofile ulimits must not be negative")
 	}
+	if err := validateContainerUserAndCaps(request); err != nil {
+		return nil, err
+	}
+	helperRole := request.Role == "ownership" || request.Role == "cleanup"
+	if helperRole && request.ExportDir == "" {
+		// The F12 helpers exist to act on exactly two binds,
+		// /workspace and /out; without /out the shape is wrong.
+		return nil, errors.New("OCI ownership/cleanup container requires an export dir mount at /out")
+	}
 	if request.ExportDir != "" {
-		if !request.WorkspaceReadOnly {
+		if helperRole && request.WorkspaceReadOnly {
+			return nil, errors.New("OCI ownership/cleanup container requires read-write /workspace and /out mounts")
+		}
+		if !helperRole && !request.WorkspaceReadOnly {
 			return nil, errors.New("OCI export container requires read-only /workspace mount")
 		}
 		if request.ProxyDir != "" || request.NetworkName != "" || request.Profile.Guarantees[GuaranteeModelEgressMediated] {
@@ -211,11 +248,20 @@ func buildContainerFlags(request OCIRequest, createMode bool) ([]string, error) 
 	if request.Profile.Guarantees[GuaranteeCapabilitiesDropped] {
 		args = append(args, "--cap-drop=ALL")
 	}
+	// CapAdd was validated to be empty or exactly ownershipCapAdd;
+	// emit it in canonical order regardless of caller order (F12).
+	for _, capability := range ownershipCapAdd {
+		if slices.Contains(request.CapAdd, capability) {
+			args = append(args, "--cap-add="+capability)
+		}
+	}
 	if request.Profile.Guarantees[GuaranteeNoNewPrivileges] {
 		args = append(args, "--security-opt=no-new-privileges")
 	}
-	if request.Profile.Guarantees[GuaranteeNonRoot] {
-		args = append(args, "--user=65532:65532")
+	if request.ContainerUser != "" {
+		args = append(args, "--user="+request.ContainerUser)
+	} else if request.Profile.Guarantees[GuaranteeNonRoot] {
+		args = append(args, "--user="+sandboxContainerUser)
 	}
 	if request.Profile.Guarantees[GuaranteePIDLimit] {
 		args = append(args, "--pids-limit="+strconv.Itoa(request.Limits.PIDs))
@@ -424,6 +470,64 @@ func exportedEnvironment(request OCIRequest) map[string]string {
 	}
 	env["S42_WALL_SECONDS"] = strconv.FormatInt(int64(request.WallTime/time.Second), 10)
 	return env
+}
+
+// validateContainerUserAndCaps enforces the F12 allowlist for the
+// container user and added capabilities, fail-closed:
+//
+//   - ContainerUser may only be "" (profile default), the sandbox UID
+//     65532:65532, or 0:0 for the ownership helper alone.
+//   - 0:0 requires Role "ownership", CapAdd exactly
+//     [CHOWN DAC_READ_SEARCH], and a profile that does not claim the
+//     NonRoot guarantee it would violate.
+//   - A non-empty CapAdd is accepted only in that same ownership case.
+//   - The reserved helper roles pin their user: "ownership" must run
+//     as 0:0 with the exact caps, "cleanup" must run explicitly as
+//     65532:65532 with no added caps.
+func validateContainerUserAndCaps(request OCIRequest) error {
+	caps := make([]string, 0, len(request.CapAdd))
+	for _, capability := range request.CapAdd {
+		caps = append(caps, strings.TrimSpace(capability))
+	}
+	exactOwnershipCaps := exactStringSet(caps, ownershipCapAdd)
+	switch request.ContainerUser {
+	case "", sandboxContainerUser:
+	case ownershipContainerUser:
+		if request.Role != "ownership" {
+			return errors.New("OCI container user 0:0 is reserved for the ownership helper role")
+		}
+		if !exactOwnershipCaps {
+			return fmt.Errorf("OCI ownership helper requires CapAdd exactly %v, got %v", ownershipCapAdd, request.CapAdd)
+		}
+		if request.Profile.Guarantees[GuaranteeNonRoot] {
+			return errors.New("OCI ownership helper must not claim the NonRoot guarantee")
+		}
+	default:
+		return fmt.Errorf("OCI container user %q is not allowed", request.ContainerUser)
+	}
+	if len(caps) > 0 && !(request.Role == "ownership" && request.ContainerUser == ownershipContainerUser && exactOwnershipCaps) {
+		return fmt.Errorf("OCI CapAdd %v is reserved for the ownership helper with user 0:0 and CapAdd exactly %v", request.CapAdd, ownershipCapAdd)
+	}
+	if request.Role == "ownership" && request.ContainerUser != ownershipContainerUser {
+		return errors.New("OCI ownership helper requires container user 0:0")
+	}
+	if request.Role == "cleanup" && request.ContainerUser != sandboxContainerUser {
+		return errors.New("OCI cleanup helper requires container user 65532:65532")
+	}
+	return nil
+}
+
+// exactStringSet reports whether got holds exactly the strings in want,
+// each once, in any order.
+func exactStringSet(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	sortedGot := slices.Clone(got)
+	sortedWant := slices.Clone(want)
+	slices.Sort(sortedGot)
+	slices.Sort(sortedWant)
+	return slices.Equal(sortedGot, sortedWant)
 }
 
 func validateEnvironment(env map[string]string) error {

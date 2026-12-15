@@ -194,13 +194,19 @@ type checkpointCaptureState struct {
 	lastTipSHA string
 }
 
+// capturePeriodicCheckpoint exports into the Attempt's pre-created
+// exportDir — the same dir the ownership handoff chowned to the
+// sandbox UID and the final export reuses (F12). It neither creates
+// nor removes that dir: the export script replaces candidate.bundle
+// itself (rm -f + umask 022), and the dir is emptied by the cleanup
+// container and removed with the attempt parent after the Attempt.
 func (i *Implementer) capturePeriodicCheckpoint(
 	ctx context.Context,
 	prov *teb.DockerProvider,
 	c workflowcase.Case,
 	attempt domain.Attempt,
 	cfg repoworkspace.Config,
-	sourceRepo, destination, root, sourceState string,
+	sourceRepo, destination, exportDir, root, sourceState string,
 	state *checkpointCaptureState,
 	checkAlive func(ctx context.Context) error,
 ) error {
@@ -208,11 +214,6 @@ func (i *Implementer) capturePeriodicCheckpoint(
 	defer state.mu.Unlock()
 
 	seq := int(state.seq.Add(1))
-	exportDir, err := os.MkdirTemp("", fmt.Sprintf("s42-cp-export-%d-", seq))
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(exportDir)
 
 	expRes, err := prov.ExportWorkspaceBundle(ctx, teb.BundleExportRequest{
 		AttemptID:  attempt.ID,

@@ -38,8 +38,16 @@ type BundleExportResult struct {
 	Stdout          string
 }
 
+// The export script sets its own umask so candidate.bundle is
+// readable by the Box regardless of the image default, and removes
+// any stale bundle first (F12): /out is reused across checkpoint and
+// final exports, so a previous bundle must never survive a NO_CHANGE
+// export or block `git bundle create` (which refuses to overwrite).
+// rm -f unlinks a planted symlink itself, never its target, and
+// fails closed on a planted directory.
 const bundleExportScript = `set -eu
 umask 022
+rm -f /out/candidate.bundle
 base="$1"
 if ! git -C /workspace -c core.hooksPath=/dev/null -c safe.directory=/workspace rev-parse --verify HEAD >/dev/null 2>&1; then
   echo "NO_CHANGE"

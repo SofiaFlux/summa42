@@ -249,6 +249,8 @@ func (p Profile) validateAgentic() error {
 
 // AgenticWriteArgs resolves write-mode argv ONLY when container inspect and egress
 // verification prove an ENFORCED sandbox and the profile uses PREPAID_QUOTA.
+// The returned argv starts with the harness binary: s42-entrypoint execs
+// argv directly, so argv[0] must be the executable, not its first flag.
 func (p Profile) AgenticWriteArgs(model string, inspectVerified, egressVerified bool) ([]string, error) {
 	if !inspectVerified || !egressVerified {
 		return nil, errors.New("agentic write_args refused outside verified ENFORCED OCI sandbox")
@@ -269,12 +271,13 @@ func (p Profile) AgenticWriteArgs(model string, inspectVerified, egressVerified 
 	} else if model != "" {
 		return nil, fmt.Errorf("profile %s takes no model id", p.Name)
 	}
-	out := make([]string, len(p.Agentic.WriteArgs))
-	for i, arg := range p.Agentic.WriteArgs {
+	out := make([]string, 0, len(p.Agentic.WriteArgs)+1)
+	out = append(out, strings.TrimSpace(p.Agentic.Harness))
+	for _, arg := range p.Agentic.WriteArgs {
 		if arg == "{model}" {
-			out[i] = model
+			out = append(out, model)
 		} else {
-			out[i] = arg
+			out = append(out, arg)
 		}
 	}
 	return out, nil

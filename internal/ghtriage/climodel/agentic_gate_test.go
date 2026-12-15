@@ -57,6 +57,10 @@ func TestAutoApproveRefusedOutsideSandbox(t *testing.T) {
 	if !strings.Contains(joined, "--dangerously-skip-permissions") || strings.Contains(joined, "--permission-mode plan") {
 		t.Fatalf("unexpected resolved WriteArgs: %v", argv)
 	}
+	// argv[0] is the harness binary: s42-entrypoint execs argv directly.
+	if len(argv) < 2 || argv[0] != "claude" || argv[1] != "-p" {
+		t.Fatalf("resolved WriteArgs must start with the harness binary, got %v", argv)
+	}
 
 	// DraftProfile unconditionally refuses agentic or cost_control fields.
 	draftJSON := `{"name":"mytool","binaries":["mytool"],"args":["-p","{model}"],"model_required":true,"read_only":["-p"],"input":{"format":"stdin"},"output":{"format":"text"},"cost_control":"PREPAID_QUOTA","agentic":{"harness":"claude","write_args":["-p","--model","{model}","--output-format","json","--dangerously-skip-permissions","--no-session-persistence","--disable-slash-commands","--strict-mcp-config"]}}`

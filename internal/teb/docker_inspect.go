@@ -59,8 +59,18 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	if req.Profile.Guarantees[GuaranteeCapabilitiesDropped] && !slices.Equal(hc.CapDrop, []string{"ALL"}) {
 		return fmt.Errorf("%w: CapDrop=%v, want [ALL]", ErrBypassDetected, hc.CapDrop)
 	}
-	if len(hc.CapAdd) > 0 {
-		return fmt.Errorf("%w: unexpected CapAdd=%v", ErrBypassDetected, hc.CapAdd)
+	// CapAdd must match the request exactly (F12): empty for every
+	// container except the ownership helper, whose inspected set must
+	// be exactly [CHOWN DAC_READ_SEARCH] — no more, no fewer.
+	wantCapAdd := make([]string, 0, len(req.CapAdd))
+	for _, capability := range req.CapAdd {
+		wantCapAdd = append(wantCapAdd, strings.TrimSpace(capability))
+	}
+	gotCapAdd := slices.Clone(hc.CapAdd)
+	slices.Sort(wantCapAdd)
+	slices.Sort(gotCapAdd)
+	if !slices.Equal(gotCapAdd, wantCapAdd) {
+		return fmt.Errorf("%w: CapAdd=%v, want exactly %v", ErrBypassDetected, hc.CapAdd, req.CapAdd)
 	}
 	if len(hc.Devices) > 0 {
 		return fmt.Errorf("%w: unexpected Devices count=%d", ErrBypassDetected, len(hc.Devices))
@@ -90,6 +100,11 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	}
 	if req.Profile.Guarantees[GuaranteeNonRoot] && c.Config.User != "65532:65532" {
 		return fmt.Errorf("%w: User=%q, want 65532:65532", ErrBypassDetected, c.Config.User)
+	}
+	// An explicitly requested container user must match exactly (F12):
+	// 0:0 for the ownership helper, 65532:65532 for cleanup.
+	if wantUser := strings.TrimSpace(req.ContainerUser); wantUser != "" && c.Config.User != wantUser {
+		return fmt.Errorf("%w: User=%q, want exactly %q", ErrBypassDetected, c.Config.User, wantUser)
 	}
 
 	wantNet := "none"
@@ -160,7 +175,12 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	sawOut := false
 	sawProxy := false
 	sawPlan := false
+	seenDestinations := make(map[string]bool, len(c.Mounts))
 	for _, m := range c.Mounts {
+		if seenDestinations[m.Destination] {
+			return fmt.Errorf("%w: duplicate mount destination %q", ErrBypassDetected, m.Destination)
+		}
+		seenDestinations[m.Destination] = true
 		switch m.Destination {
 		case "/workspace":
 			wantRW := !req.WorkspaceReadOnly
@@ -201,6 +221,15 @@ func verifyContainerInspect(req OCIRequest, raw []byte) error {
 	}
 	if planAbs != "" && !sawPlan {
 		return fmt.Errorf("%w: missing /task/plan.md mount", ErrBypassDetected)
+	}
+	// The F12 ownership/cleanup helpers run with exactly two binds,
+	// /workspace and /out, both read-write (the per-mount checks above
+	// pin source and RW; this pins the count and presence regardless
+	// of which guarantees the profile claims).
+	if role := strings.TrimSpace(req.Role); role == "ownership" || role == "cleanup" {
+		if len(c.Mounts) != 2 || !sawWS || !sawOut {
+			return fmt.Errorf("%w: %s helper mounts=%v, want exactly /workspace and /out", ErrBypassDetected, role, c.Mounts)
+		}
 	}
 	return nil
 }

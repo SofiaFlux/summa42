@@ -271,6 +271,15 @@ func copyBundleSafely(srcPath, dstPath string, maxBytes int64) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("bundle %s is not a regular file (mode=%s)", srcPath, info.Mode())
 	}
+	// A hardlinked bundle (nlink > 1) aliases an inode outside /out —
+	// e.g. a workspace file the agent linked in — so its contents are
+	// not solely the export container's product. Refuse it (F12);
+	// the check runs on the already-open fd, so it cannot race a
+	// path swap.
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || stat.Nlink != 1 {
+		return fmt.Errorf("bundle %s must have exactly one hard link (nlink check failed)", srcPath)
+	}
 	if info.Size() == 0 || info.Size() > maxBytes {
 		return fmt.Errorf("bundle size %d out of allowed bounds (1..%d)", info.Size(), maxBytes)
 	}

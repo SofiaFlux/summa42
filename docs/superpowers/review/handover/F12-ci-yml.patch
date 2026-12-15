@@ -1,20 +1,36 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index eadf65b..c3d8023 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
-@@ -217,6 +217,15 @@ jobs:
+@@ -216,16 +216,28 @@
+           restore-keys: |
              go-build-${{ runner.os }}-
        - run: docker version
-       - run: go test -tags=oci ./internal/teb ./internal/ghtriage ./tests/acceptance -run 'TestOCIBypass|TestOCIEnforcedProxyTopology|TestReviewedFailureSemantics/[Cc]apability|TestFreezeKillsSandbox|TestContainmentOrBudgetExhaustionKillsSandbox|TestBoxCrashLeavesNoRunningSandbox|TestAgentCanBuildAndRunTestsInside|TestPaidProfileRefusedWithoutMoneyLedger' -count=1 -v
-+      - name: F12 real-daemon OCI tests (ownership + agent build/commit)
+-      - run: go test -tags=oci ./internal/teb ./internal/ghtriage ./tests/acceptance -run 'TestOCIBypass|TestOCIEnforcedProxyTopology|TestReviewedFailureSemantics/[Cc]apability|TestFreezeKillsSandbox|TestContainmentOrBudgetExhaustionKillsSandbox|TestBoxCrashLeavesNoRunningSandbox|TestAgentCanBuildAndRunTestsInside|TestPaidProfileRefusedWithoutMoneyLedger' -count=1 -v
+-      - name: ProbeEgress against the real sandbox image (F53)
++      - name: Build sandbox image once for F12 and ProbeEgress
+         shell: bash
+         run: |
+           set -euo pipefail
+           # Build the sandbox image from the checked-out tree (not pulled):
+-          # the probe must test the image this run ships. F12's test does
+-          # not exist yet, so there is no F12 image reference to reuse.
++          # both the F12 real-daemon tests and the F53 ProbeEgress step
++          # must test the image this run ships. Build it once and export
++          # its ID (sha256:<64 hex>) for the steps below; the F12 tests
++          # accept only that bare ID form and fail hard without it.
+           docker build -f deploy/sandbox/Dockerfile -t summa42-sandbox:ci .
+           digest="$(docker image inspect --format '{{.Id}}' summa42-sandbox:ci)"
++          echo "SUMMA42_OCI_TEST_IMAGE=$digest" >> "$GITHUB_ENV"
++      - run: go test -tags=oci ./internal/teb ./internal/ghtriage ./tests/acceptance -run 'TestOCIBypass|TestOCIEnforcedProxyTopology|TestReviewedFailureSemantics/[Cc]apability|TestFreezeKillsSandbox|TestContainmentOrBudgetExhaustionKillsSandbox|TestBoxCrashLeavesNoRunningSandbox|TestAgentCanBuildAndRunTestsInside|TestPaidProfileRefusedWithoutMoneyLedger' -count=1 -v
++      - name: F12 real-daemon OCI tests (agent build/commit, credential and egress containment)
++        run: go test -tags=oci ./internal/ghtriage -run 'TestOCIAgentBuildsGoModuleAndCommits|TestNoCredentialReachableInside|TestOnlyAllowlistedHostsReachable' -count=1 -v
++      - name: ProbeEgress against the real sandbox image (F53)
 +        shell: bash
 +        run: |
 +          set -euo pipefail
-+          # Same locally built image as the ProbeEgress step below; the
-+          # digest is the audited @sha256: reference the test consumes.
-+          docker build -f deploy/sandbox/Dockerfile -t summa42-sandbox:ci .
-+          digest="$(docker image inspect --format '{{.Id}}' summa42-sandbox:ci)"
-+          SUMMA42_OCI_TEST_IMAGE="$digest" go test -tags=oci ./internal/ghtriage -run 'TestOCIAgentBuildsGoModuleAndCommits|TestNoCredentialReachableInside|TestOnlyAllowlistedHostsReachable' -count=1 -v
-       - name: ProbeEgress against the real sandbox image (F53)
-         shell: bash
-         run: |
++          # Reuse the image built above (SUMMA42_OCI_TEST_IMAGE); do not
++          # rebuild, so the probe and F12 test the identical image ID.
++          digest="$SUMMA42_OCI_TEST_IMAGE"
+           # The probe opens the Owner Box, which needs an initialized home.
+           tmp="$(mktemp -d)"
+           trap 'rm -rf "$tmp"' EXIT
