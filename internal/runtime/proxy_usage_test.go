@@ -189,3 +189,44 @@ func TestProxyFetchEvidenceStoresImmutableAgentFetchV1(t *testing.T) {
 		t.Fatalf("unexpected evidence object: %+v", obj)
 	}
 }
+
+// F19: settlement itself must survive a cancelled caller context (client
+// disconnect mid-SSE cancels r.Context() before the handler settles), so
+// the reservation leaves HELD and the usage row records UNKNOWN instead
+// of staying RESERVED.
+func TestProxyUsageSinkSettleSurvivesCancelledContext(t *testing.T) {
+	box, _, attempt, _ := openProxyUsageBox(t)
+	sink := box.ProxyUsageSink()
+	ctx := context.Background()
+
+	resID, err := sink.ReserveRequest(ctx, attempt.ID, "anthropic", string(resources.CostPrepaidQuota))
+	if err != nil {
+		t.Fatalf("reserve: %v", err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := sink.SettleRequest(cancelled, attempt.ID, resID, "anthropic", 0, 0, "UNKNOWN"); err != nil {
+		t.Fatalf("settle on cancelled context: %v (reservation would stay HELD, usage row RESERVED)", err)
+	}
+
+	var usageStatus string
+	if err := box.Store.DB().QueryRowContext(ctx,
+		`SELECT status FROM proxy_usage WHERE reservation_id = ?`, resID).Scan(&usageStatus); err != nil {
+		t.Fatal(err)
+	}
+	if usageStatus != "UNKNOWN" {
+		t.Fatalf("proxy_usage status = %q, want UNKNOWN", usageStatus)
+	}
+	var reservationState string
+	if err := box.Store.DB().QueryRowContext(ctx,
+		`SELECT state FROM resource_reservations WHERE reservation_id = ?`, resID).Scan(&reservationState); err != nil {
+		t.Fatal(err)
+	}
+	if reservationState == string(domain.ReservationHeld) {
+		t.Fatalf("reservation state = %q, must not stay HELD after settlement", reservationState)
+	}
+	if reservationState != string(domain.ReservationUnresolved) {
+		t.Fatalf("reservation state = %q, want UNRESOLVED for UNKNOWN settlement", reservationState)
+	}
+}

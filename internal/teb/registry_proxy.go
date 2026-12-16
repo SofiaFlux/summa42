@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -101,6 +102,21 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 		return
 	}
 
+	// F19: same ErrAbortHandler safety net as the agentic proxy: a
+	// client disconnect during the body copy panics out of
+	// ReverseProxy.ServeHTTP, skipping the settle below and leaving
+	// the reservation HELD. The deferred settle records UNKNOWN and
+	// lets the panic continue to the HTTP server.
+	settled := false
+	defer func() {
+		if settled {
+			return
+		}
+		log.Printf("summa42 registry proxy stream aborted before settlement: attempt=%s reservation=%s kind=%s; settling UNKNOWN",
+			rp.attemptID, resID, kind)
+		settleProxyRequest(r.Context(), rp.sink, rp.attemptID, resID, kind, 0, 0, "UNKNOWN")
+	}()
+
 	capW := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	var transportFailed bool
 	proxy := &httputil.ReverseProxy{
@@ -126,7 +142,8 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 	} else if capW.status >= 400 {
 		status = "UPSTREAM_ERROR"
 	}
-	_ = rp.sink.SettleRequest(r.Context(), rp.attemptID, resID, kind, 0, 0, status)
+	settleProxyRequest(r.Context(), rp.sink, rp.attemptID, resID, kind, 0, 0, status)
+	settled = true
 }
 
 func (rp *registryProxy) allowedPackage(pkg string) bool {
@@ -146,7 +163,9 @@ func (rp *registryProxy) deny(ctx context.Context, w http.ResponseWriter, target
 	if target == "" {
 		target = "registry"
 	}
-	_ = rp.sink.RecordEgressDenied(ctx, rp.attemptID, target, reason)
+	if err := rp.sink.RecordEgressDenied(ctx, rp.attemptID, target, reason); err != nil {
+		log.Printf("summa42 registry proxy: recording denied egress signal failed: attempt=%s target=%s reason=%q: %v", rp.attemptID, target, reason, err)
+	}
 	http.Error(w, reason, http.StatusForbidden)
 }
 

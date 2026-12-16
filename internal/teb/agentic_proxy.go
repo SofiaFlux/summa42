@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -263,11 +264,36 @@ func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// F19: settlement is deferred as a safety net, not only run after
+	// ServeHTTP returns. httputil.ReverseProxy panics with
+	// http.ErrAbortHandler when copying the response body fails, which
+	// is exactly what a client disconnect mid-stream causes; the HTTP
+	// server recovers that panic silently, so code after ServeHTTP
+	// never ran and the reservation stayed HELD. The deferred settle
+	// runs during unwind, records UNKNOWN (the stream did not complete,
+	// so usage is unknown), and lets the panic continue to the server.
+	var meter *usageMeter
+	var transportFailed bool
+	settled := false
+	defer func() {
+		if settled {
+			return
+		}
+		var inTokens, outTokens int64
+		if meter != nil {
+			inTokens, outTokens, _ = meter.result(http.StatusOK, true)
+		}
+		log.Printf("summa42 proxy stream aborted before settlement: attempt=%s reservation=%s provider=%s; settling UNKNOWN",
+			p.cfg.AttemptID, resID, route.Provider)
+		settleProxyRequest(r.Context(), p.cfg.UsageSink, p.cfg.AttemptID, resID, route.Provider, inTokens, outTokens, "UNKNOWN")
+	}()
+
 	var bearer string
 	if route.TokenProvider != nil {
 		tok, tokErr := route.TokenProvider.Token(r.Context())
 		if tokErr != nil || strings.TrimSpace(tok) == "" {
-			_ = p.cfg.UsageSink.SettleRequest(r.Context(), p.cfg.AttemptID, resID, route.Provider, 0, 0, "UNKNOWN")
+			settleProxyRequest(r.Context(), p.cfg.UsageSink, p.cfg.AttemptID, resID, route.Provider, 0, 0, "UNKNOWN")
+			settled = true
 			http.Error(w, "upstream credential unavailable", http.StatusBadGateway)
 			return
 		}
@@ -276,8 +302,6 @@ func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	r.Body = http.MaxBytesReader(w, r.Body, p.cfg.MaxBodyBytes)
 	capW := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	var transportFailed bool
-	var meter *usageMeter
 
 	rp := &httputil.ReverseProxy{
 		Transport:     route.Transport,
@@ -323,14 +347,54 @@ func (p *AgenticProxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	} else if capW.status >= 400 {
 		settleStatus = "UPSTREAM_ERROR"
 	}
-	_ = p.cfg.UsageSink.SettleRequest(r.Context(), p.cfg.AttemptID, resID, route.Provider, inTokens, outTokens, settleStatus)
+	settleProxyRequest(r.Context(), p.cfg.UsageSink, p.cfg.AttemptID, resID, route.Provider, inTokens, outTokens, settleStatus)
+	settled = true
+}
+
+// settlementTimeout bounds one detached settlement (and its failure
+// signal). Settlement is a single DB transaction; 10 s is generous for it
+// and still keeps a stuck store from pinning the handler goroutine.
+const settlementTimeout = 10 * time.Second
+
+// settleProxyRequest settles one proxy reservation on a context detached
+// from the client request (F19). A client that disconnects mid-stream
+// cancels r.Context(); settling on that context made the store
+// transaction fail, leaving the reservation HELD and the usage row
+// RESERVED, so an agent could dodge token metering by closing early.
+// context.WithoutCancel keeps the context values but drops cancellation,
+// and the timeout bounds the detached work.
+//
+// A settlement error is never discarded: it is logged and raised as a
+// signal through RecordEgressDenied, the only signal channel teb has
+// (the runtime sink turns it into a containment signal). Host and reason
+// are stable (provider and status only, no error text) so the runtime
+// dedup collapses repeated failures into one signal event instead of
+// escalating containment on every retry.
+func settleProxyRequest(ctx context.Context, sink ProxyUsageSink, attemptID, reservationID domain.ID, provider string, inTokens, outTokens int64, status string) {
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settlementTimeout)
+	err := sink.SettleRequest(settleCtx, attemptID, reservationID, provider, inTokens, outTokens, status)
+	cancel()
+	if err == nil {
+		return
+	}
+	log.Printf("summa42 proxy settlement failed: attempt=%s reservation=%s provider=%s status=%s: %v",
+		attemptID, reservationID, provider, status, err)
+	signalCtx, signalCancel := context.WithTimeout(context.WithoutCancel(ctx), settlementTimeout)
+	defer signalCancel()
+	reason := fmt.Sprintf("proxy settlement failed for provider %s with status %s; reservation may stay HELD", provider, status)
+	if sigErr := sink.RecordEgressDenied(signalCtx, attemptID, "proxy_settlement", reason); sigErr != nil {
+		log.Printf("summa42 proxy settlement signal failed: attempt=%s reservation=%s provider=%s status=%s: %v",
+			attemptID, reservationID, provider, status, sigErr)
+	}
 }
 
 func (p *AgenticProxy) deny(ctx context.Context, w http.ResponseWriter, target, reason string, code int) {
 	if target == "" {
 		target = "proxy"
 	}
-	_ = p.cfg.UsageSink.RecordEgressDenied(ctx, p.cfg.AttemptID, target, reason)
+	if err := p.cfg.UsageSink.RecordEgressDenied(ctx, p.cfg.AttemptID, target, reason); err != nil {
+		log.Printf("summa42 proxy: recording denied egress signal failed: attempt=%s target=%s reason=%q: %v", p.cfg.AttemptID, target, reason, err)
+	}
 	http.Error(w, reason, code)
 }
 

@@ -632,3 +632,159 @@ func TestSSEFirstEventArrivesWhileUpstreamHoldsStream(t *testing.T) {
 		t.Fatalf("first SSE event = %q, want message_start event", first.text)
 	}
 }
+
+// ctxSensitiveSink mirrors the real Box sink: settlement runs a DB
+// transaction (Store.WithTx -> BeginTx(ctx)), so a cancelled context makes
+// SettleRequest fail and record nothing, leaving the reservation HELD and
+// the usage row RESERVED. A fake that ignores ctx would mask F19.
+type ctxSensitiveSink struct {
+	mu          sync.Mutex
+	settleErr   error
+	settlements []settledCall
+	denied      []deniedEvent
+}
+
+func (s *ctxSensitiveSink) ReserveRequest(context.Context, domain.ID, string, string) (domain.ID, error) {
+	return domain.ID("res-1"), nil
+}
+
+func (s *ctxSensitiveSink) SettleRequest(ctx context.Context, attemptID, reservationID domain.ID, provider string, inTokens, outTokens int64, status string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.settleErr != nil {
+		return s.settleErr
+	}
+	s.settlements = append(s.settlements, settledCall{
+		attemptID: attemptID, reservationID: reservationID, provider: provider,
+		inTokens: inTokens, outTokens: outTokens, status: status,
+	})
+	return nil
+}
+
+func (s *ctxSensitiveSink) RecordEgressDenied(_ context.Context, attemptID domain.ID, host, reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.denied = append(s.denied, deniedEvent{attemptID: attemptID, host: host, reason: reason})
+	return nil
+}
+
+func (s *ctxSensitiveSink) snapshot() ([]settledCall, []deniedEvent) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]settledCall(nil), s.settlements...), append([]deniedEvent(nil), s.denied...)
+}
+
+// F19: the client closes mid-stream. Settlement must still run (on a
+// context detached from the cancelled request) and record UNKNOWN, so the
+// reservation does not stay HELD and metering cannot be dodged by an
+// early close.
+func TestEarlyDisconnectSettlesUnknown(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpstream := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	defer releaseUpstream()
+
+	sink := &ctxSensitiveSink{}
+	_, client := startTestAgenticProxy(t, upstream.URL, sink)
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
+		"http://unix/provider/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading first SSE event: %v", err)
+		}
+		if line == "\n" {
+			break
+		}
+	}
+	// Client disconnects mid-stream: cancel the request and close the body
+	// while the upstream still holds the stream open.
+	cancelReq()
+	_ = resp.Body.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		settlements, _ := sink.snapshot()
+		if len(settlements) >= 1 {
+			if settlements[0].status != "UNKNOWN" {
+				t.Fatalf("settlement status = %q, want UNKNOWN after early disconnect (%+v)", settlements[0].status, settlements[0])
+			}
+			if settlements[0].reservationID != "res-1" {
+				t.Fatalf("settled reservation = %q, want res-1", settlements[0].reservationID)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no settlement recorded within 5s of client disconnect: reservation stays HELD and usage row stays RESERVED (settlement ran on the cancelled request context and its error was discarded)")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// F19: a settlement error must not be discarded with `_ =`. It is logged
+// and raised as a signal through the sink's denied-egress channel (the
+// only signal path teb has), with a stable host/reason so the runtime
+// dedup collapses repeats.
+func TestSettlementFailureRaisesSignal(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"usage":{"input_tokens":3,"output_tokens":2}}`)
+	}))
+	defer upstream.Close()
+
+	sink := &ctxSensitiveSink{settleErr: errors.New("settlement store unavailable")}
+	_, client := startTestAgenticProxy(t, upstream.URL, sink)
+
+	resp, err := client.Post("http://unix/provider/anthropic/v1/messages", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, denied := sink.snapshot()
+		for _, ev := range denied {
+			if ev.host == "proxy_settlement" && strings.Contains(ev.reason, "settlement failed") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no settlement-failure signal recorded within 5s, denied events = %+v (settlement error discarded)", denied)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
