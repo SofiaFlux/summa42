@@ -26,6 +26,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/adoreview"
 	"github.com/SofiaFlux/summa42/internal/bootstrap"
 	"github.com/SofiaFlux/summa42/internal/capabilities"
+	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/control"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
@@ -2015,6 +2016,85 @@ func parseGHTriageReviewFlagsCtx(ctx context.Context, args []string) (domain.ID,
 	return domain.ID(strings.TrimSpace(mission)), modelConfig, nil
 }
 
+// manifestScopeResolver is the F51 verified-manifest lookup for the
+// planner and plan review: for a GitHub repository it returns the scope
+// fields of the signed manifest that binds it, as the AgenticConfig the
+// implementation stage would enforce (projectAgenticImplementConfig builds
+// the full config by local path; planning and review know only the
+// repository identity, and OwnerScope reads only these fields).
+//
+// Every active project's manifest is verified on first use, mirroring
+// F13: a manifest that cannot be verified is an error, never a silent
+// "no manifest", because the binding itself comes from that manifest.
+// A repository no agentic manifest binds resolves to nil, nil: the
+// implementation stage would run it with no manifest constraint either,
+// so there is no manifest scope to check sub-tasks against. A repository
+// bound by two agentic manifests is ambiguous and also an error. The
+// result is cached for the life of the command; the manifest present at
+// implementation time still governs the write. Repository identity is
+// normalized (trimmed, lower-cased) on both the manifest side and the
+// lookup side, because GitHub owner/name is case-insensitive and a
+// case-only mismatch must not silently resolve to "no manifest".
+func manifestScopeResolver(box *summa42runtime.Box, home string) ghtriage.ManifestResolver {
+	var mu sync.Mutex
+	var scopes map[string]*ghtriage.AgenticConfig
+	var loadErr error
+	loaded := false
+	return func(ctx context.Context, repository string) (*ghtriage.AgenticConfig, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !loaded {
+			loaded = true
+			scopes, loadErr = loadManifestScopes(ctx, box, home)
+		}
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		return scopes[strings.ToLower(strings.TrimSpace(repository))], nil
+	}
+}
+
+func loadManifestScopes(ctx context.Context, box *summa42runtime.Box, home string) (map[string]*ghtriage.AgenticConfig, error) {
+	projects, err := project.New(box.Store, clock.System{}).List(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list projects for manifest scope: %w", err)
+	}
+	eng, _, err := project.LoadActivePolicyEngine(ctx, box.Store)
+	if err != nil {
+		return nil, fmt.Errorf("load active policy engine for manifest scope: %w", err)
+	}
+	scopes := map[string]*ghtriage.AgenticConfig{}
+	for _, proj := range projects {
+		if proj.State != project.StateActive || strings.TrimSpace(proj.ManifestSHA256) == "" {
+			continue
+		}
+		_, m, _, err := project.New(box.Store, clock.System{}).VerifyActiveManifest(ctx, home, proj.Slug, eng)
+		if err != nil {
+			return nil, fmt.Errorf("verify active manifest for project %s: %w", proj.Slug, err)
+		}
+		if m.EffectiveAgenticMode() == project.AgenticOff {
+			continue
+		}
+		for _, r := range m.Repositories {
+			if r.Host != project.HostGitHub {
+				continue
+			}
+			identity := strings.ToLower(strings.TrimSpace(r.Repository))
+			if _, dup := scopes[identity]; dup {
+				return nil, fmt.Errorf("repository %s is bound by more than one agentic manifest", r.Repository)
+			}
+			scopes[identity] = &ghtriage.AgenticConfig{
+				Mode:            m.EffectiveAgenticMode(),
+				AllowedPaths:    append([]string(nil), r.AllowedPaths...),
+				AllowedPrefixes: append([]string(nil), r.AllowedPrefixes...),
+				PipelinePaths:   append([]string(nil), r.PipelinePaths...),
+				Greenfield:      r.Sandbox.Greenfield,
+			}
+		}
+	}
+	return scopes, nil
+}
+
 // plannerConfig reserves tick budget by the operator's --model-timeout.
 func plannerConfig(modelConfig climodel.Config) ghtriage.PlannerConfig {
 	return ghtriage.PlannerConfig{ModelTimeout: modelConfig.Timeout}
@@ -2084,7 +2164,8 @@ func runGHPlan(ctx context.Context, args []string) error {
 	defer box.Close()
 	adapter = adapter.WithLedger(box.Store, "plan", "")
 	planner := ghtriage.NewPlanner(box.WorkflowCases(),
-		box.Execution, box.Verification, box.Evidence, adapter)
+		box.Execution, box.Verification, box.Evidence, adapter).
+		WithManifestResolver(manifestScopeResolver(box, home))
 	planner.SetConfig(plannerConfig(modelConfig))
 	if grounding != nil {
 		if err := planner.SetGrounding(*grounding); err != nil {

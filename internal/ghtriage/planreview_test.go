@@ -3,6 +3,7 @@ package ghtriage_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
@@ -227,8 +228,8 @@ func TestPlanReviewRejectsContextHashDriftBeforeModel(t *testing.T) {
 // F02: a stored plan carrying sub_tasks (the shape a pre-F49 plan has) is
 // no longer held before any model call. The review proceeds to the model
 // and hands the case to implementation, where the unified owner scope
-// gates the fan-out; the plan-review stage itself does not scope-check
-// sub-tasks.
+// gates the fan-out; without a manifest resolver wired (F51), the
+// plan-review stage itself does not scope-check sub-tasks.
 func TestPlanReviewReviewsStoredSubTasksPlan(t *testing.T) {
 	f, model := readyPlanReview(t, true)
 	plan, _ := storedPlan(t, f)
@@ -399,4 +400,111 @@ func storedPlanBase(t *testing.T, f *driverFixture) string {
 		t.Fatalf("stored plan base: %q %v", plan.Source.BaseSHA, err)
 	}
 	return plan.Source.BaseSHA
+}
+
+// TestPlanReviewRejectsSubTaskOutsideManifestScope (F51): the same
+// out-of-manifest plan, stored by bypassing the planner, is rejected at
+// plan review before any review model call or Attempt starts. The case is
+// held with a reason naming the path, like a stale-base plan.
+func TestPlanReviewRejectsSubTaskOutsideManifestScope(t *testing.T) {
+	f, model := readyPlanReview(t, true)
+	plan, _ := storedPlan(t, f)
+	// groundingFixture's contract allows code.go and code_test.go; the
+	// manifest below allows only code.go.
+	plan.SubTasks = []ghtriage.PlanSubTask{{Objective: "Write the tests", DoneWhen: "code_test.go exists", AllowedPaths: []string{"code_test.go"}}}
+	raw, err := plan.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := f.evidenceStore.Put(f.ctx, strings.NewReader(string(raw)), evidence.Metadata{Kind: ghtriage.KindPlan, MediaType: "application/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := f.cases.ListAssessments(f.ctx, plan.CaseID)
+	if err != nil || len(records) == 0 {
+		t.Fatalf("records %+v %v", records, err)
+	}
+	var req workflowcase.AssessmentRequest
+	if err := json.Unmarshal([]byte(records[0].RequestJSON), &req); err != nil {
+		t.Fatal(err)
+	}
+	req.Assessment.EvidenceIDs = []string{string(object.ID)}
+	changed, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE workflow_assessments SET request_json=? WHERE assessment_id=?`, string(changed), records[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	var gotRepo string
+	reviewer := ghtriage.NewPlanReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model).
+		WithManifestResolver(manifestResolverForTest(&ghtriage.AgenticConfig{
+			Mode: "required", AllowedPaths: []string{"code.go"},
+		}, &gotRepo))
+	out, err := reviewer.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Failures) != 0 || out.Held != 1 {
+		t.Fatalf("out-of-manifest plan must be held at review: %+v", out)
+	}
+	if model.calls != 0 {
+		t.Fatalf("review model called %d times for a doomed plan, want 0", model.calls)
+	}
+	if gotRepo != "o/r" {
+		t.Fatalf("manifest resolver asked for repository %q, want o/r", gotRepo)
+	}
+	if f.caseState(t, fixtureRevision) != string(workflowcase.Blocked) {
+		t.Fatalf("out-of-manifest plan not held: %s", f.caseState(t, fixtureRevision))
+	}
+	if !hasAssessmentReason(t, f, "plan-review:sub-task-outside-manifest-scope:code_test.go") {
+		t.Fatal("hold does not name the out-of-manifest sub-task path")
+	}
+}
+
+// TestPlanReviewManifestResolverErrorFailsClosed (F51): an unverifiable
+// manifest fails the review tick for the case without a model call,
+// instead of holding the case or skipping the scope check.
+func TestPlanReviewManifestResolverErrorFailsClosed(t *testing.T) {
+	f, model := readyPlanReview(t, true)
+	plan, _ := storedPlan(t, f)
+	plan.SubTasks = []ghtriage.PlanSubTask{{Objective: "Write the tests", DoneWhen: "code_test.go exists", AllowedPaths: []string{"code_test.go"}}}
+	raw, err := plan.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	object, err := f.evidenceStore.Put(f.ctx, strings.NewReader(string(raw)), evidence.Metadata{Kind: ghtriage.KindPlan, MediaType: "application/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := f.cases.ListAssessments(f.ctx, plan.CaseID)
+	if err != nil || len(records) == 0 {
+		t.Fatalf("records %+v %v", records, err)
+	}
+	var req workflowcase.AssessmentRequest
+	if err := json.Unmarshal([]byte(records[0].RequestJSON), &req); err != nil {
+		t.Fatal(err)
+	}
+	req.Assessment.EvidenceIDs = []string{string(object.ID)}
+	changed, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE workflow_assessments SET request_json=? WHERE assessment_id=?`, string(changed), records[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	reviewer := ghtriage.NewPlanReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model).
+		WithManifestResolver(func(context.Context, string) (*ghtriage.AgenticConfig, error) {
+			return nil, errors.New("manifest digest mismatch")
+		})
+	out, err := reviewer.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Failures) != 1 || !strings.Contains(out.Failures[0], "manifest digest mismatch") || model.calls != 0 {
+		t.Fatalf("unverifiable manifest must fail review closed before the model: %+v calls=%d", out, model.calls)
+	}
+	if f.caseState(t, fixtureRevision) != string(workflowcase.Active) {
+		t.Fatalf("config error must not hold the case: %s", f.caseState(t, fixtureRevision))
+	}
 }

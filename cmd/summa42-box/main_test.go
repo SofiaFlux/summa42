@@ -2,14 +2,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/adomcp"
 	"github.com/SofiaFlux/summa42/internal/capabilities"
+	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
+	"github.com/SofiaFlux/summa42/internal/project"
+	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 )
 
 type lifecycleControlServer struct {
@@ -142,5 +150,118 @@ func TestAssessConfiguredProviders(t *testing.T) {
 	assessor.names = nil
 	if err := assessConfiguredProviders(t.Context(), assessor, nil); err != nil || len(assessor.names) != 0 {
 		t.Fatalf("assessed disabled provider: %v, %v", assessor.names, err)
+	}
+}
+
+// TestManifestScopeResolverVerifiedManifest (F51): the planner/plan-review
+// wiring resolves a repository to its signed manifest's scope fields, an
+// unbound repository to nil, and a manifest that no longer verifies to an
+// error (fail closed, F13) instead of a silent nil.
+func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	ctx := context.Background()
+	slug := "scopeproj"
+	digest := strings.Repeat("e", 64)
+	wsRoot := filepath.Join(f.home, "ws", slug)
+	repoDir := filepath.Join(f.home, "repos", slug)
+	credFile := filepath.Join(f.home, "cred_"+slug)
+	for _, d := range []string{wsRoot, repoDir, filepath.Join(f.home, "projects", slug)} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(credFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := project.NewCreateCommand(f.owner, domain.ID(f.collectiveID), slug, slug, "create "+slug, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proj, err := f.projects.CreateSigned(ctx, cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawManifest, err := json.MarshalIndent(map[string]any{
+		"schema_version": 1,
+		"project":        slug,
+		"agentic":        "required",
+		"sandbox_image":  "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		"sandbox_limits": map[string]any{
+			"pids": 128, "memory_bytes": 1073741824, "cpus": 1.5,
+			"tmpfs_bytes": 268435456, "workspace_quota_bytes": 536870912,
+			"max_attempt_wall_time": "1h",
+		},
+		"data_class":     "public",
+		"workspace_root": wsRoot,
+		"repositories": []map[string]any{{
+			"id": "main", "host": "github", "repository": "SofiaFlux/" + slug,
+			"local_path": repoDir, "base_branch": "main", "credential_file": credFile,
+			"allowed_prefixes": []string{"internal/"},
+			"pipeline_paths":   []string{"ci.yml"},
+		}},
+		"models": map[string]any{
+			"producer": map[string]any{"binary": "claude", "user": "nobody", "timeout": "10m", "zdr": true},
+			"reviewer": map[string]any{"binary": "codex", "user": "daemon", "timeout": "10m", "zdr": true},
+		},
+		"limits": map[string]any{"max_steps": 3, "remaining_budget": 10, "max_repairs": 1},
+	}, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(f.home, "projects", slug, "project.json")
+	if err := os.WriteFile(manifestPath, rawManifest, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, mDigest, err := project.LoadManifestFile(f.home, slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aCmd, err := project.NewApplyCommand(f.owner, domain.ID(f.collectiveID), proj.ID, slug, mDigest, "apply", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.projects.ApplyManifestSigned(ctx, aCmd); err != nil {
+		t.Fatal(err)
+	}
+	material, err := loadStartupMaterial(ctx, f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := summa42runtime.Open(ctx, summa42runtime.Config{
+		StatePath: f.cfg.DatabasePath, EvidencePath: f.cfg.EvidencePath,
+		CollectiveID: domain.ID(f.collectiveID), OwnerPrincipalID: f.cfg.OwnerPrincipalID,
+		PolicyEngine: material.policyEngine,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = box.Close() })
+
+	resolve := manifestScopeResolver(box, f.home)
+	scope, err := resolve(ctx, "SofiaFlux/"+slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scope == nil || scope.Mode != "required" ||
+		!slices.Equal(scope.AllowedPrefixes, []string{"internal/"}) ||
+		!slices.Equal(scope.PipelinePaths, []string{"ci.yml"}) {
+		t.Fatalf("resolved scope = %+v", scope)
+	}
+	// GitHub repository identity is case-insensitive: a lookup with
+	// different case and surrounding whitespace resolves the same scope.
+	if variant, err := resolve(ctx, "  sofiaflux/SCOPEPROJ\t"); err != nil || variant != scope {
+		t.Fatalf("case/whitespace variant = %+v, %v; want same scope as canonical lookup", variant, err)
+	}
+	if scope, err := resolve(ctx, "SofiaFlux/unbound"); err != nil || scope != nil {
+		t.Fatalf("unbound repository = %+v, %v; want nil, nil", scope, err)
+	}
+
+	// Corrupt the applied manifest: a fresh resolver must error, not
+	// report the repository as unbound.
+	if err := os.WriteFile(manifestPath, append(rawManifest, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manifestScopeResolver(box, f.home)(ctx, "SofiaFlux/"+slug); err == nil {
+		t.Fatal("unverifiable manifest resolved without error; want fail closed")
 	}
 }

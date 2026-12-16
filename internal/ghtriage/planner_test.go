@@ -247,3 +247,83 @@ func TestSubTaskPathOutsidePlanScopeRejectedAtPlanning(t *testing.T) {
 		t.Fatalf("rejected plan stored %d assessments", n)
 	}
 }
+
+// manifestResolverForTest returns a ManifestResolver that records the
+// repository it was asked for and always answers manifest (nil means no
+// verified agentic manifest binds the repository).
+func manifestResolverForTest(manifest *ghtriage.AgenticConfig, gotRepo *string) ghtriage.ManifestResolver {
+	return func(_ context.Context, repository string) (*ghtriage.AgenticConfig, error) {
+		if gotRepo != nil {
+			*gotRepo = repository
+		}
+		return manifest, nil
+	}
+}
+
+// TestPlannerRejectsSubTaskOutsideManifestScope (F51): a sub-task inside the
+// plan contract (groundingFixture allows code.go and code_test.go) but
+// outside the verified manifest scope (only code.go) is rejected at
+// planning, before the plan is stored and before any review model call or
+// Attempt. Before F51 this plan passed planning and plan review and failed
+// only at the fan-out pre-check.
+func TestPlannerRejectsSubTaskOutsideManifestScope(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	model.output = ghtriage.PlanOutput{
+		Summary: "Split the work",
+		Steps:   []ghtriage.PlanStep{{Objective: "Do the work", DoneWhen: "Tests pass"}},
+		SubTasks: []ghtriage.PlanSubTask{
+			{Objective: "Write the tests", DoneWhen: "code_test.go exists", AllowedPaths: []string{"code_test.go"}},
+		},
+	}
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	var gotRepo string
+	planner.WithManifestResolver(manifestResolverForTest(&ghtriage.AgenticConfig{
+		Mode: "required", AllowedPaths: []string{"code.go"},
+	}, &gotRepo))
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Planned != 0 || len(result.Failures) != 1 {
+		t.Fatalf("out-of-manifest sub_task plan must fail at planning once: %+v", result)
+	}
+	if !strings.Contains(result.Failures[0], "code_test.go") || !strings.Contains(result.Failures[0], "outside the manifest scope") {
+		t.Fatalf("failure must name the out-of-manifest path: %q", result.Failures[0])
+	}
+	if gotRepo != "o/r" {
+		t.Fatalf("manifest resolver asked for repository %q, want o/r", gotRepo)
+	}
+	if n := f.assessmentCount(t, fixtureRevision); n != 0 {
+		t.Fatalf("rejected plan stored %d assessments; review must never see it", n)
+	}
+}
+
+// TestPlannerManifestResolverErrorFailsClosed (F51): a manifest that was
+// expected but cannot be verified is an internal-class failure, never a
+// silently skipped check and never counted against the case.
+func TestPlannerManifestResolverErrorFailsClosed(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	model.output.SubTasks = []ghtriage.PlanSubTask{
+		{Objective: "Write the tests", DoneWhen: "code_test.go exists", AllowedPaths: []string{"code_test.go"}},
+	}
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	planner.WithManifestResolver(func(context.Context, string) (*ghtriage.AgenticConfig, error) {
+		return nil, errors.New("manifest digest mismatch")
+	})
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Planned != 0 || len(result.Failures) != 1 || !strings.Contains(result.Failures[0], "manifest digest mismatch") {
+		t.Fatalf("unverifiable manifest must fail planning closed: %+v", result)
+	}
+	if n := f.assessmentCount(t, fixtureRevision); n != 0 {
+		t.Fatalf("plan stored despite unverifiable manifest: %d assessments", n)
+	}
+}
