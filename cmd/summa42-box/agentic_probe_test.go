@@ -118,13 +118,14 @@ EOF
   inspect)
     last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace' | sed 's/^src=//;s/,dst=.*//' || true)
     if [ -n "${proxy_src}" ]; then
       cat <<EOF
-[{"Id":"cid-probe-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"` + probeWs + `","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
+[{"Id":"cid-probe-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"${ws_src}","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
 EOF
     else
       cat <<EOF
-[{"Id":"cid-probe-1","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"` + probeWs + `","Destination":"/workspace","RW":true}]}]
+[{"Id":"cid-probe-1","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"${ws_src}","Destination":"/workspace","RW":true}]}]
 EOF
     fi
     ;;
@@ -201,13 +202,14 @@ EOF
   inspect)
     last_create=$(grep '^create ' "` + dockerLog + `" | tail -n1 || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
+    ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace' | sed 's/^src=//;s/,dst=.*//' || true)
     if [ -n "${proxy_src}" ]; then
       cat <<EOF
-[{"Id":"cid-egress-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1000000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"` + ws + `","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
+[{"Id":"cid-egress-1","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":128,"Memory":1073741824,"MemorySwap":1073741824,"NanoCpus":1000000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=268435456,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"${ws_src}","Destination":"/workspace","RW":true},{"Type":"bind","Source":"${proxy_src}","Destination":"/run/s42-proxy","RW":false}]}]
 EOF
     else
       cat <<EOF
-[{"Id":"cid-egress-1","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"` + ws + `","Destination":"/workspace","RW":true}]}]
+[{"Id":"cid-egress-1","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[]},"Mounts":[{"Type":"bind","Source":"${ws_src}","Destination":"/workspace","RW":true}]}]
 EOF
     fi
     ;;

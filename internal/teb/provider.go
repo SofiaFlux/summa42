@@ -49,6 +49,18 @@ type ExecutionRequest struct {
 	NetworkName string
 	Limits      ResourceLimits
 	Environment map[string]string
+	// ContainerUser, when set, is the exact --user value. Only
+	// "65532:65532" (the sandbox UID) and, solely for the F12 ownership
+	// helper (Role "ownership" with CapAdd exactly CHOWN+DAC_READ_SEARCH),
+	// "0:0" are accepted; anything else is refused when the container
+	// arguments are built. Empty keeps the profile default (the NonRoot
+	// guarantee pins 65532:65532).
+	ContainerUser string
+	// CapAdd lists extra Linux capabilities granted on top of
+	// --cap-drop=ALL. It is accepted only for the F12 ownership helper
+	// and only as exactly [CHOWN DAC_READ_SEARCH]; any other non-empty
+	// value is refused.
+	CapAdd []string
 	// WallTime, when positive, is handed to the audited entrypoint as
 	// S42_WALL_SECONDS so the container kills its own process group before the
 	// host-side Attempt context fires.

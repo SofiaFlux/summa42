@@ -69,8 +69,13 @@ func (p *DockerProvider) Execute(ctx context.Context, req ExecutionRequest) (Exe
 	if req.Profile.Guarantees[GuaranteeNoNewPrivileges] {
 		evidence = append(evidence, "flag:--security-opt=no-new-privileges")
 	}
-	if req.Profile.Guarantees[GuaranteeNonRoot] {
+	if req.ContainerUser != "" {
+		evidence = append(evidence, "flag:--user="+req.ContainerUser)
+	} else if req.Profile.Guarantees[GuaranteeNonRoot] {
 		evidence = append(evidence, "flag:--user=65532:65532")
+	}
+	for _, capability := range req.CapAdd {
+		evidence = append(evidence, "flag:--cap-add="+capability)
 	}
 	if req.Profile.Guarantees[GuaranteeNetworkIsolated] {
 		if req.NetworkName != "" {
@@ -125,6 +130,8 @@ func executionToOCIRequest(req ExecutionRequest) OCIRequest {
 		NetworkName:       req.NetworkName,
 		Limits:            req.Limits,
 		Environment:       req.Environment,
+		ContainerUser:     req.ContainerUser,
+		CapAdd:            req.CapAdd,
 		WallTime:          req.WallTime,
 	}
 }

@@ -123,7 +123,16 @@ EOF
     # carries one, so the pre-start inspect sees the same mounts the
     # agent container was created with.
     plan_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
-    if [ -n "$out_src" ]; then
+    # F12 ownership/cleanup helpers: exactly /workspace + /out, both rw.
+    if printf '%s\n' "$last_create" | grep -q -- '--label=summa42.role=ownership'; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"0:0","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":["CAP_CHOWN","CAP_DAC_READ_SEARCH"],"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif printf '%s\n' "$last_create" | grep -q -- '--label=summa42.role=cleanup'; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif [ -n "$out_src" ]; then
       cat <<EOF
 [{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
 EOF
@@ -156,7 +165,15 @@ EOF
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    case "$last_create" in *--label=summa42.role=ownership*|*--label=summa42.role=cleanup*)
+      # F12 helpers: no-op success (real chown/emptying is tested in teb;
+      # deleting workspace contents here would break the export/agent mocks).
+      echo "OK"
+      exit 0
+      ;;
+    esac
     if [ -n "$out_src" ]; then
+      rm -f "$out_src/candidate.bundle"
       git -C "$ws_src" bundle create "$out_src/candidate.bundle" "` + cfg.Source.Commit + `..HEAD"
     elif [ -n "$proxy_src" ]; then
       # Verify real credential is NOT reachable inside env, proxy socket IS present & reachable,
@@ -276,7 +293,16 @@ EOF
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
     plan_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
-    if [ -n "$out_src" ]; then
+    # F12 ownership/cleanup helpers: exactly /workspace + /out, both rw.
+    if printf '%s\n' "$last_create" | grep -q -- '--label=summa42.role=ownership'; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"0:0","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":["CAP_CHOWN","CAP_DAC_READ_SEARCH"],"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif printf '%s\n' "$last_create" | grep -q -- '--label=summa42.role=cleanup'; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif [ -n "$out_src" ]; then
       cat <<EOF
 [{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
 EOF
@@ -299,7 +325,15 @@ EOF
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    case "$last_create" in *--label=summa42.role=ownership*|*--label=summa42.role=cleanup*)
+      # F12 helpers: no-op success (real chown/emptying is tested in teb;
+      # deleting workspace contents here would break the export/agent mocks).
+      echo "OK"
+      exit 0
+      ;;
+    esac
     if [ -n "$out_src" ]; then
+      rm -f "$out_src/candidate.bundle"
       git -C "$ws_src" bundle create "$out_src/candidate.bundle" "` + cfg.Source.Commit + `..HEAD"
     elif [ -n "$proxy_src" ]; then
       # The F01 egress probe (s42-probe-*) shares the proxy mount but is not
@@ -427,7 +461,16 @@ EOF
     # carries one, so the pre-start inspect sees the same mounts the
     # agent container was created with.
     plan_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
-    if [ -n "$out_src" ]; then
+    # F12 ownership/cleanup helpers: exactly /workspace + /out, both rw.
+    if printf '%s\n' "$last_create" | grep -q -- '--label=summa42.role=ownership'; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"0:0","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":["CAP_CHOWN","CAP_DAC_READ_SEARCH"],"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif printf '%s\n' "$last_create" | grep -q -- '--label=summa42.role=cleanup'; then
+      cat <<EOF
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":[]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
+EOF
+    elif [ -n "$out_src" ]; then
       cat <<EOF
 [{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
 EOF
@@ -462,7 +505,15 @@ EOF
     ws_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/workspace[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/run/s42-proxy' | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/out' | sed 's/^src=//;s/,dst=.*//' || true)
+    case "$last_create" in *--label=summa42.role=ownership*|*--label=summa42.role=cleanup*)
+      # F12 helpers: no-op success (real chown/emptying is tested in teb;
+      # deleting workspace contents here would break the export/agent mocks).
+      echo "OK"
+      exit 0
+      ;;
+    esac
     if [ -n "$out_src" ]; then
+      rm -f "$out_src/candidate.bundle"
       git -C "$ws_src" bundle create "$out_src/candidate.bundle" "` + commit + `..HEAD"
     elif [ -n "$proxy_src" ]; then
       if env | grep -q 'sk-ant-live-secret'; then echo "LEAKED_CREDENTIAL" >&2; exit 9; fi

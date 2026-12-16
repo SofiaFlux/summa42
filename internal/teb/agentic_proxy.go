@@ -106,6 +106,28 @@ func NewAgenticProxy(cfg AgenticProxyConfig) (*AgenticProxy, error) {
 	if len(cfg.Routes) == 0 {
 		return nil, errors.New("agentic proxy requires at least one route")
 	}
+	// Clone the routes before normalizing them: callers share one
+	// ProviderRoutes slice across concurrent fan-out attempts, and the
+	// normalization below must never write into the caller's slice.
+	routes := make([]ProxyRoute, len(cfg.Routes))
+	for i, r := range cfg.Routes {
+		if r.Upstream != nil {
+			upstream := *r.Upstream
+			r.Upstream = &upstream
+		}
+		if r.RequiredBetas != nil {
+			r.RequiredBetas = append([]string(nil), r.RequiredBetas...)
+		}
+		if r.AllowedPaths != nil {
+			allowed := make(map[string][]string, len(r.AllowedPaths))
+			for path, methods := range r.AllowedPaths {
+				allowed[path] = append([]string(nil), methods...)
+			}
+			r.AllowedPaths = allowed
+		}
+		routes[i] = r
+	}
+	cfg.Routes = routes
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaultMaxProxyBodyBytes
 	}

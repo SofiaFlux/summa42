@@ -3,6 +3,8 @@ package ghtriage
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,18 @@ import (
 )
 
 const KindAgenticFallback = "implementation.fallback.v1"
+
+// KindAgenticDaemonMode records the Docker daemon mode (rootless /
+// rootful / unknown) observed for an Attempt (F12). Evidence only: the
+// ownership scheme is identical in every mode and the value never
+// gates the run.
+const KindAgenticDaemonMode = "agentic.daemon_mode.v1"
+
+// KindAgenticCleanupFailed records a failed workspace cleanup (the
+// cleanup container and/or the host RemoveAll of the attempt parent)
+// for an Attempt (F12). See executeSandboxBundleAttempt for when such
+// a failure is evidence-only and when it also fails the Attempt.
+const KindAgenticCleanupFailed = "agentic.cleanup.failed.v1"
 
 // AgenticConfig configures optional OCI-sandboxed agentic implementation on Implementer.
 type AgenticConfig struct {
@@ -335,8 +349,151 @@ type sandboxBundleParams struct {
 	planText []byte
 }
 
-func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sandboxBundleParams, prov *teb.DockerProvider) (string, repoworkspace.CollectBundleResult, error) {
-	destination := filepath.Join(p.root, string(p.attempt.ID))
+// createAttemptParent creates the F12 attempt parent directory
+// <root>/<attemptID>-<random hex> with mode 0711 (explicit chmod, so
+// the host umask cannot widen or narrow it) plus its export dir
+// <parent>/out, also 0711. The random suffix keeps the path
+// unguessable while the parent is world-traversable (0711: traverse
+// without listing), which is what lets the sandbox UID reach the two
+// bind mounts inside in every daemon mode without 0777 or ACLs. The
+// workspace itself is <parent>/workspace, created by the checkout.
+func createAttemptParent(root string, attemptID domain.ID) (parent, workspace, exportDir string, err error) {
+	for range 16 {
+		var suffix [8]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return "", "", "", fmt.Errorf("attempt parent suffix: %w", err)
+		}
+		parent = filepath.Join(root, string(attemptID)+"-"+hex.EncodeToString(suffix[:]))
+		if err := os.Mkdir(parent, 0o711); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return "", "", "", err
+		}
+		if err := os.Chmod(parent, 0o711); err != nil {
+			return "", "", "", errors.Join(err, os.RemoveAll(parent))
+		}
+		exportDir = filepath.Join(parent, "out")
+		if err := os.Mkdir(exportDir, 0o711); err != nil {
+			return "", "", "", errors.Join(err, os.RemoveAll(parent))
+		}
+		if err := os.Chmod(exportDir, 0o711); err != nil {
+			return "", "", "", errors.Join(err, os.RemoveAll(parent))
+		}
+		return parent, filepath.Join(parent, "workspace"), exportDir, nil
+	}
+	return "", "", "", errors.New("attempt parent: could not allocate a unique directory")
+}
+
+// recordAgenticEvidence stores one JSON evidence record for an
+// Attempt. A missing evidence store is an error, never a silent skip:
+// callers fail closed on it.
+func (i *Implementer) recordAgenticEvidence(ctx context.Context, kind string, attemptID domain.ID, payload map[string]any) error {
+	if i == nil || i.evidence == nil {
+		return fmt.Errorf("evidence store is not configured for %s record", kind)
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = i.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
+		Kind:      kind,
+		Subject:   string(attemptID),
+		MediaType: "application/json",
+	})
+	return err
+}
+
+// recordDaemonModeEvidence records the daemon mode as evidence only
+// (F12, Opus decision): it never gates the Attempt, so a failure to
+// write the record is deliberately not returned — gating on the
+// evidence write would gate on the daemon mode by the back door. The
+// ownership scheme is identical in every mode, so nothing downstream
+// depends on this record existing.
+func (i *Implementer) recordDaemonModeEvidence(ctx context.Context, attemptID domain.ID, mode string) {
+	_ = i.recordAgenticEvidence(ctx, KindAgenticDaemonMode, attemptID, map[string]any{
+		"schema":     KindAgenticDaemonMode,
+		"attempt_id": attemptID,
+		"mode":       mode,
+		"created_at": time.Now().UTC(),
+	})
+}
+
+func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sandboxBundleParams, prov *teb.DockerProvider) (boxRepo string, collected repoworkspace.CollectBundleResult, err error) {
+	// F12: the workspace and the export dir live inside a per-Attempt
+	// parent (0711, random-hex suffix) under p.root. The Box creates
+	// and checks out as itself, then hands both mounts to the sandbox
+	// UID via the ownership container; after that handoff the Box
+	// never reads or runs git in the workspace on the host again —
+	// the candidate crosses back only as the exported bundle, and
+	// cleanup empties both mounts from inside a container before the
+	// Box removes the parent.
+	parent, destination, exportDir, err := createAttemptParent(p.root, p.attempt.ID)
+	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	handedOff := false
+	candidateCollected := false
+	cleanupDone := false
+	// runCleanup removes the attempt parent on every exit path. Before
+	// a successful ownership handoff the tree is still Box-owned, so a
+	// plain RemoveAll is correct; after the handoff the cleanup
+	// container (sandbox UID) empties workspace+out first and only
+	// then does the Box RemoveAll the parent. Cleanup runs under
+	// context.WithoutCancel so an expired/cancelled Attempt context
+	// cannot strand the tree (CleanupWorkspaceContents applies its
+	// own timeout).
+	//
+	// Cleanup-error semantics: a cleanup/RemoveAll failure is always
+	// recorded as KindAgenticCleanupFailed evidence. It is joined
+	// into the returned error when the Attempt already failed or no
+	// candidate was collected. When a candidate was collected
+	// successfully it is evidence-only, so the collected candidate
+	// stays valid — the bundle was already copied out and verified by
+	// CollectBundleCandidate, and a stranded workspace must not
+	// retroactively invalidate it. The one exception: if recording
+	// the cleanup failure as evidence itself fails, that failure is
+	// joined (and the candidate dropped) even on the success path,
+	// because an unrecorded cleanup failure must never pass silently.
+	runCleanup := func() {
+		if cleanupDone {
+			return
+		}
+		cleanupDone = true
+		var cleanupErr error
+		if handedOff {
+			cleanupErr = prov.CleanupWorkspaceContents(context.WithoutCancel(runCtx), teb.WorkspaceOwnershipRequest{
+				AttemptID: p.attempt.ID,
+				Image:     i.agentic.Image,
+				Workspace: destination,
+				ExportDir: exportDir,
+			})
+		}
+		if removeErr := os.RemoveAll(parent); removeErr != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove attempt parent: %w", removeErr))
+		}
+		if cleanupErr == nil {
+			return
+		}
+		evidenceErr := i.recordAgenticEvidence(context.WithoutCancel(runCtx), KindAgenticCleanupFailed, p.attempt.ID, map[string]any{
+			"schema":              KindAgenticCleanupFailed,
+			"attempt_id":          p.attempt.ID,
+			"error":               cleanupErr.Error(),
+			"candidate_collected": candidateCollected,
+			"created_at":          time.Now().UTC(),
+		})
+		switch {
+		case evidenceErr != nil:
+			boxRepo, collected = "", repoworkspace.CollectBundleResult{}
+			err = errors.Join(err, cleanupErr, fmt.Errorf("record cleanup failure evidence: %w", evidenceErr))
+		case err != nil || !candidateCollected:
+			err = errors.Join(err, cleanupErr)
+		default:
+			// Evidence-only: candidate stays valid (see above).
+		}
+	}
+	defer runCleanup()
+
 	var resumedFrom *AgenticCheckpointRecord
 	if p.enableCheckpoints {
 		if cpRec, cpBundle, hasCP, cpErr := i.latestCheckpoint(runCtx, p.c.ID, p.task.ID, p.cfg.Commit, p.sourceState); cpErr != nil {
@@ -352,6 +509,16 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		if _, err := repoworkspace.PrepareAgentCheckout(runCtx, p.cfg, destination); err != nil {
 			return "", repoworkspace.CollectBundleResult{}, err
 		}
+	}
+	// F12 modes, set explicitly so the host umask cannot widen them:
+	// workspace 0700 (only its owner — the sandbox UID after the
+	// handoff — may traverse it), export dir 0711 (the Box must still
+	// reach candidate.bundle inside after the handoff chowns it).
+	if err := os.Chmod(destination, 0o700); err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	if err := os.Chmod(exportDir, 0o711); err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
 	}
 
 	entrypoint := strings.TrimSpace(i.agentic.Entrypoint)
@@ -372,6 +539,30 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	}); err != nil {
 		return "", repoworkspace.CollectBundleResult{}, err
 	}
+
+	// F12 ownership handoff: the audited image's chown container hands
+	// workspace+out to the sandbox UID. Failure ends the Attempt with
+	// no fallback; the tree is still Box-owned at that point, so it is
+	// removed explicitly here (runCleanup's pre-handoff path) instead
+	// of waiting for the deferred call.
+	if herr := prov.HandoffWorkspaceOwnership(runCtx, teb.WorkspaceOwnershipRequest{
+		AttemptID:  p.attempt.ID,
+		Image:      i.agentic.Image,
+		Workspace:  destination,
+		ExportDir:  exportDir,
+		CheckAlive: checkAlive,
+	}); herr != nil {
+		err = herr
+		runCleanup()
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	handedOff = true
+
+	// F12 daemon mode is evidence only, never a gate (Opus decision):
+	// record what the daemon reports (rootless/rootful/unknown) and
+	// proceed identically either way — including when recording the
+	// evidence itself fails, which must not end the Attempt either.
+	i.recordDaemonModeEvidence(runCtx, p.attempt.ID, prov.DaemonModeEvidence(runCtx))
 
 	proxyRunDir, err := os.MkdirTemp("", "s42-agent-proxy-")
 	if err != nil {
@@ -463,7 +654,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		}
 		watchCfg.CheckpointInterval = cpInterval
 		watchCfg.OnCheckpoint = func(cpCtx context.Context) error {
-			return i.capturePeriodicCheckpoint(cpCtx, prov, p.c, p.attempt, p.cfg, p.sourceRepo, destination, p.root, p.sourceState, cpState, checkAlive)
+			return i.capturePeriodicCheckpoint(cpCtx, prov, p.c, p.attempt, p.cfg, p.sourceRepo, destination, exportDir, p.root, p.sourceState, cpState, checkAlive)
 		}
 	}
 
@@ -516,11 +707,9 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		return "", repoworkspace.CollectBundleResult{}, teb.ErrEnforcementMismatch
 	}
 
-	exportDir, err := os.MkdirTemp("", "s42-export-")
-	if err != nil {
-		return "", repoworkspace.CollectBundleResult{}, err
-	}
-	defer os.RemoveAll(exportDir)
+	// Final export reuses the attempt's pre-created export dir (the
+	// same one checkpoint captures used and the ownership handoff
+	// chowned); the export script replaces candidate.bundle itself.
 	expRes, err := prov.ExportWorkspaceBundle(runCtx, teb.BundleExportRequest{
 		AttemptID:  p.attempt.ID,
 		Sequence:   int(cpState.seq.Add(1)),
@@ -537,8 +726,8 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		return "", repoworkspace.CollectBundleResult{}, errors.New("agentic run produced no workspace commits")
 	}
 
-	boxRepo := filepath.Join(p.root, "box-"+string(p.attempt.ID))
-	collected, err := repoworkspace.CollectBundleCandidate(runCtx, repoworkspace.CollectBundleOptions{
+	boxRepo = filepath.Join(p.root, "box-"+string(p.attempt.ID))
+	collected, err = repoworkspace.CollectBundleCandidate(runCtx, repoworkspace.CollectBundleOptions{
 		SourceRepo:           p.sourceRepo,
 		BaseSHA:              p.cfg.Commit,
 		ExportDir:            exportDir,
@@ -552,5 +741,8 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	if err != nil {
 		return "", repoworkspace.CollectBundleResult{}, err
 	}
+	// From here the deferred cleanup failure is evidence-only (see
+	// runCleanup): the verified candidate stays valid.
+	candidateCollected = true
 	return boxRepo, collected, nil
 }
