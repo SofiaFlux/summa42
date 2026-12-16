@@ -82,6 +82,13 @@ type planFailure struct {
 func (f *planFailure) Error() string { return f.err.Error() }
 func (f *planFailure) Unwrap() error { return f.err }
 
+// ManifestResolver returns the verified manifest scope for a repository
+// (F51): the AgenticConfig the implementation stage would enforce for it,
+// or nil when no verified agentic manifest binds the repository. An error
+// means a manifest was expected but could not be verified; callers fail
+// closed on it and never skip the sub-task scope check silently.
+type ManifestResolver func(ctx context.Context, repository string) (*AgenticConfig, error)
+
 type Planner struct {
 	cfg       PlannerConfig
 	gate      *PlanningGate
@@ -89,6 +96,47 @@ type Planner struct {
 	evidence  *evidence.Store
 	model     PlanModel
 	grounding *GroundingConfig
+	// manifestResolver, when set, lets planning reject a sub-task outside
+	// OwnerScope(plan, manifest) before the plan is stored (F51). Nil
+	// keeps the plan-contract-only check.
+	manifestResolver ManifestResolver
+}
+
+// WithManifestResolver attaches the verified-manifest lookup used by the
+// F51 sub-task scope check. It must not race a running Tick.
+func (p *Planner) WithManifestResolver(resolve ManifestResolver) *Planner {
+	p.manifestResolver = resolve
+	return p
+}
+
+// subTaskOutsideManifestScope reports the first sub-task path or prefix
+// outside OwnerScope(plan, manifest) (F51), the same scope the fan-out
+// pre-check enforces at implementation time. The manifest present at
+// implementation time still governs the write; this is an early failure,
+// not a replacement.
+//
+// The resolver is consulted only when the plan actually carries sub_tasks,
+// so the check stays dormant until the planner prompt asks for them
+// (spec §7 item 2) and a broken manifest cannot block ordinary planning.
+// A nil resolver, or a resolver answering nil (no verified agentic
+// manifest binds the repository, so the implementation stage would run
+// with no manifest constraint either), means no manifest is expected and
+// there is nothing to check against. A resolver error means a manifest
+// was expected but could not be verified: it is returned so the caller
+// fails closed instead of silently skipping the check.
+func subTaskOutsideManifestScope(ctx context.Context, resolve ManifestResolver, plan Plan) (string, bool, error) {
+	if resolve == nil || len(plan.SubTasks) == 0 {
+		return "", false, nil
+	}
+	manifest, err := resolve(ctx, plan.Repository)
+	if err != nil {
+		return "", false, err
+	}
+	if manifest == nil {
+		return "", false, nil
+	}
+	bad, outside := plan.PlanOutput.subTaskOutside(OwnerScope(plan, manifest).Paths)
+	return bad, outside, nil
 }
 
 func NewPlanner(cases *workflowcase.Service, exec *execution.Service, verify *verification.Service, store *evidence.Store, model PlanModel) *Planner {
@@ -294,6 +342,22 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 			return &planFailure{class: "model-exit", err: fmt.Errorf("plan model: %w", err)}
 		}
 	}
+	plan := Plan{
+		Schema: schema, Source: source, CaseID: c.ID, DecisionEvidenceID: candidate.DecisionEvidenceID,
+		SnapshotEvidenceID: domain.ID(c.ObservationEvidenceID), TurnLogEvidenceID: turnLogID, Repository: repo,
+		Issue: issue, Revision: c.RevisionID, PlanOutput: output,
+	}
+	// F51: a sub-task inside the plan contract but outside the verified
+	// manifest scope is rejected here, before the plan is stored, instead
+	// of passing planning and plan review and failing deterministically
+	// only at the fan-out pre-check. A resolver error is a plain
+	// (internal-class) error: it does not count toward the plan-failure
+	// cap, because the case is not at fault for an unverifiable manifest.
+	if bad, outside, err := subTaskOutsideManifestScope(ctx, p.manifestResolver, plan); err != nil {
+		return fmt.Errorf("resolve verified manifest for %s: %w", repo, err)
+	} else if outside {
+		return &planFailure{class: "validation", err: fmt.Errorf("sub_task names %q outside the manifest scope", bad), turnLogID: turnLogID}
+	}
 	// F02: a sub_tasks plan is gated by the unified owner scope, not refused
 	// outright. The parser (ParsePlanOutput) accepts sub_tasks structurally,
 	// so the adapter never spends repair prompts on them; a sub-task that
@@ -305,11 +369,6 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 		if bad, outside := output.subTaskOutside(source.AllowedPaths); outside {
 			return &planFailure{class: "validation", err: fmt.Errorf("sub_task names %q outside the plan scope", bad), turnLogID: turnLogID}
 		}
-	}
-	plan := Plan{
-		Schema: schema, Source: source, CaseID: c.ID, DecisionEvidenceID: candidate.DecisionEvidenceID,
-		SnapshotEvidenceID: domain.ID(c.ObservationEvidenceID), TurnLogEvidenceID: turnLogID, Repository: repo,
-		Issue: issue, Revision: c.RevisionID, PlanOutput: output,
 	}
 	raw, err := plan.Canonical()
 	if err != nil {

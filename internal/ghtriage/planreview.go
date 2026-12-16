@@ -87,6 +87,16 @@ type PlanReviewer struct {
 	// (the default) holds the case on every REVISE.
 	maxRepairs  int
 	containment ContainmentSignal
+	// manifestResolver, when set, lets review reject a sub-task outside
+	// OwnerScope(plan, manifest) before any model call or Attempt (F51).
+	manifestResolver ManifestResolver
+}
+
+// WithManifestResolver attaches the verified-manifest lookup used by the
+// F51 sub-task scope check.
+func (r *PlanReviewer) WithManifestResolver(resolve ManifestResolver) *PlanReviewer {
+	r.manifestResolver = resolve
+	return r
 }
 
 // WithContainment attaches a containment signal sink for output-hygiene tripwires.
@@ -249,6 +259,7 @@ func (r *PlanReviewer) loadPlan(ctx context.Context, c workflowcase.Case) (Plan,
 	// refused plans carrying sub_tasks, and reviewCase and
 	// Implementer.Prepare no longer hold them. A sub_tasks plan is gated
 	// by the unified owner scope instead — subTaskOutside at planning,
+	// the F51 manifest-scope check in reviewCase when a resolver is wired,
 	// OwnerScope at collection, replay and fan-out — and a pre-F49 fan-out
 	// whose work is already done is still reviewed and published, subject
 	// to that scope at replay.
@@ -338,6 +349,21 @@ func (r *PlanReviewer) reviewCase(ctx context.Context, c workflowcase.Case) (boo
 	}
 	if err != nil {
 		return false, err
+	}
+	// F51: a sub-task outside the verified manifest scope is held before
+	// obtainReview, so no review model call or Attempt is spent on a plan
+	// the fan-out pre-check would reject deterministically. This covers a
+	// plan that bypassed the planner's own F51 check. A resolver error
+	// fails the tick for this case (retry after the operator fixes the
+	// manifest) rather than holding it or skipping the check.
+	if bad, outside, err := subTaskOutsideManifestScope(ctx, r.manifestResolver, plan); err != nil {
+		return false, fmt.Errorf("resolve verified manifest for %s: %w", plan.Repository, err)
+	} else if outside {
+		result, err := r.cases.Assess(ctx, workflowcase.AssessmentRequest{CaseID: c.ID, WorkID: c.CurrentWorkID, Assessment: workflow.Assessment{Verdict: workflow.Unknown, Reason: "plan-review:sub-task-outside-manifest-scope:" + bad, EvidenceIDs: []string{string(planID)}}, RemainingBudget: c.RemainingBudget, ProgressSignature: c.ProgressSignature})
+		if err != nil {
+			return false, err
+		}
+		return result.Decision.Outcome == workflow.OutcomeBlocked, nil
 	}
 	if r.baseSHA != "" && plan.Source.BaseSHA != r.baseSHA {
 		result, err := r.cases.Assess(ctx, workflowcase.AssessmentRequest{CaseID: c.ID, WorkID: c.CurrentWorkID, Assessment: workflow.Assessment{Verdict: workflow.Unknown, Reason: "plan-review:stale-base:" + plan.Source.BaseSHA, EvidenceIDs: []string{string(planID)}}, RemainingBudget: c.RemainingBudget, ProgressSignature: c.ProgressSignature})

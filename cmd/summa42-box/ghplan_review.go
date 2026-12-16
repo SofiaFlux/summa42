@@ -75,7 +75,7 @@ func runGHPlanReview(ctx context.Context, args []string) error {
 	}
 	defer box.Close()
 	adapter = adapter.WithLedger(box.Store, "plan-review", "")
-	reviewer := ghtriage.NewPlanReviewer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).WithModelTimeout(adapter.Timeout()).WithBaseSHA(strings.TrimSpace(baseSHA)).WithReviewer(reviewerIdentity(modelConfig)).WithContainment(box.Containment)
+	reviewer := ghtriage.NewPlanReviewer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).WithModelTimeout(adapter.Timeout()).WithBaseSHA(strings.TrimSpace(baseSHA)).WithReviewer(reviewerIdentity(modelConfig)).WithContainment(box.Containment).WithManifestResolver(manifestScopeResolver(box, home))
 	reviewer.WithMaxRepairs(maxRepairs)
 	result, err := reviewer.Tick(ctx, domain.ID(strings.TrimSpace(mission)))
 	if err != nil {
