@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -191,24 +192,24 @@ func (f *mediatedFetcher) fetch(ctx context.Context, rawTarget string) (statusCo
 
 	outReq, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
 		return http.StatusBadRequest, "", FetchEvidence{}, nil, "", errors.New("invalid fetch target")
 	}
 	outReq.Header.Set("Accept-Encoding", "gzip")
 	resp, err := f.client.Do(outReq)
 	if err != nil {
-		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
 		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", fmt.Errorf("mediated fetch upstream failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UPSTREAM_ERROR")
+		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UPSTREAM_ERROR")
 		return http.StatusForbidden, "", FetchEvidence{}, nil, "mediated fetch redirect refused", nil
 	}
 
 	body, err = readBoundedFetchBody(resp, f.cfg.MaxBodyBytes)
 	if err != nil {
-		_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
 		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", errors.New("mediated fetch body exceeds cap or invalid encoding")
 	}
 
@@ -230,7 +231,7 @@ func (f *mediatedFetcher) fetch(ctx context.Context, rawTarget string) (statusCo
 	if resp.StatusCode >= 400 {
 		status = "UPSTREAM_ERROR"
 	}
-	_ = f.sink.SettleRequest(ctx, f.attemptID, resID, "mediated_fetch", 0, 0, status)
+	settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, status)
 	return resp.StatusCode, resp.Header.Get("Content-Type"), ev, body, "", nil
 }
 
@@ -279,7 +280,9 @@ func (f *mediatedFetcher) admitRate() bool {
 }
 
 func (f *mediatedFetcher) deny(ctx context.Context, w http.ResponseWriter, host, reason string, code int) {
-	_ = f.sink.RecordEgressDenied(ctx, f.attemptID, host, reason)
+	if err := f.sink.RecordEgressDenied(ctx, f.attemptID, host, reason); err != nil {
+		log.Printf("summa42 mediated fetch: recording denied egress signal failed: attempt=%s host=%s reason=%q: %v", f.attemptID, host, reason, err)
+	}
 	http.Error(w, reason, code)
 }
 

@@ -103,6 +103,14 @@ func (s *proxyUsageStore) SettleRequest(ctx context.Context, attemptID, reservat
 	default:
 		return errors.New("invalid proxy usage settlement status")
 	}
+	// F19: settlement must survive client disconnect. The proxy handler
+	// settles after the response stream ends, when a disconnect has
+	// already cancelled the request context; running WithTx on it left
+	// the reservation HELD and the usage row RESERVED. Detach from
+	// caller cancellation (values kept) and bound the transaction.
+	// Callers still receive and must handle the returned error.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	now := s.box.Clock.Now().UTC().Format(time.RFC3339Nano)
 	return s.box.Store.WithTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
