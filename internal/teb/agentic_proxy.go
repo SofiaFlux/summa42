@@ -445,6 +445,22 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.ResponseWriter.WriteHeader(code)
 }
 
+// Flush forwards to the underlying writer so httputil.ReverseProxy with
+// FlushInterval -1 can stream SSE events as they arrive (F18). Without it,
+// http.NewResponseController(capW).Flush reports "not supported" and events
+// stay buffered until ~4 KiB build up or the stream ends.
+func (s *statusRecorder) Flush() {
+	if flusher, ok := s.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// Unwrap exposes the underlying writer to http.ResponseController, which
+// walks this chain for Flush and other optional interfaces (F18).
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
 func newPublicProxyTransport() *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
