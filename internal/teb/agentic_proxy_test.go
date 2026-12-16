@@ -119,6 +119,56 @@ func startTestAgenticProxy(t *testing.T, upstreamURL string, sink ProxyUsageSink
 	return proxy, client
 }
 
+// Fan-out attempts share the Implementer's ProviderRoutes slice across
+// goroutines; NewAgenticProxy must not mutate the caller's routes when it
+// normalizes Prefix and defaults Transport (CI go-race, run 993).
+func TestNewAgenticProxyConcurrentSharedRoutes(t *testing.T) {
+	parsed, err := url.Parse("https://api.anthropic.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := []ProxyRoute{
+		{
+			Prefix:       "provider/anthropic",
+			Provider:     "anthropic",
+			NoCredential: true,
+			Upstream:     parsed,
+			AllowedPaths: map[string][]string{
+				"/v1/messages": {http.MethodPost},
+			},
+		},
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := NewAgenticProxy(AgenticProxyConfig{
+				AttemptID:   "attempt-1",
+				SocketPath:  filepath.Join(t.TempDir(), "proxy.sock"),
+				CostControl: "PREPAID_QUOTA",
+				UsageSink:   &fakeProxyUsageSink{},
+				Routes:      routes,
+			})
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if routes[0].Prefix != "provider/anthropic" {
+		t.Fatalf("caller route Prefix mutated to %q", routes[0].Prefix)
+	}
+	if routes[0].Transport != nil {
+		t.Fatal("caller route Transport mutated")
+	}
+}
+
 func TestAgenticProxyRewriteStripsAuthAndSmuggledHeaders(t *testing.T) {
 	var seenHeaders http.Header
 	var seenHost, seenPath, seenQuery string
