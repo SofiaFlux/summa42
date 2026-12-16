@@ -1,6 +1,7 @@
 package teb
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
 )
@@ -70,6 +72,36 @@ func (f *fakeProxyUsageSink) RecordEgressDenied(_ context.Context, attemptID dom
 	defer f.mu.Unlock()
 	f.deniedEvents = append(f.deniedEvents, deniedEvent{attemptID: attemptID, host: host, reason: reason})
 	return nil
+}
+
+// snapshot reads the recorded calls under the sink mutex. Tests must not
+// read the fields directly: since F18 the proxy really flushes, so the
+// client can finish reading a response before the handler goroutine settles,
+// and an unlocked read races SettleRequest under -race.
+func (f *fakeProxyUsageSink) snapshot() (int, []settledCall, []deniedEvent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reserves,
+		append([]settledCall(nil), f.settlements...),
+		append([]deniedEvent(nil), f.deniedEvents...)
+}
+
+// waitSettlements waits until at least n settlements are recorded, because
+// settlement happens in the handler after the streamed response is flushed
+// to the client (F18), not before the client sees the body end.
+func (f *fakeProxyUsageSink) waitSettlements(t *testing.T, n int) []settledCall {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, settlements, _ := f.snapshot()
+		if len(settlements) >= n {
+			return settlements
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("settlements = %+v, want at least %d recorded within 5s", settlements, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func startTestAgenticProxy(t *testing.T, upstreamURL string, sink ProxyUsageSink) (*AgenticProxy, *http.Client) {
@@ -225,8 +257,10 @@ func TestAgenticProxyRewriteStripsAuthAndSmuggledHeaders(t *testing.T) {
 	if seenHeaders.Get("Anthropic-Version") != "2023-06-01" || seenHeaders.Get("Content-Type") != "application/json" {
 		t.Fatalf("allowlisted headers missing: %+v", seenHeaders)
 	}
-	if sink.reserves != 1 || len(sink.settlements) != 1 || sink.settlements[0].status != "OK" {
-		t.Fatalf("usage sink calls mismatch: reserves=%d settlements=%+v", sink.reserves, sink.settlements)
+	settlements := sink.waitSettlements(t, 1)
+	reserves, _, _ := sink.snapshot()
+	if reserves != 1 || len(settlements) != 1 || settlements[0].status != "OK" {
+		t.Fatalf("usage sink calls mismatch: reserves=%d settlements=%+v", reserves, settlements)
 	}
 }
 
@@ -276,10 +310,11 @@ func TestAgenticProxyRejectsPathHygieneAndDisallowedRoutes(t *testing.T) {
 		})
 	}
 
-	if upstreamCalled || sink.reserves != 0 {
-		t.Fatalf("upstreamCalled=%v reserves=%d; rejected requests must not reserve or forward", upstreamCalled, sink.reserves)
+	reserves, _, deniedEvents := sink.snapshot()
+	if upstreamCalled || reserves != 0 {
+		t.Fatalf("upstreamCalled=%v reserves=%d; rejected requests must not reserve or forward", upstreamCalled, reserves)
 	}
-	if len(sink.deniedEvents) == 0 {
+	if len(deniedEvents) == 0 {
 		t.Fatal("expected RecordEgressDenied calls on policy/hygiene denials")
 	}
 }
@@ -457,8 +492,9 @@ func TestAgenticProxyInjectsOAuthBearerAndMergesAnthropicBeta(t *testing.T) {
 	if !strings.Contains(seenBeta, "tools-2024-04-04") || strings.Count(seenBeta, "oauth-2025-04-20") != 1 {
 		t.Fatalf("Anthropic-Beta = %q, want merged deduplicated betas", seenBeta)
 	}
-	if len(sink.settlements) != 1 || sink.settlements[0].inTokens != 11 || sink.settlements[0].outTokens != 7 || sink.settlements[0].status != "OK" {
-		t.Fatalf("settlements = %+v, want in=11 out=7 OK", sink.settlements)
+	settlements := sink.waitSettlements(t, 1)
+	if len(settlements) != 1 || settlements[0].inTokens != 11 || settlements[0].outTokens != 7 || settlements[0].status != "OK" {
+		t.Fatalf("settlements = %+v, want in=11 out=7 OK", settlements)
 	}
 }
 
@@ -484,7 +520,7 @@ func TestAgenticProxyMetersSSEAndHandlesIncompleteStreams(t *testing.T) {
 	sink := &fakeProxyUsageSink{}
 	client := startOAuthTestProxy(t, upstream.URL, sink, staticTokenProvider("tok"))
 
-	for _, tc := range []struct {
+	for i, tc := range []struct {
 		mode   string
 		in     int64
 		out    int64
@@ -501,9 +537,98 @@ func TestAgenticProxyMetersSSEAndHandlesIncompleteStreams(t *testing.T) {
 		}
 		_, _ = io.ReadAll(resp.Body)
 		resp.Body.Close()
-		got := sink.settlements[len(sink.settlements)-1]
+		settlements := sink.waitSettlements(t, i+1)
+		got := settlements[len(settlements)-1]
 		if got.status != tc.status || got.inTokens != tc.in || got.outTokens != tc.out {
 			t.Fatalf("%s: settled %+v, want in=%d out=%d status=%s", tc.mode, got, tc.in, tc.out, tc.status)
 		}
+	}
+}
+
+// F18 (C4.md:19): FlushInterval: -1 only streams if the ResponseWriter the
+// ReverseProxy writes to can flush. statusRecorder must expose Flush/Unwrap,
+// or events (and even headers) stay buffered until ~4 KiB build up or the
+// stream ends. The upstream sends one event, flushes, then holds the stream
+// open; the client must read that event within 1 s, before release.
+func TestSSEFirstEventArrivesWhileUpstreamHoldsStream(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseUpstream := func() { releaseOnce.Do(func() { close(release) }) }
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		fmt.Fprint(w, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer upstream.Close()
+	defer releaseUpstream()
+
+	sink := &fakeProxyUsageSink{}
+	_, client := startTestAgenticProxy(t, upstream.URL, sink)
+
+	type firstEvent struct {
+		text string
+		err  error
+	}
+	got := make(chan firstEvent, 1)
+	go func() {
+		resp, err := client.Post("http://unix/provider/anthropic/v1/messages", "application/json", strings.NewReader(`{"stream":true}`))
+		if err != nil {
+			got <- firstEvent{err: err}
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			got <- firstEvent{err: fmt.Errorf("status = %d, want 200", resp.StatusCode)}
+			return
+		}
+		reader := bufio.NewReader(resp.Body)
+		var sb strings.Builder
+		for {
+			line, err := reader.ReadString('\n')
+			sb.WriteString(line)
+			if err != nil {
+				got <- firstEvent{text: sb.String(), err: err}
+				return
+			}
+			if line == "\n" {
+				break
+			}
+		}
+		got <- firstEvent{text: sb.String()}
+		// Drain the rest once the upstream is released, so the proxy can
+		// settle and shut down cleanly.
+		_, _ = io.Copy(io.Discard, reader)
+	}()
+
+	var first firstEvent
+	var arrived bool
+	select {
+	case first = <-got:
+		arrived = true
+	case <-time.After(1 * time.Second):
+	}
+	// Release the upstream either way: on RED the client is still blocked
+	// waiting for buffered headers, and cleanup must not hang.
+	releaseUpstream()
+	if !arrived {
+		// Let the blocked request finish before failing.
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+		}
+		t.Fatal("first SSE event did not arrive within 1s while upstream held the stream open: statusRecorder hides Flush/Unwrap, so FlushInterval -1 cannot stream")
+	}
+	if first.err != nil {
+		t.Fatalf("reading first SSE event: %v (got %q)", first.err, first.text)
+	}
+	if !strings.Contains(first.text, "event: message_start") {
+		t.Fatalf("first SSE event = %q, want message_start event", first.text)
 	}
 }
