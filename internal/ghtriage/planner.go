@@ -347,17 +347,6 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 		SnapshotEvidenceID: domain.ID(c.ObservationEvidenceID), TurnLogEvidenceID: turnLogID, Repository: repo,
 		Issue: issue, Revision: c.RevisionID, PlanOutput: output,
 	}
-	// F51: a sub-task inside the plan contract but outside the verified
-	// manifest scope is rejected here, before the plan is stored, instead
-	// of passing planning and plan review and failing deterministically
-	// only at the fan-out pre-check. A resolver error is a plain
-	// (internal-class) error: it does not count toward the plan-failure
-	// cap, because the case is not at fault for an unverifiable manifest.
-	if bad, outside, err := subTaskOutsideManifestScope(ctx, p.manifestResolver, plan); err != nil {
-		return fmt.Errorf("resolve verified manifest for %s: %w", repo, err)
-	} else if outside {
-		return &planFailure{class: "validation", err: fmt.Errorf("sub_task names %q outside the manifest scope", bad), turnLogID: turnLogID}
-	}
 	// F02: a sub_tasks plan is gated by the unified owner scope, not refused
 	// outright. The parser (ParsePlanOutput) accepts sub_tasks structurally,
 	// so the adapter never spends repair prompts on them; a sub-task that
@@ -369,6 +358,21 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 		if bad, outside := output.subTaskOutside(source.AllowedPaths); outside {
 			return &planFailure{class: "validation", err: fmt.Errorf("sub_task names %q outside the plan scope", bad), turnLogID: turnLogID}
 		}
+	}
+	// F51: a sub-task inside the plan contract but outside the verified
+	// manifest scope is rejected here, before the plan is stored, instead
+	// of passing planning and plan review and failing deterministically
+	// only at the fan-out pre-check. A resolver error is a plain
+	// (internal-class) error: it does not count toward the plan-failure
+	// cap, because the case is not at fault for an unverifiable manifest.
+	// It runs after the F02 plan-contract check so a plan that certainly
+	// violates the contract is attributed to the contract (validation
+	// class), and an unverifiable manifest cannot mask that certain
+	// rejection as an internal error.
+	if bad, outside, err := subTaskOutsideManifestScope(ctx, p.manifestResolver, plan); err != nil {
+		return fmt.Errorf("resolve verified manifest for %s: %w", repo, err)
+	} else if outside {
+		return &planFailure{class: "validation", err: fmt.Errorf("sub_task names %q outside the manifest scope", bad), turnLogID: turnLogID}
 	}
 	raw, err := plan.Canonical()
 	if err != nil {

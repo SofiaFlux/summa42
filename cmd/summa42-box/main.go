@@ -2031,7 +2031,10 @@ func parseGHTriageReviewFlagsCtx(ctx context.Context, args []string) (domain.ID,
 // so there is no manifest scope to check sub-tasks against. A repository
 // bound by two agentic manifests is ambiguous and also an error. The
 // result is cached for the life of the command; the manifest present at
-// implementation time still governs the write.
+// implementation time still governs the write. Repository identity is
+// normalized (trimmed, lower-cased) on both the manifest side and the
+// lookup side, because GitHub owner/name is case-insensitive and a
+// case-only mismatch must not silently resolve to "no manifest".
 func manifestScopeResolver(box *summa42runtime.Box, home string) ghtriage.ManifestResolver {
 	var mu sync.Mutex
 	var scopes map[string]*ghtriage.AgenticConfig
@@ -2047,7 +2050,7 @@ func manifestScopeResolver(box *summa42runtime.Box, home string) ghtriage.Manife
 		if loadErr != nil {
 			return nil, loadErr
 		}
-		return scopes[repository], nil
+		return scopes[strings.ToLower(strings.TrimSpace(repository))], nil
 	}
 }
 
@@ -2076,10 +2079,11 @@ func loadManifestScopes(ctx context.Context, box *summa42runtime.Box, home strin
 			if r.Host != project.HostGitHub {
 				continue
 			}
-			if _, dup := scopes[r.Repository]; dup {
+			identity := strings.ToLower(strings.TrimSpace(r.Repository))
+			if _, dup := scopes[identity]; dup {
 				return nil, fmt.Errorf("repository %s is bound by more than one agentic manifest", r.Repository)
 			}
-			scopes[r.Repository] = &ghtriage.AgenticConfig{
+			scopes[identity] = &ghtriage.AgenticConfig{
 				Mode:            m.EffectiveAgenticMode(),
 				AllowedPaths:    append([]string(nil), r.AllowedPaths...),
 				AllowedPrefixes: append([]string(nil), r.AllowedPrefixes...),

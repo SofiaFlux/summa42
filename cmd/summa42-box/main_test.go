@@ -247,6 +247,11 @@ func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
 		!slices.Equal(scope.PipelinePaths, []string{"ci.yml"}) {
 		t.Fatalf("resolved scope = %+v", scope)
 	}
+	// GitHub repository identity is case-insensitive: a lookup with
+	// different case and surrounding whitespace resolves the same scope.
+	if variant, err := resolve(ctx, "  sofiaflux/SCOPEPROJ\t"); err != nil || variant != scope {
+		t.Fatalf("case/whitespace variant = %+v, %v; want same scope as canonical lookup", variant, err)
+	}
 	if scope, err := resolve(ctx, "SofiaFlux/unbound"); err != nil || scope != nil {
 		t.Fatalf("unbound repository = %+v, %v; want nil, nil", scope, err)
 	}
