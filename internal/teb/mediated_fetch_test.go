@@ -244,7 +244,8 @@ func TestMediatedFetchEnforcesMethodLengthAndRate(t *testing.T) {
 
 // F20 (C4.md:22): fetch evidence is required. A nil recorder refuses
 // construction, and a recording error refuses the response (the fetched
-// body must not reach the agent) and settles UNKNOWN.
+// body must not reach the agent). F21: no model-envelope reservation is
+// made for fetch; the lease/containment gate is checked instead.
 type failingFetchEvidenceSink struct{ err error }
 
 func (f *failingFetchEvidenceSink) RecordFetchEvidence(_ context.Context, _ domain.ID, _ FetchEvidence) error {
@@ -272,7 +273,7 @@ func TestFetchRefusedWhenEvidenceCannotBeRecorded(t *testing.T) {
 		t.Fatal("newMediatedFetcher with nil EvidenceRecorder must refuse")
 	}
 
-	// Failing recorder: response refused, body not returned, settle UNKNOWN.
+	// Failing recorder: response refused, body not returned.
 	sink := &fakeProxyUsageSink{}
 	client := startFetchTestProxy(t, "public", []string{"docs.example.com"}, sink,
 		&failingFetchEvidenceSink{err: io.ErrClosedPipe}, nil, 50, 10, tr)
@@ -285,7 +286,10 @@ func TestFetchRefusedWhenEvidenceCannotBeRecorded(t *testing.T) {
 	if resp.StatusCode == http.StatusOK || strings.Contains(string(body), "fetched-body-must-not-leak") {
 		t.Fatalf("recording failure must refuse the response: status=%d body=%q", resp.StatusCode, body)
 	}
-	if len(sink.settlements) != 1 || sink.settlements[0].status != "UNKNOWN" {
-		t.Fatalf("settlements = %+v, want one UNKNOWN", sink.settlements)
+	if sink.reserves != 0 || len(sink.settlements) != 0 {
+		t.Fatalf("fetch charged the model envelope: reserves=%d settlements=%+v", sink.reserves, sink.settlements)
+	}
+	if sink.gateChecks == 0 {
+		t.Fatal("lease/containment gate was never checked for fetch")
 	}
 }

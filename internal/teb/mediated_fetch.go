@@ -186,35 +186,29 @@ func (f *mediatedFetcher) fetch(ctx context.Context, rawTarget string) (statusCo
 		return http.StatusTooManyRequests, "", FetchEvidence{}, nil, "mediated fetch rate or attempt cap exceeded", nil
 	}
 
-	resID, err := f.sink.ReserveRequest(ctx, f.attemptID, "mediated_fetch", f.costCtrl)
-	if err != nil {
-		code := http.StatusForbidden
-		if errors.Is(err, domain.ErrBudgetExceeded) {
-			code = http.StatusTooManyRequests
-		}
-		return code, "", FetchEvidence{}, nil, "", errors.New("request blocked by active lease or budget gate")
+	// F21 (F00(c)): fetch is not charged to the model envelope; it
+	// carries its own request/rate/body caps above. The active lease
+	// and containment gates are still re-checked on every fetch.
+	if err := checkAttemptGate(ctx, f.sink, f.attemptID); err != nil {
+		return http.StatusForbidden, "", FetchEvidence{}, nil, "", errors.New("request blocked by active lease or containment gate")
 	}
 
 	outReq, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
-		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
 		return http.StatusBadRequest, "", FetchEvidence{}, nil, "", errors.New("invalid fetch target")
 	}
 	outReq.Header.Set("Accept-Encoding", "gzip")
 	resp, err := f.client.Do(outReq)
 	if err != nil {
-		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
 		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", fmt.Errorf("mediated fetch upstream failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UPSTREAM_ERROR")
 		return http.StatusForbidden, "", FetchEvidence{}, nil, "mediated fetch redirect refused", nil
 	}
 
 	body, err = readBoundedFetchBody(resp, f.cfg.MaxBodyBytes)
 	if err != nil {
-		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
 		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", errors.New("mediated fetch body exceeds cap or invalid encoding")
 	}
 
@@ -230,16 +224,10 @@ func (f *mediatedFetcher) fetch(ctx context.Context, rawTarget string) (statusCo
 	evCopy := ev
 	evCopy.Excerpt = string(excerpt)
 	if err := f.cfg.EvidenceRecorder.RecordFetchEvidence(ctx, f.attemptID, evCopy); err != nil {
-		// F20: no evidence, no body. Refuse the response and settle
-		// UNKNOWN instead of returning an unrecorded fetch.
-		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		// F20: no evidence, no body. Refuse the response instead of
+		// returning an unrecorded fetch.
 		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", fmt.Errorf("recording fetch evidence failed: %w", err)
 	}
-	status := "OK"
-	if resp.StatusCode >= 400 {
-		status = "UPSTREAM_ERROR"
-	}
-	settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, status)
 	return resp.StatusCode, resp.Header.Get("Content-Type"), ev, body, "", nil
 }
 

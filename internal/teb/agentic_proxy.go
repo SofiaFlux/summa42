@@ -33,6 +33,24 @@ type ProxyUsageSink interface {
 	RecordEgressDenied(ctx context.Context, attemptID domain.ID, host, reason string) error
 }
 
+// AttemptGateChecker is the gate-without-charge half of ReserveRequest
+// (F21, decision F00(c)): registry and mediated-fetch requests are not
+// charged to the model envelope, but every such request still re-checks
+// the active lease and the containment ladder (spec §2.3) instead of
+// waiting for the next watcher poll. A sink that cannot check the gate
+// fails closed: checkAttemptGate refuses the request.
+type AttemptGateChecker interface {
+	CheckAttemptGate(ctx context.Context, attemptID domain.ID) error
+}
+
+func checkAttemptGate(ctx context.Context, sink ProxyUsageSink, attemptID domain.ID) error {
+	gate, ok := sink.(AttemptGateChecker)
+	if !ok {
+		return errors.New("proxy usage sink cannot check the attempt gate")
+	}
+	return gate.CheckAttemptGate(ctx, attemptID)
+}
+
 // ProxyRoute maps a sandbox proxy path prefix onto a single validated upstream provider.
 //
 // Every route must name its credential (F11): either a TokenProvider, whose
@@ -429,6 +447,12 @@ func cleanOriginPath(r *http.Request) (string, bool) {
 	if i := strings.IndexByte(raw, '?'); i >= 0 {
 		raw = raw[:i]
 	}
+	// F21 (C4.md:24): npm requests scoped metadata as
+	// /registry/npm/@scope%2fname. Decode exactly that one %2f after
+	// the scope; every other encoded slash stays refused below.
+	if decoded, ok := decodeScopedNpmPath(raw); ok {
+		raw = decoded
+	}
 	lower := strings.ToLower(raw)
 	if !strings.HasPrefix(raw, "/") || strings.Contains(lower, "://") ||
 		strings.Contains(raw, "..") || strings.Contains(lower, "%2e") ||
@@ -438,6 +462,49 @@ func cleanOriginPath(r *http.Request) (string, bool) {
 		return "", false
 	}
 	return raw, true
+}
+
+// decodeScopedNpmPath rewrites /registry/npm/@scope%2fname[/...] to
+// /registry/npm/@scope/name[/...]. Scope and name must be plain npm
+// name segments; anything else (a second %2f, traversal, empty
+// segments) is not decoded and falls through to the refusal checks.
+func decodeScopedNpmPath(raw string) (string, bool) {
+	const prefix = "/registry/npm/@"
+	if !strings.HasPrefix(raw, prefix) {
+		return "", false
+	}
+	rest := raw[len(prefix):]
+	i := strings.Index(strings.ToLower(rest), "%2f")
+	if i <= 0 {
+		return "", false
+	}
+	scope, tail := rest[:i], rest[i+3:]
+	if !npmNameSegment(scope) {
+		return "", false
+	}
+	name := tail
+	if j := strings.IndexByte(tail, '/'); j >= 0 {
+		name = tail[:j]
+	}
+	if !npmNameSegment(name) {
+		return "", false
+	}
+	return prefix + scope + "/" + tail, true
+}
+
+func npmNameSegment(s string) bool {
+	if s == "" || s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+		case r == '-' || r == '.' || r == '_' || r == '~':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func sanitizeAllowlistedHeaders(in, out http.Header) {

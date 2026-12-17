@@ -246,6 +246,7 @@ type nopUsageSink struct{}
 func (*nopUsageSink) ReserveRequest(context.Context, domain.ID, string, string) (domain.ID, error) {
 	return domain.ID("res_1"), nil
 }
+func (*nopUsageSink) CheckAttemptGate(context.Context, domain.ID) error { return nil }
 func (*nopUsageSink) SettleRequest(context.Context, domain.ID, domain.ID, string, int64, int64, string) error {
 	return nil
 }

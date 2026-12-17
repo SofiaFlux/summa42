@@ -6,25 +6,65 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
 )
 
+// Per-Attempt registry caps (F21, decision F00(c)): registry traffic is
+// not charged to the model envelope; it carries its own request and
+// byte budgets. The defaults bound a runaway `go mod download` /
+// `npm install` without starving a legitimate dependency fetch.
+const (
+	DefaultRegistryMaxRequests = 1000
+	DefaultRegistryMaxBytes    = 512 << 20
+)
+
 // RegistryConfig configures /registry/go and /registry/npm proxy endpoints.
 type RegistryConfig struct {
-	DataClass   string
-	Mode        string // "none" | "lockfile" | "prefixes"
-	Prefixes    []string
-	Modules     map[string]bool
+	DataClass string
+	Mode      string // "none" | "lockfile" | "prefixes"
+	Prefixes  []string
+	Modules   map[string]bool
+	// ModulesLoader derives the lockfile allowlist from the pinned
+	// BaseSHA commit (F21). The production wiring sets it from the
+	// manifest and the source repository; BaseSHA is filled in per
+	// Attempt by the caller that knows the accepted plan's base.
+	// When Modules is preset (diagnostics, tests) the loader is unused.
+	ModulesLoader func(ctx context.Context, baseSHA string) (map[string]bool, error)
+	BaseSHA       string
+	// MaxRequests and MaxBytes are the per-Attempt registry caps;
+	// zero means the defaults above. They never charge the model
+	// envelope (F00(c)).
+	MaxRequests int
+	MaxBytes    int64
 	GoUpstream  *url.URL
 	NpmUpstream *url.URL
 	Transport   http.RoundTripper
+}
+
+// Enabled reports whether live registry access is on for this config:
+// a non-private data class and a mode other than "none" (empty mode
+// defaults to "none" for private and "lockfile" otherwise, mirroring
+// newRegistryProxy). Callers use it to decide whether to point the
+// container's GOPROXY / npm_config_registry at the proxy at all.
+func (c *RegistryConfig) Enabled() bool {
+	if c == nil || strings.EqualFold(strings.TrimSpace(c.DataClass), "private") {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Mode)) {
+	case "", "lockfile", "prefixes":
+		return true
+	default:
+		return false
+	}
 }
 
 type registryProxy struct {
@@ -32,6 +72,18 @@ type registryProxy struct {
 	costCtrl  string
 	sink      ProxyUsageSink
 	cfg       RegistryConfig
+
+	// F21 caps, guarded by mu: requests counts admitted registry
+	// requests, bytes counts response body bytes handed to the
+	// client. One registryProxy serves one Attempt.
+	mu       sync.Mutex
+	requests int
+	bytes    int64
+
+	// Lockfile allowlist, loaded once from BaseSHA on first use.
+	loadOnce sync.Once
+	modules  map[string]bool
+	loadErr  error
 }
 
 func newRegistryProxy(attemptID domain.ID, costCtrl string, sink ProxyUsageSink, cfg RegistryConfig) (*registryProxy, error) {
@@ -49,6 +101,12 @@ func newRegistryProxy(attemptID domain.ID, costCtrl string, sink ProxyUsageSink,
 		return nil, errors.New("invalid registry_allowlist mode")
 	}
 	cfg.Mode = mode
+	if cfg.MaxRequests <= 0 {
+		cfg.MaxRequests = DefaultRegistryMaxRequests
+	}
+	if cfg.MaxBytes <= 0 {
+		cfg.MaxBytes = DefaultRegistryMaxBytes
+	}
 	if cfg.GoUpstream == nil {
 		cfg.GoUpstream, _ = url.Parse("https://proxy.golang.org")
 	}
@@ -71,54 +129,50 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 		return
 	}
 
-	var kind string
 	var upstream *url.URL
 	var subPath, pkg string
 	switch {
 	case strings.HasPrefix(cleanPath, "/registry/go/"):
-		kind, upstream = "registry_go", rp.cfg.GoUpstream
+		upstream = rp.cfg.GoUpstream
 		subPath = strings.TrimPrefix(cleanPath, "/registry/go")
 		pkg = parseGoProxyModule(subPath)
 	case strings.HasPrefix(cleanPath, "/registry/npm/"):
-		kind, upstream = "registry_npm", rp.cfg.NpmUpstream
+		upstream = rp.cfg.NpmUpstream
 		subPath = strings.TrimPrefix(cleanPath, "/registry/npm")
 		pkg = parseNpmPackage(subPath)
 	default:
 		rp.deny(r.Context(), w, cleanPath, "unknown registry route")
 		return
 	}
-	if pkg == "" || !rp.allowedPackage(pkg) {
+	allowed, err := rp.allowedPackage(r.Context(), pkg)
+	if err != nil {
+		// Fail closed: an allowlist that cannot be derived from the
+		// pinned BaseSHA admits nothing. This is a Box-side config
+		// failure, not a boundary breach, so no rogue signal.
+		log.Printf("summa42 registry proxy: lockfile allowlist unavailable: attempt=%s: %v", rp.attemptID, err)
+		http.Error(w, "registry allowlist unavailable", http.StatusBadGateway)
+		return
+	}
+	if pkg == "" || !allowed {
 		rp.deny(r.Context(), w, pkg, "package outside registry_allowlist")
 		return
 	}
 
-	resID, err := rp.sink.ReserveRequest(r.Context(), rp.attemptID, kind, rp.costCtrl)
-	if err != nil {
-		code := http.StatusForbidden
-		if errors.Is(err, domain.ErrBudgetExceeded) {
-			code = http.StatusTooManyRequests
-		}
-		http.Error(w, "request blocked by active lease or budget gate", code)
+	// F21 (F00(c)): registry requests are not charged to the model
+	// envelope. They still re-check the active lease and containment
+	// gates on every request (gate without charge), and are admitted
+	// against this Attempt's own request and byte caps; a cap refusal
+	// is a plain 429, not a boundary signal.
+	if err := checkAttemptGate(r.Context(), rp.sink, rp.attemptID); err != nil {
+		http.Error(w, "request blocked by active lease or containment gate", http.StatusForbidden)
+		return
+	}
+	if !rp.admit() {
+		http.Error(w, "registry request or byte cap exceeded for this attempt", http.StatusTooManyRequests)
 		return
 	}
 
-	// F19: same ErrAbortHandler safety net as the agentic proxy: a
-	// client disconnect during the body copy panics out of
-	// ReverseProxy.ServeHTTP, skipping the settle below and leaving
-	// the reservation HELD. The deferred settle records UNKNOWN and
-	// lets the panic continue to the HTTP server.
-	settled := false
-	defer func() {
-		if settled {
-			return
-		}
-		log.Printf("summa42 registry proxy stream aborted before settlement: attempt=%s reservation=%s kind=%s; settling UNKNOWN",
-			rp.attemptID, resID, kind)
-		settleProxyRequest(r.Context(), rp.sink, rp.attemptID, resID, kind, 0, 0, "UNKNOWN")
-	}()
-
 	capW := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	var transportFailed bool
 	proxy := &httputil.ReverseProxy{
 		Transport: rp.cfg.Transport,
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -129,34 +183,123 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.Host = upstream.Host
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.Body != nil {
+				// Hard byte cap: the client never receives more
+				// than the Attempt's remaining registry budget.
+				// A truncated module fails its checksum, which
+				// is the fail-closed outcome.
+				resp.Body = &cappedReader{
+					body:    resp.Body,
+					reserve: rp.reserveBytes,
+					refund:  rp.refundBytes,
+				}
+				resp.ContentLength = -1
+				resp.Header.Del("Content-Length")
+			}
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
-			transportFailed = true
 			http.Error(rw, "registry upstream failed", http.StatusBadGateway)
 		},
 	}
 	proxy.ServeHTTP(capW, r)
-
-	status := "OK"
-	if transportFailed {
-		status = "UNKNOWN"
-	} else if capW.status >= 400 {
-		status = "UPSTREAM_ERROR"
-	}
-	settleProxyRequest(r.Context(), rp.sink, rp.attemptID, resID, kind, 0, 0, status)
-	settled = true
 }
 
-func (rp *registryProxy) allowedPackage(pkg string) bool {
+// admit charges one registry request against the per-Attempt caps.
+func (rp *registryProxy) admit() bool {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	if rp.requests >= rp.cfg.MaxRequests || rp.bytes >= rp.cfg.MaxBytes {
+		return false
+	}
+	rp.requests++
+	return true
+}
+
+// reserveBytes debits up to n bytes from the Attempt's registry byte
+// budget and returns the granted amount (0 when the budget is spent).
+// Debiting before the read, and refunding the unread part, keeps the
+// cap exact under concurrent downloads: in-flight requests share one
+// budget instead of each getting the full remainder.
+func (rp *registryProxy) reserveBytes(n int64) int64 {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	remaining := rp.cfg.MaxBytes - rp.bytes
+	if remaining <= 0 {
+		return 0
+	}
+	if n > remaining {
+		n = remaining
+	}
+	rp.bytes += n
+	return n
+}
+
+func (rp *registryProxy) refundBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	rp.mu.Lock()
+	rp.bytes -= n
+	rp.mu.Unlock()
+}
+
+// cappedReader hands the client at most the Attempt's remaining
+// registry byte budget, shared across concurrent responses.
+type cappedReader struct {
+	body    io.ReadCloser
+	reserve func(int64) int64
+	refund  func(int64)
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	grant := c.reserve(int64(len(p)))
+	if grant <= 0 {
+		return 0, io.EOF
+	}
+	n, err := c.body.Read(p[:grant])
+	c.refund(grant - int64(n))
+	return n, err
+}
+
+func (c *cappedReader) Close() error { return c.body.Close() }
+
+func (rp *registryProxy) allowedPackage(ctx context.Context, pkg string) (bool, error) {
 	if rp.cfg.Mode == "lockfile" {
-		return rp.cfg.Modules[pkg]
+		modules, err := rp.lockfileModules(ctx)
+		if err != nil {
+			return false, err
+		}
+		return modules[pkg], nil
 	}
 	for _, pref := range rp.cfg.Prefixes {
 		pref = strings.TrimSuffix(strings.TrimSpace(pref), "/")
 		if pref != "" && (pkg == pref || strings.HasPrefix(pkg, pref+"/")) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+// lockfileModules returns the lockfile allowlist: preset Modules when
+// configured, otherwise derived once via ModulesLoader from the pinned
+// BaseSHA. No loader and no preset modules means an empty allowlist
+// (fail closed), never an open registry.
+func (rp *registryProxy) lockfileModules(ctx context.Context) (map[string]bool, error) {
+	if rp.cfg.Modules != nil {
+		return rp.cfg.Modules, nil
+	}
+	if rp.cfg.ModulesLoader == nil {
+		return nil, nil
+	}
+	rp.loadOnce.Do(func() {
+		// Detached from the first request's context: a client
+		// disconnect during the git reads must not poison the
+		// allowlist for the whole Attempt.
+		rp.modules, rp.loadErr = rp.cfg.ModulesLoader(context.WithoutCancel(ctx), strings.TrimSpace(rp.cfg.BaseSHA))
+	})
+	return rp.modules, rp.loadErr
 }
 
 func (rp *registryProxy) deny(ctx context.Context, w http.ResponseWriter, target, reason string) {

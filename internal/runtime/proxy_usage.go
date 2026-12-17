@@ -88,6 +88,29 @@ func (s *proxyUsageStore) ReserveRequest(ctx context.Context, attemptID domain.I
 	return reservationID, err
 }
 
+// CheckAttemptGate is the gate-without-charge check for registry and
+// mediated-fetch requests (F21, decision F00(c)): the same guarded
+// EXECUTING + active-lease + containment checks ReserveRequest runs,
+// but no envelope unit is reserved and no usage row is written —
+// those paths carry their own per-Attempt caps in teb.
+func (s *proxyUsageStore) CheckAttemptGate(ctx context.Context, attemptID domain.ID) error {
+	if s == nil || s.box == nil {
+		return errors.New("proxy usage sink is not configured")
+	}
+	if attemptID == "" {
+		return errors.New("attempt id is required")
+	}
+	return s.box.Execution.WithGuardedAttempt(ctx, attemptID, []domain.TaskState{domain.TaskExecuting}, func(tx *sql.Tx, guarded execution.GuardedAttempt) error {
+		if err := s.box.Execution.CheckLeaseGateTx(ctx, tx, guarded.TaskID); err != nil {
+			return err
+		}
+		if s.box.Containment != nil {
+			return s.box.Containment.CheckAttemptAllowedTx(ctx, tx, attemptID, "model_egress")
+		}
+		return nil
+	})
+}
+
 func (s *proxyUsageStore) SettleRequest(ctx context.Context, attemptID, reservationID domain.ID, _ string, inTokens, outTokens int64, status string) error {
 	if s == nil || s.box == nil {
 		return errors.New("proxy usage sink is not configured")

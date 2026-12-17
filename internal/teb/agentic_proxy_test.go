@@ -23,6 +23,8 @@ import (
 type fakeProxyUsageSink struct {
 	mu           sync.Mutex
 	reserveErr   error
+	gateErr      error
+	gateChecks   int
 	reserves     int
 	settlements  []settledCall
 	deniedEvents []deniedEvent
@@ -51,6 +53,13 @@ func (f *fakeProxyUsageSink) ReserveRequest(_ context.Context, attemptID domain.
 	}
 	f.reserves++
 	return domain.ID("res-1"), nil
+}
+
+func (f *fakeProxyUsageSink) CheckAttemptGate(_ context.Context, _ domain.ID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gateChecks++
+	return f.gateErr
 }
 
 func (f *fakeProxyUsageSink) SettleRequest(_ context.Context, attemptID, reservationID domain.ID, provider string, inTokens, outTokens int64, status string) error {

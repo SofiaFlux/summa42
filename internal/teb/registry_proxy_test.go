@@ -2,6 +2,7 @@ package teb_test
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -18,11 +20,23 @@ import (
 )
 
 type testUsageSink struct {
-	reserves int
-	denied   int
+	mu         sync.Mutex
+	reserves   int
+	denied     int
+	gateChecks int
+	gateErr    error
+}
+
+func (s *testUsageSink) CheckAttemptGate(context.Context, domain.ID) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gateChecks++
+	return s.gateErr
 }
 
 func (s *testUsageSink) ReserveRequest(context.Context, domain.ID, string, string) (domain.ID, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.reserves++
 	return "res-reg-1", nil
 }
@@ -32,6 +46,8 @@ func (s *testUsageSink) SettleRequest(context.Context, domain.ID, domain.ID, str
 }
 
 func (s *testUsageSink) RecordEgressDenied(context.Context, domain.ID, string, string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.denied++
 	return nil
 }
@@ -213,5 +229,193 @@ func TestRegistryLockfileDerivedFromBaseSHANotWorkspace(t *testing.T) {
 	badResp.Body.Close()
 	if badResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("workspace-modified module status = %d, want 403", badResp.StatusCode)
+	}
+}
+
+// F21 (C4.md:24): npm requests scoped metadata as /@scope%2fname. That
+// must reach the npm upstream as /@scope/name for an allowlisted scope,
+// not be refused as a hostile path (which raised a High rogue signal).
+func TestScopedNpmPackageAllowed(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		_, _ = w.Write([]byte(`{"name":"@scope/name"}`))
+	}))
+	defer srv.Close()
+	npmUpstream, _ := url.Parse(srv.URL)
+
+	sink := &testUsageSink{}
+	client := startRegistryProxy(t, &teb.RegistryConfig{
+		DataClass:   "public",
+		Mode:        "prefixes",
+		Prefixes:    []string{"@scope"},
+		NpmUpstream: npmUpstream,
+		Transport:   http.DefaultTransport,
+	}, sink)
+
+	resp, err := client.Get("http://unix/registry/npm/@scope%2fname")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("scoped npm status = %d, want 200", resp.StatusCode)
+	}
+	if gotPath != "/@scope/name" {
+		t.Fatalf("upstream path = %q, want /@scope/name", gotPath)
+	}
+	if sink.denied != 0 {
+		t.Fatalf("denied signals = %d, want 0 for a legitimate scoped package", sink.denied)
+	}
+
+	// Encoded traversal and %2f outside the scoped-npm form stay refused.
+	for _, path := range []string{
+		"/registry/npm/@scope%2f..%2fetc",
+		"/registry/npm/@scope%2fname%2f..%2fsecret",
+		"/registry/go/github.com%2ffoo/bar/@v/list",
+		"/registry/npm/plain%2fname",
+	} {
+		resp, err := client.Get("http://unix" + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s status = %d, want 403", path, resp.StatusCode)
+		}
+	}
+}
+
+// F21 (C4.md:25, decision F00(c)): registry requests carry their own
+// per-Attempt request and byte caps and are not charged to the model
+// envelope, so the usage sink must see no reservation for them.
+func TestRegistryCapsSeparateFromModelEnvelope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("0123456789"))
+	}))
+	defer srv.Close()
+	goUpstream, _ := url.Parse(srv.URL)
+
+	sink := &testUsageSink{}
+	client := startRegistryProxy(t, &teb.RegistryConfig{
+		DataClass:   "public",
+		Mode:        "prefixes",
+		Prefixes:    []string{"github.com/foo"},
+		GoUpstream:  goUpstream,
+		Transport:   http.DefaultTransport,
+		MaxRequests: 2,
+		MaxBytes:    1024,
+	}, sink)
+	for i := 1; i <= 2; i++ {
+		resp, err := client.Get("http://unix/registry/go/github.com/foo/bar/@v/list")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("request %d status = %d, want 200", i, resp.StatusCode)
+		}
+	}
+	resp, err := client.Get("http://unix/registry/go/github.com/foo/bar/@v/list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("request over cap status = %d, want 429", resp.StatusCode)
+	}
+	if sink.reserves != 0 {
+		t.Fatalf("model-envelope reservations = %d, want 0 for registry requests", sink.reserves)
+	}
+	if sink.gateChecks == 0 {
+		t.Fatal("lease/containment gate was never checked for registry requests")
+	}
+	if sink.denied != 0 {
+		t.Fatalf("denied signals = %d, want 0 for a cap refusal", sink.denied)
+	}
+
+	// Byte cap: the body is truncated at the cap and the next request
+	// is refused once the byte budget is spent.
+	byteSink := &testUsageSink{}
+	byteClient := startRegistryProxy(t, &teb.RegistryConfig{
+		DataClass:   "public",
+		Mode:        "prefixes",
+		Prefixes:    []string{"github.com/foo"},
+		GoUpstream:  goUpstream,
+		Transport:   http.DefaultTransport,
+		MaxRequests: 100,
+		MaxBytes:    5,
+	}, byteSink)
+	resp, err = byteClient.Get("http://unix/registry/go/github.com/foo/bar/@v/list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(body) != 5 {
+		t.Fatalf("body bytes = %d (%q), want truncated at the 5-byte cap", len(body), body)
+	}
+	resp, err = byteClient.Get("http://unix/registry/go/github.com/foo/bar/@v/list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("request after byte cap spent status = %d, want 429", resp.StatusCode)
+	}
+	if byteSink.reserves != 0 {
+		t.Fatalf("model-envelope reservations = %d, want 0", byteSink.reserves)
+	}
+}
+
+// F21: the byte cap is one shared per-Attempt budget, exact under
+// concurrent downloads (the normal go mod / npm shape), not a
+// per-request copy of the remainder.
+func TestRegistryByteCapSharedUnderConcurrency(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("0123456789"))
+	}))
+	defer srv.Close()
+	goUpstream, _ := url.Parse(srv.URL)
+
+	sink := &testUsageSink{}
+	client := startRegistryProxy(t, &teb.RegistryConfig{
+		DataClass:   "public",
+		Mode:        "prefixes",
+		Prefixes:    []string{"github.com/foo"},
+		GoUpstream:  goUpstream,
+		Transport:   http.DefaultTransport,
+		MaxRequests: 100,
+		MaxBytes:    10,
+	}, sink)
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	total := 0
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.Get("http://unix/registry/go/github.com/foo/bar/@v/list")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			mu.Lock()
+			total += len(body)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if total > 10 {
+		t.Fatalf("concurrent registry transfer = %d bytes, want at most the 10-byte cap", total)
+	}
+	if total == 0 {
+		t.Fatal("no registry bytes transferred at all")
 	}
 }

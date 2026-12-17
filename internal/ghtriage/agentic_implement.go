@@ -575,13 +575,22 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	}
 
 	routes := i.agentic.ProviderRoutes
+	// F21: the registry lockfile allowlist is derived from this
+	// Attempt's pinned BaseSHA (the accepted plan's base commit).
+	// Copy the config so concurrent Attempts never share the field.
+	registryCfg := i.agentic.Registry
+	if registryCfg != nil {
+		copied := *registryCfg
+		copied.BaseSHA = p.cfg.Commit
+		registryCfg = &copied
+	}
 	proxy, err := teb.NewAgenticProxy(teb.AgenticProxyConfig{
 		AttemptID:   p.attempt.ID,
 		SocketPath:  filepath.Join(proxyDir, "proxy.sock"),
 		CostControl: i.agentic.CostControl,
 		UsageSink:   i.agentic.UsageSink,
 		Fetch:       i.agentic.Fetch,
-		Registry:    i.agentic.Registry,
+		Registry:    registryCfg,
 		Routes:      routes,
 	})
 	if err != nil {
@@ -627,6 +636,14 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		"DISABLE_TELEMETRY":                        "1",
 		"DISABLE_AUTOUPDATER":                      "1",
 		"DISABLE_ERROR_REPORTING":                  "1",
+	}
+	// F21 (C4.md:23): point Go and npm at the registry proxy, but
+	// only when live registry access is actually enabled for this
+	// Project (private / mode "none" stay cache-only and get no
+	// registry endpoint to exfiltrate through).
+	if registryCfg.Enabled() {
+		envVars["GOPROXY"] = "http://127.0.0.1/registry/go"
+		envVars["npm_config_registry"] = "http://127.0.0.1/registry/npm"
 	}
 	for k, v := range p.extraEnv {
 		envVars[k] = v
