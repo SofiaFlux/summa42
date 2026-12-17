@@ -347,6 +347,10 @@ func TestDirtyCheckpointDiscardedWithoutOverwritingValidCheckpoint(t *testing.T)
       else
         git -C "$ws_src" log -1 --format=%B | grep -q "cp-valid" || { echo "dirty checkpoint overwrote valid checkpoint!"; exit 27; }
         git -C "$ws_src" log -1 --format=%B | grep -vq "cp-dirty" || { echo "dirty checkpoint leaked into Attempt 2!"; exit 28; }
+        # F23: a resumed Attempt must add its own commit to be a result.
+        printf 'package test\nfunc ValidCP() {}\nfunc Attempt2() {}\n' > "$ws_src/code.go"
+        git -C "$ws_src" add code.go
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "cp2"
       fi
 `
 	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
@@ -377,5 +381,73 @@ func TestDirtyCheckpointDiscardedWithoutOverwritingValidCheckpoint(t *testing.T)
 	}
 	if res2.Record == nil || !res2.Record.AllPassed {
 		t.Fatalf("expected valid resume after discarding dirty checkpoint, got %+v", res2.Record)
+	}
+}
+
+func TestResumedAttemptWithNoNewCommitIsNotAResult(t *testing.T) {
+	f, cfg, caseID := readyImplementation(t, []string{"test", "-f", "code.go"})
+	digest := strings.Repeat("d", 64)
+	wsRoot := t.TempDir()
+
+	stepBody := `
+      attempt_n_file="$STATE/attempt_num"
+      n=$(cat "$attempt_n_file" 2>/dev/null || echo 0)
+      n=$((n + 1))
+      echo "$n" > "$attempt_n_file"
+      if [ "$n" = "1" ]; then
+        printf 'package test\nfunc FromAttempt1() {}\n' > "$ws_src/code.go"
+        git -C "$ws_src" add code.go
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "cp1"
+        i=0
+        while [ ! -f "$STATE/export.done" ] && [ "$i" -lt 40 ]; do
+          sleep 0.05
+          i=$((i + 1))
+        done
+        sleep 0.05
+        exit 137
+      else
+        # Attempt 2 resumes from the checkpoint and exits 0 without
+        # committing: the old checkpoint tree is not its result (F23).
+        test -f "$ws_src/code.go" || { echo "missing checkpoint file"; exit 21; }
+        exit 0
+      fi
+`
+	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
+	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes:     testProviderRoutes(),
+		Mode:               "required",
+		DockerBinary:       mockDocker,
+		Image:              "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:         "/usr/local/bin/s42-entrypoint",
+		CostControl:        "PREPAID_QUOTA",
+		Model:              "claude-sonnet-4-5",
+		AllowedPaths:       []string{"code.go"},
+		Limits:             teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:          &nopUsageSink{},
+		WatchInterval:      50 * time.Millisecond,
+		CheckpointInterval: 40 * time.Millisecond,
+		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+			return []string{"-p", "--model", model}, nil
+		},
+	})
+
+	if _, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, wsRoot); err == nil {
+		t.Fatal("expected Attempt 1 crash to fail")
+	}
+	if _, _, found, err := f.evidenceStore.FindByKind(f.ctx, ghtriage.KindAgenticCheckpoint, 16, func(_ evidence.EvidenceObject, raw []byte) bool {
+		return len(raw) > 0
+	}); err != nil || !found {
+		t.Fatalf("expected checkpoint evidence from Attempt 1, found=%v err=%v", found, err)
+	}
+
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, wsRoot)
+	if err == nil {
+		t.Fatalf("resumed Attempt 2 with no new commit must be refused, got result %+v", res.Record)
+	}
+	if !strings.Contains(err.Error(), "no new commit") {
+		t.Fatalf("refusal must name the missing new commit, got: %v", err)
+	}
+	if _, _, hasResult, err := f.evidenceStore.FindByKind(f.ctx, ghtriage.KindImplementation, 16, func(_ evidence.EvidenceObject, _ []byte) bool { return true }); err != nil || hasResult {
+		t.Fatalf("refused resumed Attempt must not record an implementation result (hasResult=%v err=%v)", hasResult, err)
 	}
 }
