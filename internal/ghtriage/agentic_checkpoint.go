@@ -151,6 +151,26 @@ func ValidateAttemptCheckpointResult(currentAttemptID domain.ID, obj evidence.Ev
 	return nil
 }
 
+// validateResumedAttemptResult is the production-path caller of
+// ValidateAttemptCheckpointResult (F23): a resumed Attempt whose tip is
+// still the resume commit added no commit of its own, so accepting the
+// collected candidate would record the old Attempt's checkpoint tree as
+// this Attempt's result. Refuse it. Missing SHAs fail closed: without
+// both, "added a commit" cannot be shown.
+func validateResumedAttemptResult(currentAttemptID domain.ID, resumedFrom *AgenticCheckpointRecord, resumeCommit, tipSHA string) error {
+	if resumedFrom == nil {
+		return nil
+	}
+	if resumeCommit == "" || tipSHA == "" {
+		return fmt.Errorf("resumed attempt %s: cannot verify a new commit beyond checkpoint of attempt %s (resume commit %q, tip %q)", currentAttemptID, resumedFrom.AttemptID, resumeCommit, tipSHA)
+	}
+	if tipSHA == resumeCommit {
+		validateErr := ValidateAttemptCheckpointResult(currentAttemptID, evidence.EvidenceObject{Kind: KindAgenticCheckpoint}, nil)
+		return fmt.Errorf("resumed attempt %s produced no new commit beyond checkpoint of attempt %s: %w", currentAttemptID, resumedFrom.AttemptID, validateErr)
+	}
+	return nil
+}
+
 func (i *Implementer) latestCheckpoint(ctx context.Context, caseID, taskID domain.ID, baseSHA, sourceState string) (*AgenticCheckpointRecord, []byte, bool, error) {
 	if i == nil || i.evidence == nil {
 		return nil, nil, false, nil
