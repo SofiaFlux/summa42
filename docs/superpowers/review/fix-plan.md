@@ -423,6 +423,50 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Change: pass the parent plan text as `planText` in the child's `sandboxBundleParams` (the same `input.Plan.Canonical()` the parent path uses). Mount only when there is plan text, as F10 does (`len(planText) > 0`); a child with no plan text keeps the current behaviour. Do not put the plan file inside the child workspace checkout.
 - Done when: the test passes, and a child sandbox receives the same mounted plan as the parent sandbox.
 
+**F58 `O`, `OWNER`: large work is recognised and reconnoitred before planning.**
+- After: F21, F51.
+- Related, not blocking: F02 (`OwnerScope`), F25 and F54 (fan-out execution), F26 (shared limits, chunked review), F27 (greenfield grounding), F03 (dependency gate). This card uses them as they are and does not take over their scope.
+- Findings: Owner discussion, 2026-12-17. No C*.md line: this is a new capability, not a review finding. No other card covers it. The nearest existing piece is the planner's read mode (below), which reads inside the grounding budget and cannot report that the work is too large.
+- Problem: Summa42 learns that a task is too large only when a stage fails, after model calls were spent. Established from the repository on 2026-12-17:
+  - Grounding is bounded: at most 32 files and 256 KiB of context (`internal/repoworkspace/source.go:25-26`, `internal/ghtriage/grounding.go:37`). The planner selects at most 32 context files and 1 to 64 allowed paths (`internal/ghtriage/plan.go:397`). Read mode gives the planner at most 4 read turns under `allowed_prefixes` (`internal/ghtriage/plan_read_loop.go:20-21`), and fails when the pinned files alone exceed the byte budget (`:58`).
+  - Larger work fails late: at grounding, at collection (`Oversized`, `internal/repoworkspace/bundle_collect.go:255`), at the dependency gate, or at the scope check. Nothing tells the Owner up front that the manifest scope is missing or too narrow, which dependencies are unknown, or that the work should be split.
+  - `sub_tasks` exist (`plan.go:66`, at most 8, `plan.go:134`) and are checked against the manifest scope (F51), but no planner prompt asks for them, so fan-out is dormant (`planner.go:118-120`, spec §7 item 2).
+- Assumptions (true today; the decision keeps them and does not change them):
+  - No code index: grep finds no symbol, ctags or embedding index in `internal/` or `cmd/`. Recon reads files from the pinned commit.
+  - Full checkout: `repoworkspace` clones the whole repository and checks out the full tree at the pinned commit (`internal/repoworkspace/source.go:204`). No shallow or sparse checkout.
+  - Single-host fan-out: spec `2026-12-01-large-and-greenfield-work-design.md` §4.1; cross-host is a non-goal there (§5). `max_parallel_sandboxes` defaults to 2 (`internal/ghtriage/agentic_fanout.go:71-73`).
+  - `sub_tasks` are dormant, as above.
+- Lesson from F21 (draft PR #229, not merged): its Opus review finding B1 was that ordinary npm and Go client traffic (npm `/-/` audit and update-notifier, Go `/sumdb/`, `golang.org/toolchain/`) raised a High rogue signal at the registry proxy. The PR answers these paths with a plain 404 and no signal. Recon must not repeat that mistake.
+- Scope of the decision (the Owner's idea):
+  1. **Complexity estimator before planning.** A deterministic estimate, without a model call, from signals such as: the number and size of files and packages the issue likely touches; whether grounding would exceed its budget; lockfile size; a manifest scope that is missing or narrower than the touched area; dependencies not covered by the lockfile or `registry_allowlist`. Output: a class (for example `small` or `large`) and the signal values, recorded as evidence.
+  2. **Read-only recon Attempt for large work.** It maps modules, dependencies, tests and the repository's existing tools (build files, test commands, linters; CI files are read, never changed). Output: a recon report and a proposed manifest scope (`allowed_paths` or `allowed_prefixes`, `registry_allowlist`, validation commands).
+  3. **Tools and dependencies only through existing gates.** Registry access goes only through the F21 registry proxy and its allowlist. A new tool or dependency is a proposal in the manifest for the Owner to sign. Recon never widens a scope, an allowlist or a grant by itself.
+  4. **Proposed `sub_tasks` split.** Each sub-task has a per-area scope that is a subset of the proposed manifest scope (the F02 rule). The Owner approves the split before any plan carries it. This is the input that fan-out (spec §4, §7) needs.
+- Non-goals:
+  - No code in this card. Implementation goes into build cards that the decision names.
+  - No code index, no shallow or sparse checkout, no cross-host fan-out. They stay assumptions; any of them is future work with its own card.
+  - No change to `OwnerScope` (F02), the dependency gate (F03) or the registry proxy (F21).
+  - This card does not turn on `sub_tasks` in the planner prompt. That stays the separate decision of spec §7 item 2; this card only defines what recon hands to it.
+  - No automatic manifest change, approval or signature. Recon proposes; the Owner signs.
+- Decisions needed (Opus drafts, the Owner approves), before any code:
+  1. **Estimator signals and thresholds.** Which signals, how each is measured without a model call, the threshold for `large`, and how the thresholds are calibrated. Recommended: start from the existing hard limits (32 files and 256 KiB of grounding, 64 paths and 512 KiB of review), and record every estimate next to the case outcome so the thresholds are recalibrated from evidence, not guessed.
+  2. **When recon is mandatory and when optional.** Recommended: mandatory when the estimate is `large` or any scope or dependency signal fires; optional otherwise, by a manifest setting or an Owner label; never skipped or requested by a model.
+  3. **Who approves the proposed manifest scope and the `sub_tasks` split.** Recommended: the Owner, through the existing signed manifest apply (`summa42 project apply`, which shows every authority field after F31). A delegation (M5) cannot approve a wider scope.
+  4. **Where the recon report is stored and how it is shown.** Recommended: Box-stored evidence on the case (one evidence kind, hashed, bounded size), projected into the next planning prompt only as evidence (R12), and shown to the Owner in the case report.
+  5. **Caps and what happens when one is hit.** Wall time, tokens and cost (and which envelope pays), files and bytes read, read turns, directory depth, report size. Recommended: at any cap, recon stops, records a partial report marked incomplete, and the case is held for the Owner. Planning never continues on a partial view.
+  6. **Relation to the grounding budget.** Recommended: recon has its own caps, outside `MaxContextBytes`. The planner keeps its budget and receives the recon report as a bounded summary, not as raw files.
+  7. **Where recon runs and what it may read.** The host read-only path on the pinned commit (as the planner reads today) or a read-only OCI sandbox; whether recon may read outside the current `allowed_prefixes` (that widens what a model sees, so it is an Owner decision under R6); how `data_class` applies to a private repository (F04, F07).
+  8. **Recon traffic and rogue signals (F21 B1).** Benign recon traffic must not emit rogue or containment signals. Recommended: recon has no network except the model provider; it reads lockfiles and manifests from the pinned commit and does not call the registry proxy. If the decision allows registry metadata lookups, they go through the F21 proxy only after F21 (with its B1 fix) is merged, and a test shows that recon's request set raises no signal.
+  9. **Fail closed.** What happens on an estimator error, an unreadable file, a missing approval, or a plan that does not match the approved split. Recommended: hold and hand to the Owner. No guess and no widening.
+  10. **Mechanism.** Whether the estimator and recon are deterministic, model-assisted or both; whether recon is a new Attempt kind, a workflow stage or a planner mode; and which `cmd/` entry point calls it (R3).
+- Files (decision only): a new DESIGN spec `docs/superpowers/specs/<date>-large-work-recon-design.md` (recommended, because this is a new capability and R6 asks for an Owner-approved spec), or an amendment to §7 of `2026-12-01-large-and-greenfield-work-design.md`. Plus this card's row in the status table.
+- Test first: none for this card, because it changes no code. The decision names the tests of each build card, at least: `TestEstimatorClassifiesFromRecordedSignals`, `TestReconNeverWidensManifestOrAllowlist`, `TestReconCapExceededHoldsForOwner`, `TestReconTrafficRaisesNoRogueSignal`, `TestUnapprovedSubTaskSplitRefused`.
+- Done when:
+  - The decision note answers decisions 1 to 10, each with the chosen option and its reason, and the Owner has approved it.
+  - It separates the assumptions (no code index, full checkout, single host, dormant `sub_tasks`) from future work, and names any future-work card as out of scope.
+  - It splits the build into cards in this file (tier, wave, `After:`, files, named tests), each within R8 and each with a `cmd/` caller (R3).
+  - No build card turns recon on before F21 is merged, and no build card hands a split to fan-out before the decision of spec §7 item 2 is made.
+
 ### Wave 5: Projects (C8)
 
 **F29 `S`: pause stops everything.**
@@ -668,6 +712,7 @@ Tier `S`.
 | F52 | S | todo |
 | F53 | OWNER | todo |
 | F54 | S | todo |
+| F58 | O, OWNER | todo |
 
 Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
 Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, and on reviewing the `S+` diffs.
