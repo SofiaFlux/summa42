@@ -206,7 +206,7 @@ Every `run-gh-*` command also has a `run-repo-*` alias (for example `run-repo-pi
 - Validation runs as the `summa42-validate` user with a private module cache and a per-run Go build cache, both inside its scratch directory and removed with it, and a per-command timeout of 10 minutes by default (see above).
 - Git source preparation uses `GIT_NO_LAZY_FETCH=1`.
 - Supervised publication always creates **draft** pull requests. Nothing in Summa42 marks them ready or merges them.
-- Native execution (including model wrappers) is UNENFORCED. OCI TEB is partly wired into `run-gh-implement` (open cards `F01`, `F10`–`F16`, `F21`; not yet proven end-to-end), while the MCP adapter and capability Session remain primitives that are not wired into execution.
+- Native execution (including model wrappers) is UNENFORCED. OCI TEB is partly wired into `run-gh-implement` (open cards `F01`, `F10`–`F16`; not yet proven end-to-end), while the MCP adapter and capability Session remain primitives that are not wired into execution.
 
 ### Verify isolation on a real host
 
@@ -351,7 +351,7 @@ This feature does **not** implement source-code self-modification or the future 
 
 ## Current MVC scope
 
-Implemented now: single-Cube local runtime composition, SQLite persistence, Ed25519 principals, Constitution bootstrap, embedded restricted OPA, Task/Attempt fencing and leases, immutable Attempt Run Manifests, evidence and independent verification, resource ledger, protected external-operation lifecycle/reconciliation, durable approvals, capability registry primitives, deterministic scheduler/wake semantics, OCI TEB primitives (partly wired into agentic implementation, not yet proven end-to-end; open cards `F01`, `F10`–`F16`, `F21`), deterministic and Codex executor adapters, field observations/sanitized governed feedback, evidence-driven local experience, memory/audit, an MCP adapter and capability Session primitive (not wired into execution), and authenticated local control/CLI.
+Implemented now: single-Cube local runtime composition, SQLite persistence, Ed25519 principals, Constitution bootstrap, embedded restricted OPA, Task/Attempt fencing and leases, immutable Attempt Run Manifests, evidence and independent verification, resource ledger, protected external-operation lifecycle/reconciliation, durable approvals, capability registry primitives, deterministic scheduler/wake semantics, OCI TEB primitives (partly wired into agentic implementation, not yet proven end-to-end; open cards `F01`, `F10`–`F16`), deterministic and Codex executor adapters, field observations/sanitized governed feedback, evidence-driven local experience, memory/audit, an MCP adapter and capability Session primitive (not wired into execution), and authenticated local control/CLI.
 
 Deferred by design: multi-Cube coordination, PostgreSQL, NATS, SPIFFE/SPIRE, Graphiti projection, distributed scheduling, Kubernetes and other infrastructure that is unnecessary for the one-Cube MVC.
 

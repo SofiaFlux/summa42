@@ -36,7 +36,7 @@ Agentic implementation is partly wired behind an OCI sandbox path with
 `--network=none`, a Unix-socket proxy, an audited image, offline bundle export
 and `git fsck`, tested only with mock `docker` runners; M1A is currently blocked
 by review C5/C6 (`docs/superpowers/review/fix-plan.md`, open cards `F01`,
-`F10`–`F16`, `F21`, `F23`–`F28`).
+`F10`–`F16`, `F23`–`F28`).
 
 ```text
 cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)

@@ -490,6 +490,7 @@ type fanoutNopUsageSink struct{}
 func (*fanoutNopUsageSink) ReserveRequest(context.Context, domain.ID, string, string) (domain.ID, error) {
 	return domain.ID("res_1"), nil
 }
+func (*fanoutNopUsageSink) CheckAttemptGate(context.Context, domain.ID) error { return nil }
 func (*fanoutNopUsageSink) SettleRequest(context.Context, domain.ID, domain.ID, string, int64, int64, string) error {
 	return nil
 }

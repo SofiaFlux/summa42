@@ -241,6 +241,31 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 						Allowlist:        append([]string(nil), r.Sandbox.FetchAllowlist...),
 						EvidenceRecorder: evRec,
 					},
+					// F21 (C4.md:23): wire the registry proxy from
+					// the manifest. Mode/prefixes come from
+					// registry_allowlist, the data class is the
+					// repository's effective class (private stays
+					// cache-only), and in lockfile mode the
+					// allowlist is derived from the pinned BaseSHA
+					// commit objects, never the agent workspace.
+					// BaseSHA itself is filled in per Attempt by
+					// the implement path, which knows the accepted
+					// plan's base; the loader fails closed without
+					// it. Caps are the teb defaults (F00(c): own
+					// per-Attempt budgets, not the model envelope).
+					Registry: &teb.RegistryConfig{
+						DataClass:   r.EffectiveDataClass(m.DataClass),
+						Mode:        r.Sandbox.RegistryAllowlist.Mode,
+						Prefixes:    append([]string(nil), r.Sandbox.RegistryAllowlist.Prefixes...),
+						MaxRequests: teb.DefaultRegistryMaxRequests,
+						MaxBytes:    teb.DefaultRegistryMaxBytes,
+						ModulesLoader: func(loadCtx context.Context, baseSHA string) (map[string]bool, error) {
+							if strings.TrimSpace(baseSHA) == "" {
+								return nil, errors.New("registry lockfile allowlist requires the pinned BaseSHA")
+							}
+							return summa42runtime.LoadBaseRegistryAllowlist(loadCtx, srcAbs, strings.TrimSpace(baseSHA))
+						},
+					},
 					ProviderRoutes: []teb.ProxyRoute{route},
 					UsageSink:      sink,
 					WatchRegistry:  sharedSandboxWatcherRegistry,
