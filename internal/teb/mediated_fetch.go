@@ -70,6 +70,11 @@ type mediatedFetcher struct {
 }
 
 func newMediatedFetcher(attemptID domain.ID, costCtrl string, sink ProxyUsageSink, cfg MediatedFetchConfig) (*mediatedFetcher, error) {
+	// F20 (C4.md:22): every allowed fetch records immutable evidence
+	// (spec §2.3), so a fetcher without a recorder must not exist.
+	if cfg.EvidenceRecorder == nil {
+		return nil, errors.New("fetch evidence recorder is required for mediated fetch")
+	}
 	allowed := make(map[string]bool, len(cfg.Allowlist))
 	for _, h := range cfg.Allowlist {
 		host := strings.ToLower(strings.TrimSpace(h))
@@ -218,14 +223,17 @@ func (f *mediatedFetcher) fetch(ctx context.Context, rawTarget string) (statusCo
 		URL: parsed.String(), Status: resp.StatusCode, SHA256: hex.EncodeToString(sum[:]),
 		Bytes: int64(len(body)), Untrusted: true,
 	}
-	if f.cfg.EvidenceRecorder != nil {
-		excerpt := body
-		if len(excerpt) > maxFetchEvidenceExcerpt {
-			excerpt = excerpt[:maxFetchEvidenceExcerpt]
-		}
-		evCopy := ev
-		evCopy.Excerpt = string(excerpt)
-		_ = f.cfg.EvidenceRecorder.RecordFetchEvidence(ctx, f.attemptID, evCopy)
+	excerpt := body
+	if len(excerpt) > maxFetchEvidenceExcerpt {
+		excerpt = excerpt[:maxFetchEvidenceExcerpt]
+	}
+	evCopy := ev
+	evCopy.Excerpt = string(excerpt)
+	if err := f.cfg.EvidenceRecorder.RecordFetchEvidence(ctx, f.attemptID, evCopy); err != nil {
+		// F20: no evidence, no body. Refuse the response and settle
+		// UNKNOWN instead of returning an unrecorded fetch.
+		settleProxyRequest(ctx, f.sink, f.attemptID, resID, "mediated_fetch", 0, 0, "UNKNOWN")
+		return http.StatusBadGateway, "", FetchEvidence{}, nil, "", fmt.Errorf("recording fetch evidence failed: %w", err)
 	}
 	status := "OK"
 	if resp.StatusCode >= 400 {

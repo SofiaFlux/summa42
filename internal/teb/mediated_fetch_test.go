@@ -119,7 +119,7 @@ func TestFetchOutsideAllowlistRefused(t *testing.T) {
 	}
 
 	sink := &fakeProxyUsageSink{}
-	client := startFetchTestProxy(t, "public", []string{"docs.example.com"}, sink, nil, nil, 50, 10, tr)
+	client := startFetchTestProxy(t, "public", []string{"docs.example.com"}, sink, &fakeFetchEvidenceSink{}, nil, 50, 10, tr)
 
 	for _, tc := range []struct {
 		name string
@@ -239,5 +239,53 @@ func TestMediatedFetchEnforcesMethodLengthAndRate(t *testing.T) {
 	bombResp.Body.Close()
 	if bombResp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("gzip bomb status = %d, want 502", bombResp.StatusCode)
+	}
+}
+
+// F20 (C4.md:22): fetch evidence is required. A nil recorder refuses
+// construction, and a recording error refuses the response (the fetched
+// body must not reach the agent) and settles UNKNOWN.
+type failingFetchEvidenceSink struct{ err error }
+
+func (f *failingFetchEvidenceSink) RecordFetchEvidence(_ context.Context, _ domain.ID, _ FetchEvidence) error {
+	return f.err
+}
+
+func TestFetchRefusedWhenEvidenceCannotBeRecorded(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fetched-body-must-not-leak"))
+	}))
+	defer srv.Close()
+
+	tr := srv.Client().Transport.(*http.Transport).Clone()
+	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", strings.TrimPrefix(srv.URL, "https://"))
+	}
+
+	// Nil recorder: the fetcher (and therefore the proxy) refuses to build.
+	if _, err := newMediatedFetcher("attempt-fetch", "PREPAID_QUOTA", &fakeProxyUsageSink{}, MediatedFetchConfig{
+		DataClass: "public",
+		Allowlist: []string{"docs.example.com"},
+		Transport: tr,
+	}); err == nil {
+		t.Fatal("newMediatedFetcher with nil EvidenceRecorder must refuse")
+	}
+
+	// Failing recorder: response refused, body not returned, settle UNKNOWN.
+	sink := &fakeProxyUsageSink{}
+	client := startFetchTestProxy(t, "public", []string{"docs.example.com"}, sink,
+		&failingFetchEvidenceSink{err: io.ErrClosedPipe}, nil, 50, 10, tr)
+	resp, err := client.Get("http://unix/s42/fetch?url=" + url.QueryEscape("https://docs.example.com/ok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusOK || strings.Contains(string(body), "fetched-body-must-not-leak") {
+		t.Fatalf("recording failure must refuse the response: status=%d body=%q", resp.StatusCode, body)
+	}
+	if len(sink.settlements) != 1 || sink.settlements[0].status != "UNKNOWN" {
+		t.Fatalf("settlements = %+v, want one UNKNOWN", sink.settlements)
 	}
 }

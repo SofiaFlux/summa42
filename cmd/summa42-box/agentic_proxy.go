@@ -93,9 +93,11 @@ func executeAgenticProxyCheck(ctx context.Context, args []string, out io.Writer)
 	}
 
 	sink := box.ProxyUsageSink()
-	var evRec teb.FetchEvidenceRecorder
-	if rec, ok := sink.(teb.FetchEvidenceRecorder); ok {
-		evRec = rec
+	// F20 (C4.md:22): the evidence recorder is required; a sink that
+	// cannot record fetch evidence is a config error, not a silent nil.
+	evRec, ok := sink.(teb.FetchEvidenceRecorder)
+	if !ok {
+		return fmt.Errorf("proxy usage sink cannot record fetch evidence")
 	}
 	var regCfg *teb.RegistryConfig
 	if strings.TrimSpace(*registryMode) != "" {

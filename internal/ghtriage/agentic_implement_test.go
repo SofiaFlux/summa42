@@ -253,6 +253,12 @@ func (*nopUsageSink) RecordEgressDenied(context.Context, domain.ID, string, stri
 	return nil
 }
 
+// F20: mediated fetch requires an evidence recorder; the fake sink
+// records nothing but satisfies the interface so fetch configs build.
+func (*nopUsageSink) RecordFetchEvidence(context.Context, domain.ID, teb.FetchEvidence) error {
+	return nil
+}
+
 // TestAcceptedPlanReachesHarness (F10): the agent must receive the accepted
 // plan. The fake docker fails the agent container unless the plan text is
 // found in the read-only file mounted at /task/plan.md, the harness task
