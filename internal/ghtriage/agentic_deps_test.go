@@ -137,9 +137,10 @@ GOCODE
 			UsageSink:      &nopUsageSink{},
 			WatchInterval:  50 * time.Millisecond,
 			Fetch: &teb.MediatedFetchConfig{
-				DataClass: "public",
-				Allowlist: []string{"api.deps.dev"},
-				Transport: tr,
+				DataClass:        "public",
+				Allowlist:        []string{"api.deps.dev"},
+				Transport:        tr,
+				EvidenceRecorder: &nopUsageSink{},
 			},
 			ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
 				return []string{"-p", "--model", model}, nil
@@ -265,9 +266,10 @@ func TestUnknownLicenceIsReportedAsUnknown(t *testing.T) {
 			UsageSink:      &nopUsageSink{},
 			WatchInterval:  50 * time.Millisecond,
 			Fetch: &teb.MediatedFetchConfig{
-				DataClass: "public",
-				Allowlist: []string{"api.deps.dev"},
-				Transport: failingTransport,
+				DataClass:        "public",
+				Allowlist:        []string{"api.deps.dev"},
+				Transport:        failingTransport,
+				EvidenceRecorder: &nopUsageSink{},
 			},
 			ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
 				return []string{"-p", "--model", model}, nil

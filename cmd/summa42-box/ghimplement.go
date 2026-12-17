@@ -199,9 +199,12 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 				}
 				lim := m.EffectiveSandboxLimits()
 				sink := box.ProxyUsageSink()
-				var evRec teb.FetchEvidenceRecorder
-				if rec, ok := sink.(teb.FetchEvidenceRecorder); ok {
-					evRec = rec
+				// F20 (C4.md:22): the evidence recorder is required;
+				// a sink that cannot record fetch evidence is a
+				// config error, not a silent nil.
+				evRec, ok := sink.(teb.FetchEvidenceRecorder)
+				if !ok {
+					return nil, fmt.Errorf("agentic project %s: proxy usage sink cannot record fetch evidence", p.Slug)
 				}
 				cfg := &ghtriage.AgenticConfig{
 					Mode:                 m.EffectiveAgenticMode(),

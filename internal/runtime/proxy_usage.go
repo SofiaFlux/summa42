@@ -153,8 +153,10 @@ func (s *proxyUsageStore) RecordEgressDenied(ctx context.Context, attemptID doma
 }
 
 func (s *proxyUsageStore) RecordFetchEvidence(ctx context.Context, attemptID domain.ID, ev teb.FetchEvidence) error {
+	// F20 (C4.md:22): fail closed. Returning nil without an evidence
+	// store would let the fetch body through unrecorded.
 	if s == nil || s.box == nil || s.box.Evidence == nil {
-		return nil
+		return errors.New("fetch evidence store is not configured")
 	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
