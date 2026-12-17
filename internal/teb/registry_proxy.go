@@ -23,7 +23,7 @@ import (
 // byte budgets. The defaults bound a runaway `go mod download` /
 // `npm install` without starving a legitimate dependency fetch.
 const (
-	DefaultRegistryMaxRequests = 1000
+	DefaultRegistryMaxRequests = 10000
 	DefaultRegistryMaxBytes    = 512 << 20
 )
 
@@ -120,6 +120,16 @@ func newRegistryProxy(attemptID domain.ID, costCtrl string, sink ProxyUsageSink,
 }
 
 func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, cleanPath string) {
+	// Normal npm/go client traffic that is not a package fetch must
+	// not raise a High rogue signal (Opus F21 B1): npm audit /
+	// update-notifier / ping live under /-/, Go checksum-db and
+	// toolchain lookups under /sumdb/ and golang.org/toolchain.
+	// Answer plain 404, no signal; env (npm_config_audit=false etc.,
+	// GOTOOLCHAIN=local) stops most of it before it is sent.
+	if isBenignRegistryPath(cleanPath) {
+		http.NotFound(w, r)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		rp.deny(r.Context(), w, cleanPath, "registry proxy permits GET and HEAD only")
 		return
@@ -144,6 +154,10 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 		rp.deny(r.Context(), w, cleanPath, "unknown registry route")
 		return
 	}
+	if err := checkAttemptGate(r.Context(), rp.sink, rp.attemptID); err != nil {
+		http.Error(w, "request blocked by active lease or containment gate", http.StatusForbidden)
+		return
+	}
 	allowed, err := rp.allowedPackage(r.Context(), pkg)
 	if err != nil {
 		// Fail closed: an allowlist that cannot be derived from the
@@ -163,10 +177,6 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 	// gates on every request (gate without charge), and are admitted
 	// against this Attempt's own request and byte caps; a cap refusal
 	// is a plain 429, not a boundary signal.
-	if err := checkAttemptGate(r.Context(), rp.sink, rp.attemptID); err != nil {
-		http.Error(w, "request blocked by active lease or containment gate", http.StatusForbidden)
-		return
-	}
 	if !rp.admit() {
 		http.Error(w, "registry request or byte cap exceeded for this attempt", http.StatusTooManyRequests)
 		return
@@ -194,6 +204,7 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 					reserve: rp.reserveBytes,
 					refund:  rp.refundBytes,
 				}
+				resp.Close = true
 				resp.ContentLength = -1
 				resp.Header.Del("Content-Length")
 			}
@@ -204,6 +215,19 @@ func (rp *registryProxy) serveHTTP(w http.ResponseWriter, r *http.Request, clean
 		},
 	}
 	proxy.ServeHTTP(capW, r)
+}
+
+func isBenignRegistryPath(cleanPath string) bool {
+	if strings.HasPrefix(cleanPath, "/registry/npm/-/") || cleanPath == "/registry/npm/-" {
+		return true
+	}
+	if strings.HasPrefix(cleanPath, "/registry/go/sumdb/") {
+		return true
+	}
+	if strings.HasPrefix(cleanPath, "/registry/go/golang.org/toolchain/") {
+		return true
+	}
+	return false
 }
 
 // admit charges one registry request against the per-Attempt caps.
@@ -245,6 +269,8 @@ func (rp *registryProxy) refundBytes(n int64) {
 	rp.mu.Unlock()
 }
 
+var errRegistryByteCap = errors.New("registry byte cap exceeded for this attempt")
+
 // cappedReader hands the client at most the Attempt's remaining
 // registry byte budget, shared across concurrent responses.
 type cappedReader struct {
@@ -256,7 +282,10 @@ type cappedReader struct {
 func (c *cappedReader) Read(p []byte) (int, error) {
 	grant := c.reserve(int64(len(p)))
 	if grant <= 0 {
-		return 0, io.EOF
+		// Budget spent: return an error (not clean EOF) so the
+		// proxy breaks the connection instead of presenting a
+		// truncated body as complete.
+		return 0, errRegistryByteCap
 	}
 	n, err := c.body.Read(p[:grant])
 	c.refund(grant - int64(n))
@@ -344,13 +373,38 @@ func parseNpmPackage(subPath string) string {
 
 // LoadLockfileAllowlist reads go.mod, go.sum, and package-lock.json via readFile
 // (pinned to BaseSHA, never workspace) and returns the allowed module/package set.
+// ErrLockfileMissing marks a lockfile that simply is not tracked at
+// BaseSHA; every other read error (invalid BaseSHA, oversized,
+// unreadable) is a real loader failure and must surface so the proxy
+// answers 502 instead of silently admitting nothing (Opus F21 B2).
+var ErrLockfileMissing = errors.New("lockfile not present at base commit")
+
 func LoadLockfileAllowlist(ctx context.Context, readFile func(context.Context, string) ([]byte, error)) (map[string]bool, error) {
 	modules := make(map[string]bool)
-	if raw, err := readFile(ctx, "go.mod"); err == nil {
+	read := func(name string) ([]byte, error) {
+		raw, err := readFile(ctx, name)
+		if errors.Is(err, ErrLockfileMissing) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return raw, nil
+	}
+	raw, err := read("go.mod")
+	if err != nil {
+		return nil, err
+	}
+	if raw != nil {
 		parseGoModModules(raw, modules)
 	}
-	if raw, err := readFile(ctx, "go.sum"); err == nil {
+	raw, err = read("go.sum")
+	if err != nil {
+		return nil, err
+	}
+	if raw != nil {
 		sc := bufio.NewScanner(bytes.NewReader(raw))
+		sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 		for sc.Scan() {
 			fields := strings.Fields(sc.Text())
 			if len(fields) >= 2 {
@@ -358,7 +412,11 @@ func LoadLockfileAllowlist(ctx context.Context, readFile func(context.Context, s
 			}
 		}
 	}
-	if raw, err := readFile(ctx, "package-lock.json"); err == nil {
+	raw, err = read("package-lock.json")
+	if err != nil {
+		return nil, err
+	}
+	if raw != nil {
 		parsePackageLock(raw, modules)
 	}
 	return modules, nil
@@ -366,6 +424,7 @@ func LoadLockfileAllowlist(ctx context.Context, readFile func(context.Context, s
 
 func parseGoModModules(raw []byte, out map[string]bool) {
 	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	inBlock := false
 	for sc.Scan() {
 		line := strings.TrimSpace(strings.Split(sc.Text(), "//")[0])

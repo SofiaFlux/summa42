@@ -23,6 +23,16 @@ import (
 
 const Schema = "repository.context.v1"
 const MaxContextBytes = 256 * 1024
+
+// MaxLockfileBytes bounds lockfile reads (go.sum / package-lock.json
+// routinely exceed MaxContextBytes); only the registry allowlist
+// loader asks for it.
+const MaxLockfileBytes = 32 << 20
+
+// ErrNotTrackedFile marks a path absent at the pinned commit, as
+// opposed to a read failure.
+var ErrNotTrackedFile = errors.New("not a regular tracked file")
+
 const MaxFiles = 32
 
 type Config struct {
@@ -376,8 +386,11 @@ func ReadFile(ctx context.Context, localPath, commit, relPath string, maxBytes i
 		return File{}, fmt.Errorf("access to sensitive path %q denied", relPath)
 	}
 
-	if maxBytes <= 0 || maxBytes > MaxContextBytes {
+	if maxBytes <= 0 {
 		maxBytes = MaxContextBytes
+	}
+	if maxBytes > MaxLockfileBytes {
+		maxBytes = MaxLockfileBytes
 	}
 
 	entry, err := git(ctx, localPath, "ls-tree", "-z", commit, "--", relPath)
@@ -386,7 +399,7 @@ func ReadFile(ctx context.Context, localPath, commit, relPath string, maxBytes i
 	}
 	parts := bytes.Split(entry, []byte{'\t'})
 	if len(parts) != 2 || string(parts[1]) != relPath+"\x00" {
-		return File{}, fmt.Errorf("context file %q is not a regular tracked file", relPath)
+		return File{}, fmt.Errorf("context file %q is not a regular tracked file: %w", relPath, ErrNotTrackedFile)
 	}
 	fields := strings.Fields(string(parts[0]))
 	if len(fields) != 3 || (fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {

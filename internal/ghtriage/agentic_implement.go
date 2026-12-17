@@ -495,14 +495,17 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	defer runCleanup()
 
 	var resumedFrom *AgenticCheckpointRecord
+	var resumeCommit string
 	if p.enableCheckpoints {
 		if cpRec, cpBundle, hasCP, cpErr := i.latestCheckpoint(runCtx, p.c.ID, p.task.ID, p.cfg.Commit, p.sourceState); cpErr != nil {
 			return "", repoworkspace.CollectBundleResult{}, cpErr
 		} else if hasCP {
-			if _, _, err := repoworkspace.PrepareAgentCheckoutFromCheckpoint(runCtx, p.cfg, destination, cpBundle, cpRec.CommitMessages); err != nil {
+			_, resumeSHA, err := repoworkspace.PrepareAgentCheckoutFromCheckpoint(runCtx, p.cfg, destination, cpBundle, cpRec.CommitMessages)
+			if err != nil {
 				return "", repoworkspace.CollectBundleResult{}, err
 			}
 			resumedFrom = cpRec
+			resumeCommit = resumeSHA
 		}
 	}
 	if resumedFrom == nil {
@@ -644,6 +647,13 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	if registryCfg.Enabled() {
 		envVars["GOPROXY"] = "http://127.0.0.1/registry/go"
 		envVars["npm_config_registry"] = "http://127.0.0.1/registry/npm"
+		// Keep normal client chatter off the proxy: audit,
+		// funding and update-notifier calls and toolchain
+		// downloads are not package fetches (Opus F21 B1).
+		envVars["npm_config_audit"] = "false"
+		envVars["npm_config_fund"] = "false"
+		envVars["npm_config_update_notifier"] = "false"
+		envVars["GOTOOLCHAIN"] = "local"
 	}
 	for k, v := range p.extraEnv {
 		envVars[k] = v
@@ -756,6 +766,12 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		Greenfield:           p.greenfield,
 	})
 	if err != nil {
+		return "", repoworkspace.CollectBundleResult{}, err
+	}
+	// F23: a resumed Attempt must add a commit. Refuse before the
+	// candidate can be validated, recorded or published as this
+	// Attempt's result when its tip is still the resume commit.
+	if err := validateResumedAttemptResult(p.attempt.ID, resumedFrom, resumeCommit, collected.TipSHA); err != nil {
 		return "", repoworkspace.CollectBundleResult{}, err
 	}
 	// From here the deferred cleanup failure is evidence-only (see

@@ -197,7 +197,10 @@ func (s *proxyUsageStore) RecordFetchEvidence(ctx context.Context, attemptID dom
 // from the pinned BaseSHA commit in sourceRepo (never from an agent workspace).
 func LoadBaseRegistryAllowlist(ctx context.Context, sourceRepo, baseSHA string) (map[string]bool, error) {
 	return teb.LoadLockfileAllowlist(ctx, func(fCtx context.Context, relPath string) ([]byte, error) {
-		f, err := repoworkspace.ReadFile(fCtx, sourceRepo, baseSHA, relPath, repoworkspace.MaxContextBytes)
+		f, err := repoworkspace.ReadFile(fCtx, sourceRepo, baseSHA, relPath, repoworkspace.MaxLockfileBytes)
+		if errors.Is(err, repoworkspace.ErrNotTrackedFile) {
+			return nil, teb.ErrLockfileMissing
+		}
 		if err != nil {
 			return nil, err
 		}
