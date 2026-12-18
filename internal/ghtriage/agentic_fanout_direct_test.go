@@ -1391,3 +1391,222 @@ func testCredentialedProviderRoutes() []teb.ProxyRoute {
 type fanoutStaticToken string
 
 func (s fanoutStaticToken) Token(context.Context) (string, error) { return string(s), nil }
+
+// F25 tests.
+
+func fanoutChildIDs(t *testing.T, s *fanoutStage) []domain.ID {
+	t.Helper()
+	rows, err := s.f.store.DB().QueryContext(s.f.ctx, `SELECT task_id FROM tasks WHERE parent_task_id = ? ORDER BY rowid`, s.parentTask.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var ids []domain.ID
+	for rows.Next() {
+		var id domain.ID
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
+func fanoutCommitStep() string {
+	return `
+      child_obj=""
+      for a in $(cat "$argsfile"); do
+        case "$a" in SUMMA42_SUBTASK_INDEX=*) child_obj="${a#SUMMA42_SUBTASK_INDEX=}" ;; esac
+      done
+      if [ "$child_obj" = "0" ]; then
+        mkdir -p "$ws_src/pkg/alpha"
+        printf 'package alpha\n' > "$ws_src/pkg/alpha/a.go"
+        git -C "$ws_src" add pkg/alpha/a.go
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child 0 alpha"
+      else
+        mkdir -p "$ws_src/pkg/beta"
+        printf 'package beta\n' > "$ws_src/pkg/beta/b.go"
+        git -C "$ws_src" add pkg/beta/b.go
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child 1 beta"
+      fi
+`
+}
+
+func fanoutTwoSubTasks() []PlanSubTask {
+	return []PlanSubTask{
+		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
+		{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
+	}
+}
+
+func fanoutInput(s *fanoutStage, subTasks []PlanSubTask) ImplementationInput {
+	in := s.input(subTasks)
+	in.Plan.Source.AllowedPaths = append(in.Plan.Source.AllowedPaths, "pkg/alpha/a.go", "pkg/beta/b.go")
+	return in
+}
+
+// TestParentLeaseLossCancelsChildren (F25): revoking the parent lease
+// through the execution service (not a context cancel) must cancel the
+// children and fail the fan-out promptly.
+func TestParentLeaseLossCancelsChildren(t *testing.T) {
+	subTasks := fanoutTwoSubTasks()
+	s := readyFanOutStage(t, subTasks, "\n      sleep 10\n")
+	parentAttempt := s.startParentAttempt(t)
+	reg := teb.NewWatcherRegistry()
+	impl := s.implementer(t, reg, 40*time.Millisecond)
+	runCtx, cancel := context.WithCancel(s.f.ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := impl.runFanOutAttempt(runCtx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
+			4*time.Second, fanoutInput(s, subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+		done <- err
+	}()
+	deadline := time.Now().Add(8 * time.Second)
+	for len(reg.ActiveAttempts()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if got := len(reg.ActiveAttempts()); got != 2 {
+		cancel()
+		<-done
+		t.Fatalf("expected 2 active child attempts before lease loss, got %d", got)
+	}
+	revokeAt := time.Now()
+	if err := s.f.execSvc.RevokeLease(s.f.ctx, parentAttempt.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "parent lease") {
+			t.Fatalf("expected parent lease failure, got %v", err)
+		}
+		if elapsed := time.Since(revokeAt); elapsed >= 5*time.Second {
+			t.Fatalf("children took %s to cancel after parent lease loss (>= 5s)", elapsed)
+		}
+	case <-time.After(6 * time.Second):
+		cancel() // cleanup only; the assertion is the timeout above
+		<-done
+		t.Fatal("fan-out did not fail within 6s of parent lease revocation: children kept running")
+	}
+	if _, statErr := os.Stat(filepath.Join(s.stateDir, "export.done")); !os.IsNotExist(statErr) {
+		t.Fatal("expected zero bundle export after parent lease loss")
+	}
+	for _, cid := range fanoutChildIDs(t, s) {
+		ct, err := s.f.execSvc.Task(s.f.ctx, cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ct.State == domain.TaskSucceeded {
+			t.Fatalf("child %s SUCCEEDED despite parent lease loss", cid)
+		}
+	}
+}
+
+// TestChildrenNotAcceptedBeforeParentValidation (F25): a child is
+// completed-but-unaccepted until the parent's combined validation passes;
+// acceptance then cites the child candidate and the parent record.
+func TestChildrenNotAcceptedBeforeParentValidation(t *testing.T) {
+	subTasks := fanoutTwoSubTasks()
+	// Combined validation fails: children must stay unaccepted.
+	s := readyFanOutStage(t, subTasks, fanoutCommitStep(), []string{"false"})
+	parentAttempt := s.startParentAttempt(t)
+	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
+	res, err := impl.runFanOutAttempt(s.f.ctx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
+		10*time.Minute, fanoutInput(s, subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+	if err != nil || res.Record == nil || res.Record.AllPassed {
+		t.Fatalf("expected combined validation AllPassed=false, got err=%v record=%+v", err, res.Record)
+	}
+	ids := fanoutChildIDs(t, s)
+	if len(ids) != 2 {
+		t.Fatalf("expected 2 child tasks, got %v", ids)
+	}
+	for _, cid := range ids {
+		ct, err := s.f.execSvc.Task(s.f.ctx, cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ct.State != domain.TaskAwaitingVerification {
+			t.Fatalf("child %s state = %s, want AWAITING_VERIFICATION (not accepted before parent validation)", cid, ct.State)
+		}
+		var n int
+		if err := s.f.store.DB().QueryRowContext(s.f.ctx,
+			`SELECT count(*) FROM acceptance_records WHERE task_id = ?`, cid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("child %s has %d acceptance records before parent validation", cid, n)
+		}
+	}
+
+	// Combined validation passes: children accepted with parent evidence.
+	s2 := readyFanOutStage(t, subTasks, fanoutCommitStep())
+	parentAttempt2 := s2.startParentAttempt(t)
+	impl2 := s2.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
+	res, err = impl2.runFanOutAttempt(s2.f.ctx, s2.f.ctx, teb.NewDockerProvider(s2.mockDocker), s2.c, s2.parentTask, parentAttempt2,
+		10*time.Minute, fanoutInput(s2, subTasks), s2.sourceRepo, t.TempDir(), s2.expected(), s2.cfg.Source, s2.sourceState, s2.fail(parentAttempt2))
+	if err != nil {
+		t.Fatalf("fanout run failed: %v", err)
+	}
+	for _, cid := range res.ChildTaskIDs {
+		ct, err := s2.f.execSvc.Task(s2.f.ctx, cid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ct.State != domain.TaskSucceeded {
+			t.Fatalf("child %s state = %s, want SUCCEEDED after parent validation", cid, ct.State)
+		}
+		rec, found, err := s2.f.verifSvc.FindAcceptance(s2.f.ctx, cid)
+		if err != nil || !found {
+			t.Fatalf("child %s acceptance: found=%v err=%v", cid, found, err)
+		}
+		seen := map[domain.ID]bool{}
+		for _, id := range rec.EvidenceIDs {
+			seen[id] = true
+		}
+		if !seen[res.EvidenceID] {
+			t.Fatalf("child %s acceptance evidence %v does not cite parent record %s", cid, rec.EvidenceIDs, res.EvidenceID)
+		}
+		if len(rec.EvidenceIDs) < 2 {
+			t.Fatalf("child %s acceptance evidence %v must also cite the child candidate", cid, rec.EvidenceIDs)
+		}
+	}
+}
+
+// TestChildCheckpointsEnabled (F25): child sandboxes run with periodic
+// checkpoints, so a child that commits and keeps running leaves a
+// checkpoint record keyed to the child task.
+func TestChildCheckpointsEnabled(t *testing.T) {
+	subTasks := fanoutTwoSubTasks()
+	s := readyFanOutStage(t, subTasks, fanoutCommitStep()+"\n      sleep 2\n")
+	parentAttempt := s.startParentAttempt(t)
+	impl := s.implementer(t, teb.NewWatcherRegistry(), 40*time.Millisecond)
+	impl.agentic.CheckpointInterval = 40 * time.Millisecond
+	res, err := impl.runFanOutAttempt(s.f.ctx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
+		10*time.Minute, fanoutInput(s, subTasks), s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+	if err != nil {
+		t.Fatalf("fanout run failed: %v", err)
+	}
+	for _, cid := range res.ChildTaskIDs {
+		found := false
+		_, _, _, err := s.f.evidenceStore.FindByKind(s.f.ctx, KindAgenticCheckpoint, 128,
+			func(_ evidence.EvidenceObject, raw []byte) bool {
+				var rec AgenticCheckpointRecord
+				if json.Unmarshal(raw, &rec) != nil {
+					return false
+				}
+				if rec.TaskID == cid {
+					found = true
+				}
+				return false
+			})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !found {
+			t.Fatalf("no checkpoint record for child task %s: child checkpoints are disabled", cid)
+		}
+	}
+}

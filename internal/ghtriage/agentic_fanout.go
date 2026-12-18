@@ -77,27 +77,8 @@ func (i *Implementer) runFanOutAttempt(
 	fanCtx, cancelChildren := context.WithCancel(runCtx)
 	defer cancelChildren()
 
-	// Renew parent lease periodically while children execute concurrently so parent Attempt stays alive.
-	stopParentLease := make(chan struct{})
-	var leaseWG sync.WaitGroup
-	leaseWG.Add(1)
-	go func() {
-		defer leaseWG.Done()
-		ticker := time.NewTicker(max(lease/4, time.Second))
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopParentLease:
-				return
-			case <-fanCtx.Done():
-				return
-			case <-ticker.C:
-				_ = i.exec.RenewLease(fanCtx, parentAttempt.ID, lease)
-			}
-		}
-	}()
-
 	childrenOut := make([]repoworkspace.ChildCandidate, len(subTasks))
+	childEvidence := make([]domain.ID, len(subTasks))
 	var firstErr error
 	var errMu sync.Mutex
 	setErr := func(e error) {
@@ -111,6 +92,34 @@ func (i *Implementer) runFanOutAttempt(
 		errMu.Unlock()
 		cancelChildren()
 	}
+
+	// Renew parent lease periodically while children execute concurrently so parent Attempt stays alive.
+	// F25: a renewal failure (parent revoked/contained) cancels the
+	// children and fails the fan-out; ignoring it let children run on
+	// under a dead parent and the parent merge and finalize anyway.
+	stopParentLease := make(chan struct{})
+	var leaseWG sync.WaitGroup
+	leaseWG.Add(1)
+	go func() {
+		defer leaseWG.Done()
+		// Cap the interval: with a production lease of minutes, lease/4
+		// would detect a revoked parent minutes late (spec §4.1.3: 5s).
+		ticker := time.NewTicker(min(max(lease/4, time.Second), 5*time.Second))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopParentLease:
+				return
+			case <-fanCtx.Done():
+				return
+			case <-ticker.C:
+				if err := i.exec.RenewLease(fanCtx, parentAttempt.ID, lease); err != nil {
+					setErr(fmt.Errorf("parent lease renewal failed: %w", err))
+					return
+				}
+			}
+		}
+	}()
 
 	var wg sync.WaitGroup
 	for idx, st := range subTasks {
@@ -156,7 +165,7 @@ func (i *Implementer) runFanOutAttempt(
 					"SUMMA42_SUBTASK_INDEX":     strconv.Itoa(idx),
 					"SUMMA42_SUBTASK_OBJECTIVE": st.Objective,
 				},
-				enableCheckpoints: false,
+				enableCheckpoints: true, // F25: periodic checkpoints per child (spec §4.1.2)
 				wallTime:          i.agenticWallTime(),
 			}, prov)
 			if execErr != nil {
@@ -186,15 +195,10 @@ func (i *Implementer) runFanOutAttempt(
 				setErr(cErr)
 				return
 			}
-			if _, aErr := i.verify.AcceptTask(fanCtx, childTask.ID, verification.AcceptanceRequest{
-				VerifierID:   domain.ID("box-child-verifier"),
-				VerifierType: "BOX_CHILD",
-				CriteriaMet:  true,
-				EvidenceIDs:  []domain.ID{evObj.ID},
-			}); aErr != nil {
-				setErr(aErr)
-				return
-			}
+			// F25: completed-but-unaccepted. The child is accepted only
+			// after the parent's combined validation passes, with that
+			// evidence; a constant verdict here was a fabricated result.
+			childEvidence[idx] = evObj.ID
 
 			childrenOut[idx] = repoworkspace.ChildCandidate{
 				WorkRepoDir: childWorkRepo,
@@ -230,7 +234,25 @@ func (i *Implementer) runFanOutAttempt(
 		ChangedPaths: mergedPaths,
 		Oversized:    len(mergedPaths) > 64,
 	}
-	return i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, fail)
+	res, err := i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, fail)
+	if err != nil || res.Held || res.Record == nil || !res.Record.AllPassed || res.EvidenceID == "" {
+		// Combined validation did not pass (or the candidate is held):
+		// children stay completed-but-unaccepted.
+		return res, err
+	}
+	for idx, childID := range childIDs {
+		if _, aErr := i.verify.AcceptTask(runCtx, childID, verification.AcceptanceRequest{
+			VerifierID:   domain.ID("box-child-verifier"),
+			VerifierType: "BOX_CHILD",
+			CriteriaMet:  true,
+			EvidenceIDs:  []domain.ID{childEvidence[idx], res.EvidenceID},
+		}); aErr != nil {
+			// The parent attempt is already completed by finalize; report
+			// the acceptance failure instead of failing the attempt.
+			return res, fmt.Errorf("accept child %d after parent validation: %w", idx, aErr)
+		}
+	}
+	return res, nil
 }
 
 // subTaskInOwnerScope reports whether every path a sub_task may write is
