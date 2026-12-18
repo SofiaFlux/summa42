@@ -315,6 +315,16 @@ func TestRegistryCapsSeparateFromModelEnvelope(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Drain before closing: cappedReader reserves the whole
+		// remaining byte budget for the duration of each server-side
+		// Read and refunds the unread part afterwards, so a request
+		// admitted while the previous response is still copying can
+		// see the budget as spent and get a spurious 429. Reading to
+		// EOF synchronizes with the server finishing the copy (and
+		// the refund); closing unread does not.
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatalf("request %d body: %v", i, err)
+		}
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("request %d status = %d, want 200", i, resp.StatusCode)
