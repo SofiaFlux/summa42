@@ -207,7 +207,7 @@ func fanoutReadyToPlanDecision(issue int64, revision string) Decision {
 // implementation task (eligible, no attempt yet), plus the stored plan,
 // source-context and review evidence, which the caller cites in the
 // directly-constructed implementation input.
-func (f *fanoutFixture) fanoutStage(t *testing.T, cfg GroundingConfig, subTasks []PlanSubTask) (workflowcase.Case, domain.Task, domain.ID, domain.ID, domain.ID) {
+func (f *fanoutFixture) fanoutStage(t *testing.T, cfg GroundingConfig, subTasks []PlanSubTask) (workflowcase.Case, domain.Task, domain.ID, domain.ID, domain.ID, domain.ID, string) {
 	t.Helper()
 	c, err := f.cases.Get(f.ctx, f.caseID)
 	if err != nil {
@@ -363,7 +363,7 @@ func (f *fanoutFixture) fanoutStage(t *testing.T, cfg GroundingConfig, subTasks 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c3, parentTask, object.ID, srcObj.ID, revObj.ID
+	return c3, parentTask, object.ID, srcObj.ID, revObj.ID, decisionID, srcObj.ContentHash
 }
 
 func writeFanoutMockDocker(t *testing.T, baseSHA, stepBody string) (mockDocker, stateDir string) {
@@ -411,6 +411,7 @@ EOF
     ws_src=$(grep -o 'src=[^,]*,dst=/workspace[^ ]*' "$argsfile" | head -n1 | sed 's/^src=//;s/,dst=.*//' || true)
     proxy_src=$(grep -o 'src=[^,]*,dst=/run/s42-proxy' "$argsfile" | head -n1 | sed 's/^src=//;s/,dst=.*//' || true)
     out_src=$(grep -o 'src=[^,]*,dst=/out' "$argsfile" | head -n1 | sed 's/^src=//;s/,dst=.*//' || true)
+    plan_src=$(grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' "$argsfile" | head -n1 | sed 's/^src=//;s/,dst=.*//' || true)
     # F12 ownership/cleanup helpers: exactly /workspace + /out, both rw.
     if grep -q -- '--label=summa42.role=ownership' "$argsfile" 2>/dev/null; then
       cat <<EOF
@@ -425,8 +426,12 @@ EOF
 [{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/bin/sh"],"Env":["GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_NO_REPLACE_OBJECTS=1"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":false},{"Type":"bind","Source":"$out_src","Destination":"/out","RW":true}]}]
 EOF
     elif [ -n "$proxy_src" ]; then
+      plan_mount=""
+      if [ -n "$plan_src" ]; then plan_mount=",{\"Type\":\"bind\",\"Source\":\"$plan_src\",\"Destination\":\"/task/plan.md\",\"RW\":false}"; fi
+      plan_env=""
+      if grep -q 'SUMMA42_PLAN_PATH=/task/plan.md' "$argsfile"; then plan_env=',"SUMMA42_PLAN_PATH=/task/plan.md"'; fi
       cat <<EOF
-[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}]}]
+[{"Id":"$cid","Config":{"User":"65532:65532","Entrypoint":["/usr/local/bin/s42-entrypoint"],"Env":["ANTHROPIC_AUTH_TOKEN=s42-placeholder"$plan_env]},"HostConfig":{"ReadonlyRootfs":true,"CapDrop":["ALL"],"CapAdd":null,"SecurityOpt":["no-new-privileges"],"Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","PidsLimit":64,"Memory":268435456,"MemorySwap":268435456,"NanoCpus":500000000,"ExtraHosts":null,"Dns":null,"Devices":[],"Tmpfs":{"/tmp":"rw,exec,nosuid,nodev,size=67108864,uid=65532,gid=65532"}},"Mounts":[{"Type":"bind","Source":"$ws_src","Destination":"/workspace","RW":true},{"Type":"bind","Source":"$proxy_src","Destination":"/run/s42-proxy","RW":false}$plan_mount]}]
 EOF
     else
       cat <<EOF
@@ -529,6 +534,8 @@ type fanoutStage struct {
 	planObj     domain.ID
 	srcObj      domain.ID
 	revObj      domain.ID
+	decisionObj domain.ID
+	contextHash string
 	cfg         GroundingConfig
 	sourceRepo  string
 	sourceState string
@@ -609,14 +616,14 @@ func readyFanOutStageWithPlanPaths(t *testing.T, subTasks []PlanSubTask, stepBod
 		`{"Capabilities":["github.issue.read","workspace.repo.write","workspace.test"],"Actions":["github.issue.read","workspace.repo.write","workspace.test"]}`, c.ID); err != nil {
 		t.Fatal(err)
 	}
-	c3, parentTask, planObj, srcObj, revObj := f.fanoutStage(t, cfg, subTasks)
+	c3, parentTask, planObj, srcObj, revObj, decisionObj, contextHash := f.fanoutStage(t, cfg, subTasks)
 	sourceState, err := repoworkspace.SourceState(f.ctx, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mockDocker, stateDir := writeFanoutMockDocker(t, cfg.Source.Commit, stepBody)
 	return &fanoutStage{f: f, c: c3, parentTask: parentTask,
-		planObj: planObj, srcObj: srcObj, revObj: revObj, cfg: cfg, sourceRepo: dir, sourceState: sourceState,
+		planObj: planObj, srcObj: srcObj, revObj: revObj, decisionObj: decisionObj, contextHash: contextHash, cfg: cfg, sourceRepo: dir, sourceState: sourceState,
 		mockDocker: mockDocker, stateDir: stateDir}
 }
 
@@ -631,13 +638,16 @@ func (s *fanoutStage) input(subTasks []PlanSubTask) ImplementationInput {
 			Source: &PlanSource{
 				BaseSHA:            s.cfg.Source.Commit,
 				ContextEvidenceID:  s.srcObj,
+				ContextHash:        s.contextHash,
 				AllowedPaths:       append([]string(nil), s.cfg.AllowedPaths...),
 				ValidationCommands: append([][]string(nil), s.cfg.ValidationCommands...),
 			},
-			CaseID:     s.c.ID,
-			Repository: "o/r",
-			Issue:      42,
-			Revision:   s.c.RevisionID,
+			CaseID:             s.c.ID,
+			DecisionEvidenceID: s.decisionObj,
+			SnapshotEvidenceID: domain.ID(s.c.ObservationEvidenceID),
+			Repository:         "o/r",
+			Issue:              42,
+			Revision:           s.c.RevisionID,
 			PlanOutput: PlanOutput{
 				Summary:  "Split plan into parallel child tasks",
 				Steps:    []PlanStep{{Objective: "Implement parallel sub-tasks", DoneWhen: "Both packages compile and pass"}},
@@ -1391,3 +1401,41 @@ func testCredentialedProviderRoutes() []teb.ProxyRoute {
 type fanoutStaticToken string
 
 func (s fanoutStaticToken) Token(context.Context) (string, error) { return string(s), nil }
+
+// TestChildPlanReachesHarness (F54): a fan-out child must receive the
+// accepted plan the same way the parent does (F10) — read-only mount at
+// /task/plan.md containing the plan text, harness prompt, and
+// SUMMA42_PLAN_PATH env. The fake docker fails the child container
+// unless all three are present.
+func TestChildPlanReachesHarness(t *testing.T) {
+	subTasks := []PlanSubTask{
+		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
+	}
+	stepBody := `
+      plan_mount=$(grep -o -e '--mount=type=bind,src=[^ ]*,dst=/task/plan.md,readonly' "$argsfile" || true)
+      if [ -z "$plan_mount" ]; then echo "F54: no read-only /task/plan.md mount in child docker create args" >&2; exit 9; fi
+      plan_src=$(printf '%s\n' "$plan_mount" | sed 's/.*src=//;s/,dst=.*//')
+      plan_mode=$(stat -c %a "$plan_src")
+      if [ "$plan_mode" != "444" ]; then echo "F54: plan file mode $plan_mode, want 444" >&2; exit 9; fi
+      if ! grep -q 'Split plan into parallel child tasks' "$plan_src"; then echo "F54: accepted plan text not found in mounted /task/plan.md" >&2; exit 9; fi
+      if ! grep -q 'Implement the plan in /task/plan.md' "$argsfile"; then echo "F54: harness task argument missing prompt for /task/plan.md" >&2; exit 9; fi
+      if ! grep -q 'SUMMA42_PLAN_PATH=/task/plan.md' "$argsfile"; then echo "F54: SUMMA42_PLAN_PATH env missing" >&2; exit 9; fi
+      mkdir -p "$ws_src/pkg/alpha"
+      printf 'package alpha\nfunc A() int { return 1 }\n' > "$ws_src/pkg/alpha/a.go"
+      git -C "$ws_src" add pkg/alpha/a.go
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child alpha"
+`
+	s := readyFanOutStage(t, subTasks, stepBody, []string{"test", "-f", "pkg/alpha/a.go"})
+	parentAttempt := s.startParentAttempt(t)
+	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
+	in := s.input(subTasks)
+	in.Plan.Source.AllowedPaths = append(in.Plan.Source.AllowedPaths, "pkg/alpha/a.go")
+	res, err := impl.runFanOutAttempt(s.f.ctx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
+		10*time.Minute, in, s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+	if err != nil {
+		t.Fatalf("fanout run failed, plan did not reach child harness: %v", err)
+	}
+	if res.Record == nil || !res.Record.AllPassed {
+		t.Fatalf("expected passing fanout record, got %+v", res.Record)
+	}
+}
