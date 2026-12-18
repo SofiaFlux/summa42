@@ -48,6 +48,14 @@ func (i *Implementer) runFanOutAttempt(
 			return fail(fmt.Errorf("sub_task %d scope exceeds owner scope", idx))
 		}
 	}
+	// F54: children receive the accepted plan the same way the parent
+	// does (F10). Serialize once, before any child task exists; a
+	// serialization failure fails the attempt — no silent child run
+	// without a plan.
+	planBytes, err := input.Plan.Canonical()
+	if err != nil {
+		return fail(fmt.Errorf("agentic fan-out refused: accepted plan cannot be serialized: %w", err))
+	}
 	childTasks := make([]domain.Task, len(subTasks))
 	childIDs := make([]domain.ID, len(subTasks))
 
@@ -158,6 +166,7 @@ func (i *Implementer) runFanOutAttempt(
 				},
 				enableCheckpoints: false,
 				wallTime:          i.agenticWallTime(),
+				planText:          planBytes,
 			}, prov)
 			if execErr != nil {
 				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
