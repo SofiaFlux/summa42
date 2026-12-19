@@ -451,3 +451,78 @@ func TestResumedAttemptWithNoNewCommitIsNotAResult(t *testing.T) {
 		t.Fatalf("refused resumed Attempt must not record an implementation result (hasResult=%v err=%v)", hasResult, err)
 	}
 }
+
+// TestCheckpointCollectionUsesOwnerScope (F52): checkpoint collection must
+// use the unified owner scope (plan ∩ manifest), not the manifest scope
+// alone. The plan names only code.go; the manifest also allows
+// manifest_only.go. An agent commit touching both must be discarded at
+// checkpoint time (rejected evidence, no stored checkpoint), exactly as
+// final collection would refuse it — a checkpoint bundle must never
+// contain a path the plan does not name.
+func TestCheckpointCollectionUsesOwnerScope(t *testing.T) {
+	f, cfg, caseID := readyImplementationWithPlanPaths(t, []string{"code.go"}, []string{"test", "-f", "code.go"})
+	digest := strings.Repeat("d", 64)
+	wsRoot := t.TempDir()
+
+	stepBody := `
+      printf 'package test\nfunc Planned() {}\n' > "$ws_src/code.go"
+      printf 'package test\nfunc ManifestOnly() {}\n' > "$ws_src/manifest_only.go"
+      git -C "$ws_src" add code.go manifest_only.go
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "cp: planned + manifest-only"
+      i=0
+      while [ ! -f "$STATE/export.done" ] && [ "$i" -lt 100 ]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+      # Give the checkpoint capture time to collect (and, after F52,
+      # reject) the exported bundle before the crash.
+      sleep 1
+      exit 137
+`
+	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
+	impl := newImplementer(t, f, &implementationModel{}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes:     testProviderRoutes(),
+		Mode:               "required",
+		DockerBinary:       mockDocker,
+		Image:              "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
+		Entrypoint:         "/usr/local/bin/s42-entrypoint",
+		CostControl:        "PREPAID_QUOTA",
+		Model:              "claude-sonnet-4-5",
+		AllowedPaths:       []string{"code.go", "manifest_only.go"},
+		Limits:             teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+		UsageSink:          &nopUsageSink{},
+		WatchInterval:      50 * time.Millisecond,
+		CheckpointInterval: 40 * time.Millisecond,
+		ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+			return []string{"-p", "--model", model}, nil
+		},
+	})
+
+	if _, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, wsRoot); err == nil {
+		t.Fatal("expected simulated crash to fail")
+	}
+	// No stored checkpoint may contain the manifest-only path.
+	_, cpRaw, found, err := f.evidenceStore.FindByKind(f.ctx, ghtriage.KindAgenticCheckpoint, 16, func(_ evidence.EvidenceObject, raw []byte) bool {
+		var rec ghtriage.AgenticCheckpointRecord
+		return json.Unmarshal(raw, &rec) == nil && rec.CaseID == caseID
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found {
+		var rec ghtriage.AgenticCheckpointRecord
+		if err := json.Unmarshal(cpRaw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatalf("checkpoint stored with ChangedPaths=%v; manifest_only.go is outside the owner scope and the checkpoint must be discarded", rec.ChangedPaths)
+	}
+	// The discard is signalled, not silent: a rejected-checkpoint record
+	// names the out-of-scope path.
+	_, rejRaw, rejFound, err := f.evidenceStore.FindByKind(f.ctx, ghtriage.KindAgenticCheckpointRejected, 16, func(_ evidence.EvidenceObject, raw []byte) bool {
+		var rec ghtriage.AgenticCheckpointRejectedRecord
+		return json.Unmarshal(raw, &rec) == nil && rec.CaseID == caseID && strings.Contains(rec.Error, "manifest_only.go")
+	})
+	if err != nil || !rejFound {
+		t.Fatalf("expected rejected-checkpoint evidence naming manifest_only.go, found=%v err=%v raw=%s", rejFound, err, rejRaw)
+	}
+}

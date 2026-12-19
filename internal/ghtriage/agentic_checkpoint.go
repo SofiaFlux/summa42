@@ -220,6 +220,11 @@ type checkpointCaptureState struct {
 // nor removes that dir: the export script replaces candidate.bundle
 // itself (rm -f + umask 022), and the dir is emptied by the cleanup
 // container and removed with the attempt parent after the Attempt.
+// The collection scope is the Attempt's own scope (F52): the unified
+// owner scope for a parent Attempt, the child scope for a fan-out child
+// — the same allowedPaths/allowedPrefixes/greenfield the final
+// collection uses, never the manifest scope alone. A checkpoint bundle
+// must not contain a path the plan does not name.
 func (i *Implementer) capturePeriodicCheckpoint(
 	ctx context.Context,
 	prov *teb.DockerProvider,
@@ -227,6 +232,8 @@ func (i *Implementer) capturePeriodicCheckpoint(
 	attempt domain.Attempt,
 	cfg repoworkspace.Config,
 	sourceRepo, destination, exportDir, root, sourceState string,
+	allowedPaths, allowedPrefixes []string,
+	greenfield bool,
 	state *checkpointCaptureState,
 	checkAlive func(ctx context.Context) error,
 ) error {
@@ -256,11 +263,11 @@ func (i *Implementer) capturePeriodicCheckpoint(
 		BaseSHA:              cfg.Commit,
 		ExportDir:            exportDir,
 		WorkRepoDir:          cpWorkRepo,
-		AllowedPaths:         i.agentic.AllowedPaths,
-		AllowedPrefixes:      i.agentic.AllowedPrefixes,
+		AllowedPaths:         allowedPaths,
+		AllowedPrefixes:      allowedPrefixes,
 		ExtraPipelinePaths:   i.agentic.PipelinePaths,
 		AllowExecutableEdits: i.agentic.AllowExecutableEdits,
-		Greenfield:           i.agentic.Greenfield,
+		Greenfield:           greenfield,
 	})
 	if err != nil {
 		// Dirty or invalid checkpoint is discarded without overwriting the

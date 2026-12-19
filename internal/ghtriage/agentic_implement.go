@@ -681,7 +681,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 		}
 		watchCfg.CheckpointInterval = cpInterval
 		watchCfg.OnCheckpoint = func(cpCtx context.Context) error {
-			return i.capturePeriodicCheckpoint(cpCtx, prov, p.c, p.attempt, p.cfg, p.sourceRepo, destination, exportDir, p.root, p.sourceState, cpState, checkAlive)
+			return i.capturePeriodicCheckpoint(cpCtx, prov, p.c, p.attempt, p.cfg, p.sourceRepo, destination, exportDir, p.root, p.sourceState, p.allowedPaths, p.allowedPrefixes, p.greenfield, cpState, checkAlive)
 		}
 	}
 
