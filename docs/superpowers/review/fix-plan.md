@@ -377,9 +377,86 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
   - `TestChildCheckpointsEnabled`
 - Change: when renewal fails, call `cancelChildren()` and fail. Accept children only with the parent's combined validation evidence. Set `enableCheckpoints: true` for each child.
 
-**F24 `O` then `S`: dependency approvals release the held candidate.**
+**F24 (parent): dependency approvals release the held candidate. Split into F24a and F24b on 2026-12-20.**
 - Findings: C6.md:36.
-- Decision (Opus): record approved `(ecosystem, name, major)` tuples as Owner-signed evidence. The gate consults them. A held candidate is resumed from its stored bundle, not re-run. `Held` exits with a distinct non-zero code.
+- Decision (Opus, original): record approved `(ecosystem, name, major)` tuples as Owner-signed evidence. The gate consults them. A held candidate is resumed from its stored bundle, not re-run. `Held` exits with a distinct non-zero code.
+- Decision (Opus, 2026-12-20): `docs/superpowers/review/handover/F24.md`, OPUS DECISION, answers the five handover questions. In short: decisions are a new evidence kind signed by the Owner with `summa42 dependency approve|reject` and re-verified by the gate on every read; approvals are per repository and per major, and anything without a plain semver major is approvable only for the held candidate; the held candidate is stored as a bundle in evidence, the case stays `ACTIVE` with its card on `HELD`, and the same `Prepare` resumes it under a new Attempt without a sandbox; `Held` exits 4 and is a skip in the pipeline. F24 is no longer a card to work on (status `split`).
+
+**F24a `S+`: Owner-signed dependency decisions, and the gate consults them.**
+- After: nothing open (F03 merged in #202). Wave 4.
+- Findings: C6.md:36, first half (nothing reads the packets; the gate ignores approvals). Decision: F24 OPUS DECISION 1, 2 and 5.
+- Files:
+  - `internal/attention/dependency_decision.go` (new file in an existing package; no migration, no new table).
+  - `internal/repoworkspace/dependency_gate.go`.
+  - `internal/ghtriage/agentic_deps.go`.
+  - `internal/ghtriage/agentic_implement.go`: only to pass `input.Plan.Repository` to `enforceDependencyGate`.
+  - `cmd/summa42/dependency_cmd.go` (new) and `cmd/summa42/root.go` (register it).
+  - `README.md`: one sentence on how the Owner answers a dependency packet.
+  - Their `_test.go` files.
+- Not in scope: `internal/approvals/` and `internal/identity/` (protected, R5; use `identity.NewLocalEd25519` as it is), `internal/control/` (no control API route: the command works on the local store, as `summa42 emergency` does), the resume and the exit code (F24b).
+- Test first:
+  - `internal/repoworkspace`: `TestDependencyApprovalKey`, a table. go `github.com/google/uuid` `v1.6.0` added → scope `major`, major 1. npm `^4.17.21` → 4. pypi `Foo.Bar` `~=2.0` → canonical name `foo_bar`, major 2. `v0.9.1` → major 0. `npm:evil-pkg@4.0.0`, `git+https://x/y.git`, `file:../x`, `unpinned`, a requirements option line, and `unparseable_manifest` → scope `candidate`, no major.
+  - `internal/attention`:
+    - `TestDependencyDecisionSignatureVerifies`: an Owner-signed decision verifies; a changed major, a changed repository, another key, and a non-Owner principal each fail.
+    - `TestDependencyDecisionMustMatchPacket`: signed fields that differ from the packet parameters are refused; so are a packet whose action is not `APPROVE_DEPENDENCY`, a packet that is not sovereign-required, and an `issued_at` older than 5 minutes.
+    - `TestDependencyDecisionIdempotentPerPacket`: a second call for a packet that already has a linked record writes no second record and resolves the packet to the first record's decision; a different decision for the same packet is refused.
+  - `internal/ghtriage` (mirror `TestNewDependencyHoldsCandidate` in `agentic_deps_test.go`):
+    - `TestApprovedDependencyTupleReleasesGate`: an Owner-signed `APPROVED` decision for `(o/r, go, github.com/google/uuid, 1)` exists before the run. A candidate that adds `uuid v1.6.0` is not held: `Record` is set, no packet is submitted, and a gate record cites the decision's evidence ID.
+    - `TestApprovalScopedToRepositoryAndMajor`: an approval for `o/other`, or for major 1 when the change goes to major 2, does not release: held, one packet.
+    - `TestCandidateScopeApprovalNeverReleasesAFreshRun`: a `candidate`-scope approval for an alias spec does not release a new run with the same change.
+    - `TestForgedDependencyDecisionFailsClosed`: a decision record with a bad signature, put straight into the evidence store as the newest for the tuple, makes the gate return an error. The candidate is not validated or recorded.
+    - `TestNewestTupleDecisionWins`: approve, then reject, the same tuple → held.
+    - `TestHoldPacketCarriesApprovalKey`: the packet parameters carry `repository`, `canonical_name`, `approval_scope`, `approval_major` and `hold_evidence_id`.
+  - `cmd/summa42` (R3): `TestDependencyApproveCommandRecordsSignedDecision`. A temp home with an initialised Collective and `keys/owner.key`, and one pending `APPROVE_DEPENDENCY` packet with the F24a parameters. Run the root command `dependency approve <packet> --reason ok --yes` with `SUMMA42_APPROVE_NONINTERACTIVE=1`: no error, the packet is `APPROVED`, and `DependencyDecisionForPacket` returns a record whose signature verifies. The same for `reject`. `dependency list` prints the pending packet with its scope and major.
+- Change:
+  - `repoworkspace`: add `DependencyApprovalKey(change DependencyChange) (name, scope string, major int, ok bool)`, built only from `canonicalDepKey`, `isPlainSemverRange` and `parseMajorInt`. No new parsing. Scope `major` only for `added` and `major_upgrade` whose new spec is a plain semver range; every other change has scope `candidate`.
+  - `attention/dependency_decision.go`:
+    - `KindDependencyDecision = "attention.dependency_decision.v1"`.
+    - `DependencyDecision`: event ID, packet ID, decision (`APPROVED` or `REJECTED`), repository, ecosystem, canonical name, scope, major, hold evidence ID, version, manifest path, change kind, licence shown, reason, principal, issued-at, signature.
+    - `DependencyDecisionSigningMessage(collectiveID, d)`: domain `summa42.dependency.decision.v1`, then one field per line, every field above except the signature.
+    - `NewDependencyDecision(signer, collectiveID, packet, decision, reason, now)`: the tuple fields come only from the packet parameters.
+    - `(*Service).RecordDependencyDecision(ctx, store *evidence.Store, d) (domain.ID, error)`, in this order: verify the signature and that the principal is the Owner → freshness (`project.CommandMaxAge`) → packet checks → an existing link for the packet makes it idempotent → `Put` → `LinkSubject(kind, "packet:"+packetID)` → `ResolveDecision`. The gate trusts the signed record, not the packet status, so a refusal at the last step (attention budget) leaves a valid decision and a pending packet, which the next run of the command resolves.
+    - `(*Service).DependencyDecisionForPacket(ctx, store, packetID)` and `(*Service).NewestDependencyDecision(ctx, store, repository, ecosystem, name, major)`. The second walks `FindByKind` newest first, limit 1024, scope `major` only. Both re-verify the signature of the record they return, and return an error, not "not found", when it does not verify.
+    - The Owner key comes from `collective_metadata` JOIN `principals`, as in `project.Service.loadOwnerKey`.
+  - `agentic_deps.go`: `enforceDependencyGate` takes the repository. A change is released when `DependencyApprovalKey` gives scope `major` and `NewestDependencyDecision` is `APPROVED`. A verification error fails the gate (return it; `finalize` fails the Attempt). When every change is released, write a `DependencyGateRecord` with `released_by` (the decision evidence IDs) and no packets, and go on to validation. Otherwise hold as today, with packets only for the changes not released, and with the five new parameters. With `i.attention` nil and at least one change, hold as today.
+  - `cmd/summa42/dependency_cmd.go`: `summa42 dependency list` (pending `APPROVE_DEPENDENCY` packets, from `GetOwnerSummary`), `approve <packet-id>` and `reject <packet-id>`. `--reason` is required, `--owner-key` defaults to `<home>/keys/owner.key`, and the `--yes` / TTY rule is that of `summa42 approve`. It opens `state` and `evidence` from `localconfig` as `summa42 board` does, and prints what it signs (repository, ecosystem, name, scope, major or exact spec, licence, vulnerabilities) before signing.
+- Done when: the named tests pass; verification passes; `grep -rn APPROVE_DEPENDENCY` finds a reader outside the code that writes packets; no file outside the list changed; the README says how the Owner answers a dependency packet.
+
+**F24b `S+`: the held candidate is stored, resumed from its bundle, and exits 4.**
+- After: F24a. Uses F25 (merged in #235).
+- Findings: C6.md:36, second half (a re-run starts a new sandbox; `Held` exits 0), and the F25 follow-up for held fan-out children (C6.md:39). Decision: F24 OPUS DECISION 3, 4 and 5.
+- Files:
+  - `internal/ghtriage/agentic_deps.go`: the hold record, bundle storage, hold status, resume.
+  - `internal/ghtriage/agentic_implement.go`: `finalizeAgenticCandidate` takes the hold being resumed and the child evidence IDs.
+  - `internal/ghtriage/agentic_fanout.go`: pass the child evidence IDs to finalize; move the child-acceptance loop into one helper that resume also calls.
+  - `internal/ghtriage/implementation.go`: one call in `Prepare`, before `tryPrepareAgentic`, and the `ImplementationResult` comment.
+  - `cmd/summa42-box/ghimplement.go` (`implementOutcome`) and `cmd/summa42-box/ghpipeline.go` (`errHeld`, `heldExitCode`, `exitStatus`, `pass`).
+  - `README.md`, and `docs/superpowers/specs/current_state.md` if it describes the hold.
+  - Their `_test.go` files.
+- Not in scope: `internal/repoworkspace` (use `CreateCleanCheckpointBundle` and `CollectBundleCandidate` as they are; if either refuses the stored bundle, stop: S6), `internal/workflowcase` (no unblock path: the case stays `ACTIVE`), checkpoints (resume does not call `latestCheckpoint`), and F24a's files other than `agentic_deps.go`.
+- Test first. `internal/ghtriage` tests reuse the `readyDependencyImplementation` and `writeCheckpointMockDocker` harness from `agentic_deps_test.go`; the mock docker appends one line to a counter file each time it runs.
+  - `TestHeldCandidateStoresBundle`: after the hold, the gate record has `bundle_evidence_id`, `tree_sha`, `changed_paths`, `repository` and `plan_evidence_id`; the bundle evidence, collected into a new directory, has that tree; the held Attempt is `FAILED`; the case is `ACTIVE`, not `BLOCKED`; its board card is `HELD`. Replace the `BLOCKED` check in `TestNewDependencyHoldsCandidate` with these.
+  - `TestHeldCandidatePendingDoesNotRunSandbox`: a second `Prepare` while packets are pending returns `Held`, starts no Attempt, and leaves the docker counter unchanged.
+  - `TestHeldCandidateResumesFromStoredBundle`: sign `APPROVED` for both packets with F24a's helper, delete the first run's workspace root so only evidence remains, and call `Prepare` with a new root. The docker counter is unchanged; a new Attempt with a new fence completes; the recorded candidate's tree SHA equals the hold's `tree_sha`; the validation commands ran; `AllPassed`; the case moved to `REVIEW`.
+  - `TestResumeRefusesNarrowedScopeOrOtherTree`: (a) after the hold, the manifest `AllowedPaths` no longer include `code.go` → resume fails closed and records nothing; (b) a gate record whose `tree_sha` differs from the stored bundle's tree → refused.
+  - `TestRejectedDependencyBlocksHeldCase`: one packet `REJECTED` → `Prepare` assesses `Unknown` with `implementation-held:dependency-rejected`; the case is `BLOCKED`; no Attempt, no sandbox.
+  - `TestResumedGateRequiresExactlyHeldChanges`: the resumed gate finds a change set that differs from the hold's entries (fixture: a hold record with one entry removed) → refused.
+  - `TestHeldFanOutChildrenAcceptedOnResume` (F25 follow-up; mirror `TestChildrenNotAcceptedBeforeParentValidation`): a fan-out whose merged candidate adds a dependency is held, and its children stay completed-but-unaccepted. After approval, a resume with passing validation accepts each child with `[child evidence, resumed implementation evidence]`. With failing validation they stay unaccepted.
+  - `cmd/summa42-box` (R3): `TestHeldExitsNonZero`: `exitStatus(implementOutcome(ImplementationResult{Held: true, HeldReason: "..."}))` is 4 and stderr starts with `held`. Add a `held` row to the pipeline table test (`ghpipeline_test.go:208`): `implement` returns `errHeld`, the pass succeeds and reports `skipped=held`.
+- Change:
+  - Hold, in `enforceDependencyGate` before any packet: `CreateCleanCheckpointBundle(boxRepo, baseSHA, candidateSHA)`, `Put` as `implementation.dependency_hold.bundle.v1`. Add the five fields above, plus `child_task_ids` and `child_evidence_ids`, to `DependencyGateRecord`. If the bundle or the record cannot be written, fail the Attempt: there is no hold without a stored bundle. Keep `FailAttempt(..., "implementation:dependency-gate")`. Replace the `Unknown` assessment with `moveBoardColumn(..., board.ColumnHeld, ...)` citing the gate record.
+  - `Prepare`: for an `ELIGIBLE` task, before `tryPrepareAgentic`, find the newest `KindDependencyGate` record with `bundle_evidence_id` set for this case, work, task, plan evidence ID and base SHA (`FindByKind`, newest first, limit 128 as in `latestCheckpoint`). None: the path is unchanged. Found: look up each entry with F24a's functions (an entry with a packet: that packet's decision; an entry released by a tuple at hold time: the newest tuple decision).
+    - Any `REJECTED`, or a released entry that is no longer approved: assess `Unknown` with `implementation-held:dependency-rejected`, citing the decisions, and return `ErrDependencyRejected` (exit 1).
+    - Any pending: return `Held` with reason `implementation-held:awaiting-owner (<n> of <m> pending)`, the gate record ID and the pending packet IDs.
+    - All approved: resume.
+  - Resume:
+    - Refuse when agentic is not configured or the owner scope is empty.
+    - `StartAttempt` on the task (holder `github-issue-dependency-resume`, the normal implementation lease). If it fails and the task is no longer `ELIGIBLE`, return `Busy`, as `runAgenticAttempt` does.
+    - Write the bundle to `<root>/<attempt>-<hex>/out/candidate.bundle` (created as `createAttemptParent` does, removed on return). `CollectBundleCandidate` into `<root>/box-<new attempt>` with `OwnerScope(plan, manifest).Paths`, no prefixes, `Greenfield: false`, and `ExtraPipelinePaths` and `AllowExecutableEdits` from the manifest. Refuse unless the tree SHA and the changed paths equal the hold record's.
+    - `finalizeAgenticCandidate` with the new Attempt, the hold record (the gate then requires exactly the held changes, all approved, and otherwise returns an error), and the hold's child IDs and evidence. When it returns `AllPassed` with an evidence ID, accept the children with the shared helper.
+    - Write `implementation.dependency_hold.released.v1` with the hold record ID, the resumed Attempt ID and the implementation evidence ID.
+  - `cmd/summa42-box`: `errHeld = errors.New("held")` and `heldExitCode = 4` in `ghpipeline.go`. `exitStatus` maps it and prints `held: <reason>` (`implementOutcome` returns `fmt.Errorf("%w: %s", errHeld, reason)` for any `result.Held`). `pass` treats it as a skip. Update the `implementOutcome` comment.
+- Done when: the named tests pass; verification passes; the counter tests show no sandbox for a held case; the README says that a held implementation exits 4, waits for `summa42 dependency approve|reject`, and resumes from the stored bundle.
 
 **F26 `S` (shared defaults) / `O` (chunked review).**
 - Findings: C6.md:41.
@@ -879,7 +956,9 @@ Tier `S`.
 | F21 | S+ | todo |
 | F22 | S | todo |
 | F23 | S | todo |
-| F24 | O→S | todo |
+| F24 | parent | split into F24a, F24b (2026-12-20); decision in `handover/F24.md` |
+| F24a | S+ | todo |
+| F24b | S+ | todo (after F24a) |
 | F25 | S | todo |
 | F26 | S / O | todo |
 | F27 | O→S+ | todo |
