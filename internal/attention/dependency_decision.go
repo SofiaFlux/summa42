@@ -479,5 +479,16 @@ func (s *Service) NewestDependencyDecision(ctx context.Context, store *evidence.
 	if err := s.verifyDependencyDecision(ctx, match); err != nil {
 		return DependencyDecision{}, "", false, err
 	}
+	// Only a record linked to its packet counts. Replaying the bytes of an
+	// old approval writes a newer evidence row for the same signed decision;
+	// without this check it would outrank a later rejection. A matching
+	// record that is not the packet's linked record fails closed.
+	linked, _, linkedFound, err := store.FindBySubject(ctx, KindDependencyDecision, "packet:"+string(match.PacketID))
+	if err != nil {
+		return DependencyDecision{}, "", false, err
+	}
+	if !linkedFound || linked.ID != matchID {
+		return DependencyDecision{}, "", false, fmt.Errorf("dependency decision %s is not the record linked to packet %s; refusing to count it", matchID, match.PacketID)
+	}
 	return match, matchID, true, nil
 }

@@ -67,7 +67,7 @@ func TestDetectNewDependenciesInManifestsAndUsageInDiff(t *testing.T) {
 	for name, wantVer := range map[string]string{
 		"github.com/new/helper": "v0.4.2",
 		"new-js":                "^2.0.1",
-		"httpx":                 "0.27.0",
+		"httpx":                 "==0.27.0",
 		"Newtonsoft.Json":       "13.0.3",
 	} {
 		ch, ok := byName[name]
@@ -345,6 +345,17 @@ func TestDependencyApprovalKey(t *testing.T) {
 		{"requirements option", DependencyChange{Ecosystem: "pypi", Name: "option: --extra-index-url https://example.invalid/simple", Version: "", ChangeKind: "added", ManifestPath: "requirements.txt"}, "option: __extra_index_url https://example_invalid/simple", "candidate", 0, false},
 		{"unparseable manifest", DependencyChange{Ecosystem: "go", Name: "go.mod", Version: "", ChangeKind: "unparseable_manifest", ManifestPath: "go.mod"}, "go.mod", "candidate", 0, false},
 		{"dist tag", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "latest", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "candidate", 0, false},
+		{"open ge", DependencyChange{Ecosystem: "pypi", Name: "requests", Version: ">=1.0.0", ChangeKind: "added", ManifestPath: "requirements.txt"}, "requests", "candidate", 0, false},
+		{"open gt", DependencyChange{Ecosystem: "pypi", Name: "requests", Version: ">1", ChangeKind: "added", ManifestPath: "requirements.txt"}, "requests", "candidate", 0, false},
+		{"open ne", DependencyChange{Ecosystem: "pypi", Name: "requests", Version: "!=1.0.0", ChangeKind: "added", ManifestPath: "requirements.txt"}, "requests", "candidate", 0, false},
+		{"open lt", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "<3", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "candidate", 0, false},
+		{"open le", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "<=2.0.0", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "candidate", 0, false},
+		{"wildcard major", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "x.2", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "candidate", 0, false},
+		{"tilde", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "~4.17.0", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "major", 4, true},
+		{"pessimistic", DependencyChange{Ecosystem: "cargo", Name: "serde", Version: "~>1.0", ChangeKind: "added", ManifestPath: "Cargo.toml"}, "serde", "major", 1, true},
+		{"eq", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "=4.17.21", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "major", 4, true},
+		{"eqeq", DependencyChange{Ecosystem: "pypi", Name: "requests", Version: "==2.31.0", ChangeKind: "added", ManifestPath: "requirements.txt"}, "requests", "major", 2, true},
+		{"plain", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "4.17.21", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "major", 4, true},
 		{"wildcard", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "*", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "candidate", 0, false},
 	}
 	for _, tc := range cases {
@@ -355,5 +366,27 @@ func TestDependencyApprovalKey(t *testing.T) {
 					tc.change, name, scope, major, ok, tc.wantName, tc.wantScope, tc.wantMajor, tc.wantOK)
 			}
 		})
+	}
+}
+
+// An open requirements spec keeps its operator end to end, so its approval
+// is candidate-scoped, never major-scoped.
+func TestOpenRequirementsSpecIsCandidateScoped(t *testing.T) {
+	ctx, ws, base, tip := depsFixture(t,
+		map[string]string{"requirements.txt": "flask==3.0.0\n"},
+		map[string]string{"requirements.txt": "flask==3.0.0\nrequests>=2.0\nhttpx<1\n"},
+	)
+	changes, err := AnalyzeDependencyChanges(ctx, ws, base, tip)
+	if err != nil {
+		t.Fatalf("AnalyzeDependencyChanges failed: %v", err)
+	}
+	for _, name := range []string{"requests", "httpx"} {
+		got := findChanges(changes, func(c DependencyChange) bool { return c.Name == name })
+		if len(got) != 1 {
+			t.Fatalf("expected %q to hold once, got %+v", name, changes)
+		}
+		if _, scope, _, ok := DependencyApprovalKey(got[0]); scope != "candidate" || ok {
+			t.Fatalf("%s version %q scope = %q ok=%v, want candidate/false", name, got[0].Version, scope, ok)
+		}
 	}
 }

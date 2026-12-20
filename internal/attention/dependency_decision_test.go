@@ -1,9 +1,11 @@
 package attention_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -356,5 +358,52 @@ func TestDependencyDecisionBudgetRefusalLeavesDecisionForNextCall(t *testing.T) 
 	}
 	if status := packetStatus(t, store, pkt.PacketID); status != string(attention.StatusApproved) {
 		t.Fatalf("packet status = %s, want APPROVED", status)
+	}
+}
+
+// Replaying the bytes of an old approval after a later rejection must not
+// restore APPROVED: the gate only counts a record linked to its packet, and
+// an unlinked matching record fails closed.
+func TestDependencyDecisionReplayDoesNotUndoReject(t *testing.T) {
+	ctx := context.Background()
+	_, clk, _, svc, evStore, signer, _ := dependencyDecisionFixture(t)
+
+	approvePkt := submitDependencyPacket(t, svc, "APPROVE_DEPENDENCY", attention.CategoryExposureThreshold, 5)
+	approval, err := attention.NewDependencyDecision(signer, depDecisionCollective, approvePkt, attention.StatusApproved, "ok", clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RecordDependencyDecision(ctx, evStore, approval); err != nil {
+		t.Fatal(err)
+	}
+
+	clk.Advance(time.Minute)
+	rejectPkt := submitDependencyPacket(t, svc, "APPROVE_DEPENDENCY", attention.CategoryExposureThreshold, 5)
+	rejection, err := attention.NewDependencyDecision(signer, depDecisionCollective, rejectPkt, attention.StatusRejected, "no", clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RecordDependencyDecision(ctx, evStore, rejection); err != nil {
+		t.Fatal(err)
+	}
+	newest, _, found, err := svc.NewestDependencyDecision(ctx, evStore, "o/r", "go", "github.com/google/uuid", 1)
+	if err != nil || !found || newest.Decision != attention.StatusRejected {
+		t.Fatalf("after reject: %+v found=%v err=%v", newest, found, err)
+	}
+
+	clk.Advance(time.Minute)
+	raw, err := json.MarshalIndent(approval, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := evStore.Put(ctx, bytes.NewReader(raw), evidence.Metadata{Kind: attention.KindDependencyDecision, MediaType: "application/json"}); err != nil {
+		t.Fatal(err)
+	}
+	newest, _, found, err = svc.NewestDependencyDecision(ctx, evStore, "o/r", "go", "github.com/google/uuid", 1)
+	if err == nil && found && newest.Decision == attention.StatusApproved {
+		t.Fatal("replayed approval restored APPROVED after a later rejection")
+	}
+	if err == nil {
+		t.Fatalf("replayed unlinked approval: newest=%+v found=%v, want fail-closed error", newest, found)
 	}
 }
