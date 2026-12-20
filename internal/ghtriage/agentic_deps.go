@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -52,15 +53,41 @@ type DependencyGateRecord struct {
 	CreatedAt    time.Time               `json:"created_at"`
 }
 
+// exactDependencyVersion returns the exact version an exact pin names,
+// stripping a leading ==, = or v (F24a re-review m1): deps.dev keys versions
+// by the bare version, so a pinned pypi "==6.0.1" in the URL 404s and the
+// packet loses licence/vulnerability data. Go keeps its canonical v, which
+// is part of the version deps.dev knows. A range, wildcard or empty spec
+// names no exact version and reports ok false.
+func exactDependencyVersion(ecosystem, spec string) (string, bool) {
+	v := strings.TrimSpace(spec)
+	for _, prefix := range []string{"==", "="} {
+		if strings.HasPrefix(v, prefix) {
+			v = strings.TrimSpace(strings.TrimPrefix(v, prefix))
+			break
+		}
+	}
+	if ecosystem != "go" {
+		v = strings.TrimPrefix(v, "v")
+	}
+	if !exactVersionRE.MatchString(v) {
+		return "", false
+	}
+	return v, true
+}
+
+var exactVersionRE = regexp.MustCompile(`^v?\d+(\.\d+)*([-+][0-9A-Za-z.+-]*)?$`)
+
 func dependencyMetadataURL(dep repoworkspace.DependencyChange) string {
 	switch dep.Ecosystem {
 	case "go", "pypi", "npm", "cargo", "nuget", "maven":
-		return fmt.Sprintf("https://api.deps.dev/v3/systems/%s/packages/%s/versions/%s",
-			url.PathEscape(dep.Ecosystem), url.PathEscape(dep.Name), url.PathEscape(dep.Version))
-	default:
-		return fmt.Sprintf("https://api.deps.dev/v3/systems/%s/packages/%s",
-			url.PathEscape(dep.Ecosystem), url.PathEscape(dep.Name))
+		if version, ok := exactDependencyVersion(dep.Ecosystem, dep.Version); ok {
+			return fmt.Sprintf("https://api.deps.dev/v3/systems/%s/packages/%s/versions/%s",
+				url.PathEscape(dep.Ecosystem), url.PathEscape(dep.Name), url.PathEscape(version))
+		}
 	}
+	return fmt.Sprintf("https://api.deps.dev/v3/systems/%s/packages/%s",
+		url.PathEscape(dep.Ecosystem), url.PathEscape(dep.Name))
 }
 
 func (i *Implementer) enrichDependencyViaFetch(ctx context.Context, attemptID domain.ID, dep repoworkspace.DependencyChange) DependencyPacketEntry {
