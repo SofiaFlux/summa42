@@ -43,6 +43,7 @@ func newRootCommandWithClient(api control.API) *cobra.Command {
 		newMissionCommand(api, &jsonOutput),
 		newTaskCommand(api, &jsonOutput),
 		newApproveCommand(api, &jsonOutput),
+		newDependencyCommand(&jsonOutput),
 		newRejectCommand(api, &jsonOutput),
 		newApprovalsCommand(api, &jsonOutput),
 		newFeedbackCommand(api, &jsonOutput),

@@ -323,3 +323,37 @@ func mustGit(t *testing.T, _ interface{ Done() <-chan struct{} }, dir string, ar
 	}
 	return out
 }
+
+func TestDependencyApprovalKey(t *testing.T) {
+	cases := []struct {
+		name      string
+		change    DependencyChange
+		wantName  string
+		wantScope string
+		wantMajor int
+		wantOK    bool
+	}{
+		{"go added", DependencyChange{Ecosystem: "go", Name: "github.com/google/uuid", Version: "v1.6.0", ChangeKind: "added", ManifestPath: "go.mod"}, "github.com/google/uuid", "major", 1, true},
+		{"npm range", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "^4.17.21", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "major", 4, true},
+		{"pypi canonical", DependencyChange{Ecosystem: "pypi", Name: "Foo.Bar", Version: "~=2.0", ChangeKind: "added", ManifestPath: "requirements.txt"}, "foo_bar", "major", 2, true},
+		{"major zero", DependencyChange{Ecosystem: "go", Name: "github.com/pkg/errors", Version: "v0.9.1", ChangeKind: "added", ManifestPath: "go.mod"}, "github.com/pkg/errors", "major", 0, true},
+		{"major upgrade", DependencyChange{Ecosystem: "npm", Name: "react", Version: "^18.2.0", PreviousVersion: "^17.0.2", ChangeKind: "major_upgrade", ManifestPath: "package.json"}, "react", "major", 18, true},
+		{"npm alias", DependencyChange{Ecosystem: "npm", Name: "evil", Version: "npm:evil-pkg@4.0.0", ChangeKind: "added", ManifestPath: "package.json"}, "evil", "candidate", 0, false},
+		{"git url", DependencyChange{Ecosystem: "npm", Name: "evil", Version: "git+https://x/y.git", ChangeKind: "added", ManifestPath: "package.json"}, "evil", "candidate", 0, false},
+		{"file path", DependencyChange{Ecosystem: "npm", Name: "evil", Version: "file:../x", ChangeKind: "added", ManifestPath: "package.json"}, "evil", "candidate", 0, false},
+		{"unpinned", DependencyChange{Ecosystem: "pypi", Name: "requests", Version: "unpinned", ChangeKind: "added", ManifestPath: "requirements.txt"}, "requests", "candidate", 0, false},
+		{"requirements option", DependencyChange{Ecosystem: "pypi", Name: "option: --extra-index-url https://example.invalid/simple", Version: "", ChangeKind: "added", ManifestPath: "requirements.txt"}, "option: __extra_index_url https://example_invalid/simple", "candidate", 0, false},
+		{"unparseable manifest", DependencyChange{Ecosystem: "go", Name: "go.mod", Version: "", ChangeKind: "unparseable_manifest", ManifestPath: "go.mod"}, "go.mod", "candidate", 0, false},
+		{"dist tag", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "latest", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "candidate", 0, false},
+		{"wildcard", DependencyChange{Ecosystem: "npm", Name: "lodash", Version: "*", ChangeKind: "added", ManifestPath: "package.json"}, "lodash", "candidate", 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			name, scope, major, ok := DependencyApprovalKey(tc.change)
+			if name != tc.wantName || scope != tc.wantScope || major != tc.wantMajor || ok != tc.wantOK {
+				t.Fatalf("DependencyApprovalKey(%+v) = (%q, %q, %d, %v), want (%q, %q, %d, %v)",
+					tc.change, name, scope, major, ok, tc.wantName, tc.wantScope, tc.wantMajor, tc.wantOK)
+			}
+		})
+	}
+}

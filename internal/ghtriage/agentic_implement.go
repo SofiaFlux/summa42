@@ -254,7 +254,7 @@ func (i *Implementer) finalizeAgenticCandidate(
 	if err := i.checkCollectedSize(collected); err != nil {
 		return fail(err)
 	}
-	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, boxRepo, baseSHA, collected); depErr != nil {
+	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, input.Plan.Repository, boxRepo, baseSHA, collected); depErr != nil {
 		return fail(depErr)
 	} else if held {
 		return depRes, nil

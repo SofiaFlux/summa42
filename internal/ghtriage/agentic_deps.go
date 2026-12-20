@@ -37,7 +37,8 @@ type DependencyPacketEntry struct {
 	PacketID             domain.ID `json:"packet_id,omitempty"`
 }
 
-// DependencyGateRecord persists why an implementation candidate was held for new dependencies.
+// DependencyGateRecord persists why an implementation candidate was held for new dependencies,
+// or which Owner-signed decisions released it (ReleasedBy, F24a).
 type DependencyGateRecord struct {
 	Schema       string                  `json:"schema"`
 	CaseID       domain.ID               `json:"case_id"`
@@ -47,6 +48,7 @@ type DependencyGateRecord struct {
 	BaseSHA      string                  `json:"base_sha"`
 	CandidateSHA string                  `json:"candidate_sha"`
 	Dependencies []DependencyPacketEntry `json:"dependencies"`
+	ReleasedBy   []domain.ID             `json:"released_by,omitempty"`
 	CreatedAt    time.Time               `json:"created_at"`
 }
 
@@ -135,17 +137,55 @@ func (i *Implementer) enrichDependencyViaFetch(ctx context.Context, attemptID do
 	return entry
 }
 
+// enforceDependencyGate holds a candidate that adds a dependency or crosses a
+// major version, unless the newest Owner-signed decision for the change's
+// (repository, ecosystem, canonical name, major) tuple is APPROVED (F24a).
+// A decision that does not verify fails the gate: the error returns to
+// finalize, which fails the Attempt, and the candidate is neither validated
+// nor recorded. With no attention service the gate cannot consult decisions
+// and holds as before, without packets.
 func (i *Implementer) enforceDependencyGate(
 	ctx context.Context,
 	c workflowcase.Case,
 	task domain.Task,
 	attempt domain.Attempt,
-	boxRepo, baseSHA string,
+	repository, boxRepo, baseSHA string,
 	collected repoworkspace.CollectBundleResult,
 ) (res ImplementationResult, held bool, err error) {
 	changes, err := repoworkspace.AnalyzeDependencyChanges(ctx, boxRepo, baseSHA, collected.Candidate.CandidateSHA)
 	if err != nil || len(changes) == 0 {
 		return ImplementationResult{}, false, err
+	}
+	repository = strings.TrimSpace(repository)
+	if repository == "" {
+		return ImplementationResult{}, true, fmt.Errorf("dependency gate: repository is required to scope Owner approvals")
+	}
+
+	// Consult Owner-signed decisions before enriching or holding: a change
+	// is released only by a verified APPROVED major-scope decision for this
+	// repository and major. Candidate-scope decisions never release a run.
+	type approvalKey struct {
+		name  string
+		scope string
+		major int
+	}
+	keys := make([]approvalKey, len(changes))
+	released := make([]bool, len(changes))
+	var releasedBy []domain.ID
+	for idx, ch := range changes {
+		name, scope, major, ok := repoworkspace.DependencyApprovalKey(ch)
+		keys[idx] = approvalKey{name: name, scope: scope, major: major}
+		if !ok || i.attention == nil {
+			continue
+		}
+		decision, decisionID, found, dErr := i.attention.NewestDependencyDecision(ctx, i.evidence, repository, ch.Ecosystem, name, major)
+		if dErr != nil {
+			return ImplementationResult{}, true, fmt.Errorf("dependency gate: %w", dErr)
+		}
+		if found && decision.Decision == attention.StatusApproved {
+			released[idx] = true
+			releasedBy = append(releasedBy, decisionID)
+		}
 	}
 
 	entries := make([]DependencyPacketEntry, 0, len(changes))
@@ -162,6 +202,7 @@ func (i *Implementer) enforceDependencyGate(
 		BaseSHA:      baseSHA,
 		CandidateSHA: collected.Candidate.CandidateSHA,
 		Dependencies: entries,
+		ReleasedBy:   releasedBy,
 		CreatedAt:    time.Now().UTC(),
 	}
 	rawGate, err := json.Marshal(gateRec)
@@ -177,9 +218,20 @@ func (i *Implementer) enforceDependencyGate(
 		return ImplementationResult{}, true, err
 	}
 
+	if len(releasedBy) == len(changes) {
+		// Every change is released by an Owner-signed decision the gate
+		// record cites: no packets, and validation proceeds.
+		return ImplementationResult{}, false, nil
+	}
+
 	var packetIDs []domain.ID
+	heldCount := 0
 	if i.attention != nil {
 		for idx, dep := range entries {
+			if released[idx] {
+				continue
+			}
+			heldCount++
 			summary := fmt.Sprintf("New %s dependency %s@%s (%s) in %s; licence: %s; vulnerabilities: %s; used for: %s",
 				dep.Ecosystem, dep.Name, dep.Version, dep.ChangeKind, dep.ManifestPath, dep.Licence, dep.KnownVulnerabilities, dep.UsedFor)
 			if dep.LicenceNote != "" {
@@ -202,8 +254,10 @@ func (i *Implementer) enforceDependencyGate(
 					ActionType: "APPROVE_DEPENDENCY",
 					Parameters: map[string]any{
 						"case_id":               c.ID,
+						"repository":            repository,
 						"ecosystem":             dep.Ecosystem,
 						"name":                  dep.Name,
+						"canonical_name":        keys[idx].name,
 						"version":               dep.Version,
 						"previous_version":      dep.PreviousVersion,
 						"change_kind":           dep.ChangeKind,
@@ -212,6 +266,9 @@ func (i *Implementer) enforceDependencyGate(
 						"licence_note":          dep.LicenceNote,
 						"known_vulnerabilities": dep.KnownVulnerabilities,
 						"used_for":              dep.UsedFor,
+						"approval_scope":        keys[idx].scope,
+						"approval_major":        keys[idx].major,
+						"hold_evidence_id":      string(gateObj.ID),
 					},
 				},
 			})
@@ -221,12 +278,14 @@ func (i *Implementer) enforceDependencyGate(
 			entries[idx].PacketID = pkt.PacketID
 			packetIDs = append(packetIDs, pkt.PacketID)
 		}
+	} else {
+		heldCount = len(changes) - len(releasedBy)
 	}
 
 	if fErr := i.exec.FailAttempt(ctx, attempt.ID, domain.FailureExecution, "implementation:dependency-gate", nil); fErr != nil {
 		return ImplementationResult{}, true, fErr
 	}
-	reason := fmt.Sprintf("implementation-held:new-dependency (%d new dependency packets)", len(entries))
+	reason := fmt.Sprintf("implementation-held:new-dependency (%d new dependency packets)", heldCount)
 	if _, aErr := i.cases.Assess(ctx, workflowcase.AssessmentRequest{
 		CaseID:                c.ID,
 		WorkID:                c.CurrentWorkID,
