@@ -183,6 +183,49 @@ func canonicalDepKey(ecosystem, name string) string {
 	return low
 }
 
+// DependencyApprovalKey derives the Owner-approval key for one held change
+// (F24a): the canonical name, the approval scope and, for scope "major", the
+// major version an approval would cover. Only an added or major-upgraded
+// dependency whose new spec is a plain semver range confined to one major
+// (majorScopedSpec) gets scope "major" (ok
+// true); every other change (alias, URL, path, dist tag, unpinned, a
+// requirements option line, an unparseable manifest) gets scope "candidate"
+// with ok false and no major, so its approval binds to that held candidate
+// only and never releases a later run. The derivation reuses the gate's own
+// classification (canonicalDepKey, isPlainSemverRange, parseMajorInt), so an
+// approval covers exactly the versions the gate treats as that major.
+func DependencyApprovalKey(change DependencyChange) (name, scope string, major int, ok bool) {
+	name = canonicalDepKey(change.Ecosystem, change.Name)
+	if change.ChangeKind != "added" && change.ChangeKind != "major_upgrade" {
+		return name, "candidate", 0, false
+	}
+	if !isPlainSemverRange(change.Version) || !majorScopedSpec(change.Version) {
+		return name, "candidate", 0, false
+	}
+	major, ok = parseMajorInt(change.Version)
+	if !ok {
+		return name, "candidate", 0, false
+	}
+	return name, "major", major, true
+}
+
+// majorScopedSpec reports whether a plain semver spec keeps its range inside
+// one major version: no operator, or one of v, ^, ~, ~>, =, ==, ~=. Open
+// specs (>=, >, !=, <, <=) can resolve across majors, and a wildcard major
+// (x.2) names no major at all; both get candidate scope only. The first
+// character after the prefix must be a real digit.
+func majorScopedSpec(spec string) bool {
+	v := strings.TrimSpace(spec)
+	for _, prefix := range []string{"~>", "==", "~=", "^", "~", "="} {
+		if strings.HasPrefix(v, prefix) {
+			v = strings.TrimSpace(strings.TrimPrefix(v, prefix))
+			break
+		}
+	}
+	v = strings.TrimPrefix(v, "v")
+	return v != "" && v[0] >= '0' && v[0] <= '9'
+}
+
 func lookupPrevVersion(ecosystem string, base map[string]string, name string) (string, bool) {
 	if v, ok := base[name]; ok {
 		return v, true
@@ -391,7 +434,10 @@ func parseRequirementsTxt(content string) map[string]string {
 		}
 		m := reqLineRE.FindStringSubmatch(line)
 		if len(m) >= 2 {
-			ver := strings.TrimSpace(m[3])
+			// Keep the operator: dropping it would turn an open spec
+			// (requests>=2.0) into a plain version and give it major
+			// approval scope it must not have (F24a).
+			ver := strings.TrimSpace(m[2] + m[3])
 			if ver == "" {
 				ver = "unpinned"
 			}
