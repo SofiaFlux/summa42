@@ -236,9 +236,13 @@ func (i *Implementer) runAgenticAttempt(
 	if err != nil {
 		return fail(err)
 	}
-	return i.finalizeAgenticCandidate(runCtx, c, task, attempt, input, sourceRepo, boxRepo, sourceState, cfg.Commit, expected, collected, nil, fail)
+	return i.finalizeAgenticCandidate(runCtx, c, task, attempt, input, sourceRepo, boxRepo, sourceState, cfg.Commit, expected, collected, nil, nil, dependencyHold{planEvidenceID: expected.PlanEvidenceID}, fail)
 }
 
+// finalizeAgenticCandidate runs the dependency gate, validation and record
+// completion for a collected candidate. hold carries the fan-out children
+// waiting on the candidate and, on a dependency resume (F24b), the hold
+// being resumed, whose exact change set the gate then requires.
 func (i *Implementer) finalizeAgenticCandidate(
 	runCtx context.Context,
 	c workflowcase.Case,
@@ -249,12 +253,14 @@ func (i *Implementer) finalizeAgenticCandidate(
 	expected ImplementationRecord,
 	collected repoworkspace.CollectBundleResult,
 	childTaskIDs []domain.ID,
+	childEvidenceIDs []domain.ID,
+	hold dependencyHold,
 	fail func(error) (ImplementationResult, error),
 ) (ImplementationResult, error) {
 	if err := i.checkCollectedSize(collected); err != nil {
 		return fail(err)
 	}
-	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, input.Plan.Repository, boxRepo, baseSHA, collected); depErr != nil {
+	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, input.Plan.Repository, boxRepo, baseSHA, collected, hold); depErr != nil {
 		return fail(depErr)
 	} else if held {
 		return depRes, nil

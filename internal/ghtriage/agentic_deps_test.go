@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/attention"
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
+	"github.com/SofiaFlux/summa42/internal/purpose"
 	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	"github.com/SofiaFlux/summa42/internal/teb"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
@@ -31,6 +33,18 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 func readyDependencyImplementation(t *testing.T, gomodBody string, commands ...[]string) (*driverFixture, ghtriage.GroundingConfig, domain.ID, *attention.Service) {
 	t.Helper()
 	f, plannerModel := readyPlannerFixture(t)
+	// Production wires the board (runtime/box.go); without it a hold cannot
+	// move the card to HELD and the F24b assertions would test nothing.
+	boardSvc := board.NewService(f.store, f.clock, purpose.New(f.store, f.clock), f.evidenceStore)
+	f.cases.WithBoard(boardSvc)
+	// Intake creates the card in production; the fixture case has none yet.
+	fixtureCase := f.casesByRev[fixtureRevision]
+	if _, _, err := boardSvc.SyncItem(f.ctx, board.Item{
+		MissionID: f.missionID, Source: fixtureCase.Source, SourceID: fixtureCase.ObjectID,
+		RevisionID: fixtureCase.RevisionID, Title: "dependency fixture",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	dir := t.TempDir()
 	run := func(args ...string) string {
@@ -162,10 +176,15 @@ GOCODE
 		t.Fatalf("expected 1 Owner packet per new dependency (2), got %d: %v", len(res.DependencyPackets), res.DependencyPackets)
 	}
 
-	// Verify case is BLOCKED waiting Owner decision.
+	// F24b: the case stays ACTIVE with its board card HELD while the
+	// Owner decides; it is not BLOCKED.
 	updatedCase, err := f.cases.Get(f.ctx, caseID)
-	if err != nil || updatedCase.State != workflowcase.Blocked {
-		t.Fatalf("expected case state BLOCKED, got %v (err=%v)", updatedCase.State, err)
+	if err != nil || updatedCase.State != workflowcase.Active {
+		t.Fatalf("expected case state ACTIVE, got %v (err=%v)", updatedCase.State, err)
+	}
+	card, err := f.cases.Board().GetCardBySource(f.ctx, updatedCase.MissionID, updatedCase.Source, updatedCase.ObjectID)
+	if err != nil || card.Column != board.ColumnHeld {
+		t.Fatalf("expected board card HELD, got %v (err=%v)", card.Column, err)
 	}
 
 	// Inspect persisted Owner packets for name, version, licence, vulnerabilities, and UsedFor.
@@ -601,9 +620,435 @@ func TestHoldPacketCarriesApprovalKey(t *testing.T) {
 		t.Fatalf("pending packets = %d (err=%v), want 1", len(summary.PendingSovereignItems), err)
 	}
 	params := summary.PendingSovereignItems[0].ProposedAction.Parameters
+	// F24b: the packet cites the stored bundle as hold_evidence_id; the
+	// gate record (res.EvidenceID) is stored after the packets so it can
+	// carry their IDs for resume.
+	gate := gateRecord(t, f, res.EvidenceID)
 	if params["repository"] != "o/r" || params["canonical_name"] != "github.com/google/uuid" ||
 		params["approval_scope"] != "major" || params["approval_major"] != float64(1) ||
-		params["hold_evidence_id"] != string(res.EvidenceID) {
+		params["hold_evidence_id"] != string(gate.BundleEvidenceID) {
 		t.Fatalf("packet parameters lack the approval key: %#v", params)
+	}
+}
+
+// --- F24b: held candidate stored, resumed from its bundle ---
+
+const depGateTwoMod = "module example.com/demo\n\ngo 1.24\n\nrequire (\n\tgithub.com/google/uuid v1.6.0\n\tgithub.com/pkg/errors v0.9.1\n)\n"
+const depGateTwoCode = "package test\nimport (\n\t\"github.com/google/uuid\"\n\t\"github.com/pkg/errors\"\n)\nvar _ = errors.New\nvar _ = uuid.New\n"
+
+// dependencyImplementer builds an agentic implementer on a caller-owned mock
+// docker, so one test can Prepare repeatedly and count sandbox containers.
+func dependencyImplementer(t *testing.T, f *driverFixture, attn *attention.Service, mockDocker string, allowed []string) *ghtriage.Implementer {
+	t.Helper()
+	return newImplementer(t, f, &implementationModel{}).
+		WithAttention(attn).
+		WithAgentic(ghtriage.AgenticConfig{
+			ProviderRoutes: testProviderRoutes(),
+			Mode:           "required",
+			DockerBinary:   mockDocker,
+			Image:          "ghcr.io/sofiaflux/sandbox@sha256:" + strings.Repeat("d", 64),
+			Entrypoint:     "/usr/local/bin/s42-entrypoint",
+			CostControl:    "PREPAID_QUOTA",
+			Model:          "claude-sonnet-4-5",
+			AllowedPaths:   allowed,
+			Limits:         teb.ResourceLimits{PIDs: 64, MemoryBytes: 256 << 20, CPUs: 0.5, TmpfsBytes: 64 << 20},
+			UsageSink:      &nopUsageSink{},
+			WatchInterval:  50 * time.Millisecond,
+			ResolveWriteArgs: func(model string, inspectOK, egressOK bool) ([]string, error) {
+				return []string{"-p", "--model", model}, nil
+			},
+		})
+}
+
+// holdDependencyCandidate runs one Prepare whose sandbox rewrites go.mod and
+// code.go, expecting a dependency hold. It returns the result, the mock
+// docker binary and its state dir (one .args file per container created).
+func holdDependencyCandidate(t *testing.T, f *driverFixture, cfg ghtriage.GroundingConfig, caseID domain.ID, attn *attention.Service, newMod, code, root string) (ghtriage.ImplementationResult, string, string) {
+	t.Helper()
+	stepBody := `
+      cat <<'GOMOD' > "$ws_src/go.mod"
+` + newMod + `GOMOD
+      cat <<'GOCODE' > "$ws_src/code.go"
+` + code + `GOCODE
+      git -C "$ws_src" add go.mod code.go
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "candidate"
+`
+	mockDocker, stateDir := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, root)
+	if err != nil {
+		t.Fatalf("Prepare (hold): %v", err)
+	}
+	if !res.Held || res.Record != nil {
+		t.Fatalf("expected a held candidate, got %+v", res)
+	}
+	return res, mockDocker, stateDir
+}
+
+func containerCount(t *testing.T, stateDir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".args") {
+			n++
+		}
+	}
+	return n
+}
+
+func attemptCount(t *testing.T, f *driverFixture) int {
+	t.Helper()
+	var n int
+	if err := f.store.DB().QueryRowContext(f.ctx, `SELECT count(*) FROM attempts`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// decideHeldPackets signs the Owner decision for every pending dependency
+// packet, as `summa42 dependency approve|reject` does.
+func decideHeldPackets(t *testing.T, f *driverFixture, attn *attention.Service, signer depGateSigner, decision attention.PacketStatus) {
+	t.Helper()
+	summary, err := attn.GetOwnerSummary(f.ctx)
+	if err != nil || len(summary.PendingSovereignItems) == 0 {
+		t.Fatalf("pending packets = %d (err=%v), want some", len(summary.PendingSovereignItems), err)
+	}
+	for _, pkt := range summary.PendingSovereignItems {
+		signed, err := attention.NewDependencyDecision(signer, depGateCollective, pkt, decision, "ok", f.clock.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := attn.RecordDependencyDecision(f.ctx, f.evidenceStore, signed); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func gateRecord(t *testing.T, f *driverFixture, id domain.ID) ghtriage.DependencyGateRecord {
+	t.Helper()
+	_, raw, err := f.evidenceStore.Get(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gate ghtriage.DependencyGateRecord
+	if err := json.Unmarshal(raw, &gate); err != nil {
+		t.Fatal(err)
+	}
+	return gate
+}
+
+// putGateFixture stores a mutated hold record the way the gate stores its
+// own: linked under the case's hold subject prefix, so the scoped resume
+// lookup sees it as the newest hold.
+func putGateFixture(t *testing.T, f *driverFixture, caseID domain.ID, gate ghtriage.DependencyGateRecord) {
+	t.Helper()
+	raw, err := json.Marshal(gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Advance(time.Minute)
+	object, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{
+		Kind: ghtriage.KindDependencyGate, Subject: string(gate.AttemptID) + ":fixture", MediaType: "application/json",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := "dependency-hold:" + string(caseID) + ":" + string(gate.AttemptID) + ":fixture"
+	if err := f.evidenceStore.LinkSubject(f.ctx, ghtriage.KindDependencyGate, subject, object.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHeldCandidateStoresBundle(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	seedDependencyGateOwner(t, f)
+	res, _, _ := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+
+	gate := gateRecord(t, f, res.EvidenceID)
+	if gate.BundleEvidenceID == "" || gate.TreeSHA == "" || gate.Repository != "o/r" || gate.PlanEvidenceID == "" {
+		t.Fatalf("gate record lacks hold fields: %+v", gate)
+	}
+	if len(gate.ChangedPaths) != 2 {
+		t.Fatalf("gate changed_paths = %v, want code.go and go.mod", gate.ChangedPaths)
+	}
+	bundleObj, bundleBytes, err := f.evidenceStore.Get(f.ctx, gate.BundleEvidenceID)
+	if err != nil || bundleObj.Kind != ghtriage.KindDependencyHoldBundle {
+		t.Fatalf("bundle evidence kind=%q err=%v", bundleObj.Kind, err)
+	}
+	exportDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(exportDir, "candidate.bundle"), bundleBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	collected, err := repoworkspace.CollectBundleCandidate(f.ctx, repoworkspace.CollectBundleOptions{
+		SourceRepo: cfg.Source.LocalPath, BaseSHA: cfg.Source.Commit,
+		ExportDir: exportDir, WorkRepoDir: filepath.Join(t.TempDir(), "box"),
+		AllowedPaths: cfg.AllowedPaths,
+	})
+	if err != nil {
+		t.Fatalf("collect stored bundle: %v", err)
+	}
+	if collected.Candidate.TreeSHA != gate.TreeSHA {
+		t.Fatalf("collected tree %s != hold tree %s", collected.Candidate.TreeSHA, gate.TreeSHA)
+	}
+	attempt, err := f.execSvc.Attempt(f.ctx, gate.AttemptID)
+	if err != nil || attempt.State != domain.AttemptFailed {
+		t.Fatalf("held attempt state = %v (err=%v), want FAILED", attempt.State, err)
+	}
+	updated, err := f.cases.Get(f.ctx, caseID)
+	if err != nil || updated.State != workflowcase.Active {
+		t.Fatalf("case state = %v (err=%v), want ACTIVE", updated.State, err)
+	}
+	card, err := f.cases.Board().GetCardBySource(f.ctx, updated.MissionID, updated.Source, updated.ObjectID)
+	if err != nil || card.Column != board.ColumnHeld {
+		t.Fatalf("board card = %v (err=%v), want HELD", card.Column, err)
+	}
+}
+
+func TestHeldCandidatePendingDoesNotRunSandbox(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	seedDependencyGateOwner(t, f)
+	res, mockDocker, stateDir := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+	containers, attempts := containerCount(t, stateDir), attemptCount(t, f)
+
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	again, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("second Prepare while pending: %v", err)
+	}
+	if !again.Held || again.Record != nil ||
+		again.HeldReason != "implementation-held:awaiting-owner (1 of 1 pending)" {
+		t.Fatalf("expected awaiting-owner hold, got %+v", again)
+	}
+	if len(again.DependencyPackets) != 1 || again.DependencyPackets[0] != res.DependencyPackets[0] {
+		t.Fatalf("pending packets = %v, want %v", again.DependencyPackets, res.DependencyPackets)
+	}
+	if got := containerCount(t, stateDir); got != containers {
+		t.Fatalf("sandbox containers %d -> %d while pending", containers, got)
+	}
+	if got := attemptCount(t, f); got != attempts {
+		t.Fatalf("attempts %d -> %d while pending", attempts, got)
+	}
+}
+
+func TestHeldCandidateResumesFromStoredBundle(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	signer := seedDependencyGateOwner(t, f)
+	root := t.TempDir()
+	res, mockDocker, stateDir := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateTwoMod, depGateTwoCode, root)
+	if len(res.DependencyPackets) != 2 {
+		t.Fatalf("packets = %v, want 2", res.DependencyPackets)
+	}
+	gate := gateRecord(t, f, res.EvidenceID)
+	decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+	if err := os.RemoveAll(root); err != nil {
+		t.Fatal(err)
+	}
+	containers := containerCount(t, stateDir)
+
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	resumed, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("resume Prepare: %v", err)
+	}
+	if resumed.Held || resumed.Record == nil || !resumed.Record.AllPassed {
+		t.Fatalf("expected a validated resumed record, got %+v", resumed)
+	}
+	if resumed.Record.TreeSHA != gate.TreeSHA {
+		t.Fatalf("resumed tree %s != hold tree %s", resumed.Record.TreeSHA, gate.TreeSHA)
+	}
+	if resumed.Record.AttemptID == gate.AttemptID {
+		t.Fatalf("resume reused the held attempt %s", gate.AttemptID)
+	}
+	if len(resumed.Record.Commands) == 0 {
+		t.Fatal("resumed record has no validation commands")
+	}
+	if got := containerCount(t, stateDir); got != containers {
+		t.Fatalf("sandbox containers %d -> %d on resume", containers, got)
+	}
+	updated, err := f.cases.Get(f.ctx, caseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	card, err := f.cases.Board().GetCardBySource(f.ctx, updated.MissionID, updated.Source, updated.ObjectID)
+	if err != nil || card.Column != board.ColumnReview {
+		t.Fatalf("board card = %v (err=%v), want REVIEW", card.Column, err)
+	}
+	if _, _, found, err := f.evidenceStore.FindByKind(f.ctx, ghtriage.KindDependencyHoldReleased, 10,
+		func(_ evidence.EvidenceObject, _ []byte) bool { return true }); err != nil || !found {
+		t.Fatalf("released record found=%v err=%v", found, err)
+	}
+}
+
+func TestResumeRefusesNarrowedScopeOrOtherTree(t *testing.T) {
+	t.Run("narrowed scope", func(t *testing.T) {
+		f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+		signer := seedDependencyGateOwner(t, f)
+		_, mockDocker, _ := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+		decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+
+		impl := dependencyImplementer(t, f, attn, mockDocker, []string{"go.mod"})
+		res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+		if err == nil || res.Record != nil {
+			t.Fatalf("narrowed scope resume: res=%+v err=%v, want refusal", res, err)
+		}
+		if _, _, found, ferr := f.evidenceStore.FindByKind(f.ctx, ghtriage.KindImplementation, 10,
+			func(_ evidence.EvidenceObject, _ []byte) bool { return true }); ferr != nil || found {
+			t.Fatalf("implementation record after refused resume: found=%v err=%v", found, ferr)
+		}
+	})
+	t.Run("other tree", func(t *testing.T) {
+		f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+		signer := seedDependencyGateOwner(t, f)
+		res, mockDocker, _ := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+		decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+
+		gate := gateRecord(t, f, res.EvidenceID)
+		gate.TreeSHA = strings.Repeat("a", 40)
+		gate.Dependencies[0].PacketID = res.DependencyPackets[0]
+		putGateFixture(t, f, caseID, gate)
+		impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+		out, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+		if err == nil || out.Record != nil {
+			t.Fatalf("other-tree resume: res=%+v err=%v, want refusal", out, err)
+		}
+	})
+}
+
+func TestRejectedDependencyBlocksHeldCase(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	signer := seedDependencyGateOwner(t, f)
+	_, mockDocker, stateDir := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+	decideHeldPackets(t, f, attn, signer, attention.StatusRejected)
+	containers, attempts := containerCount(t, stateDir), attemptCount(t, f)
+
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if !errors.Is(err, ghtriage.ErrDependencyRejected) || res.Record != nil {
+		t.Fatalf("rejected resume: res=%+v err=%v, want ErrDependencyRejected", res, err)
+	}
+	updated, err := f.cases.Get(f.ctx, caseID)
+	if err != nil || updated.State != workflowcase.Blocked {
+		t.Fatalf("case state = %v (err=%v), want BLOCKED", updated.State, err)
+	}
+	if got := containerCount(t, stateDir); got != containers {
+		t.Fatalf("sandbox containers %d -> %d on rejection", containers, got)
+	}
+	if got := attemptCount(t, f); got != attempts {
+		t.Fatalf("attempts %d -> %d on rejection", attempts, got)
+	}
+}
+
+func TestResumedGateRequiresExactlyHeldChanges(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	signer := seedDependencyGateOwner(t, f)
+	res, mockDocker, _ := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateTwoMod, depGateTwoCode, t.TempDir())
+	decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+
+	gate := gateRecord(t, f, res.EvidenceID)
+	gate.Dependencies = gate.Dependencies[:1]
+	gate.Dependencies[0].PacketID = res.DependencyPackets[0]
+	putGateFixture(t, f, caseID, gate)
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	out, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err == nil || out.Record != nil {
+		t.Fatalf("changed-set resume: res=%+v err=%v, want refusal", out, err)
+	}
+	if _, _, found, ferr := f.evidenceStore.FindByKind(f.ctx, ghtriage.KindImplementation, 10,
+		func(_ evidence.EvidenceObject, _ []byte) bool { return true }); ferr != nil || found {
+		t.Fatalf("implementation record after refused resume: found=%v err=%v", found, ferr)
+	}
+}
+
+func TestHeldWithoutAttentionBlocksCase(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	_ = attn
+	stepBody := `
+      cat <<'GOMOD' > "$ws_src/go.mod"
+` + depGateUUIDMod + `GOMOD
+      cat <<'GOCODE' > "$ws_src/code.go"
+` + depGateUUIDCode + `GOCODE
+      git -C "$ws_src" add go.mod code.go
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "candidate"
+`
+	mockDocker, _ := writeCheckpointMockDocker(t, cfg.Source.Commit, stepBody)
+	impl := dependencyImplementer(t, f, nil, mockDocker, cfg.AllowedPaths)
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err != nil || !res.Held || len(res.DependencyPackets) != 0 {
+		t.Fatalf("hold without attention: res=%+v err=%v", res, err)
+	}
+	updated, err := f.cases.Get(f.ctx, caseID)
+	if err != nil || updated.State != workflowcase.Blocked {
+		t.Fatalf("case state = %v (err=%v), want BLOCKED without attention", updated.State, err)
+	}
+}
+
+// F24b review minor: a packet approval must not outrank a newer tuple
+// rejection for the same (repository, ecosystem, name, major). The fresh
+// gate consults the newest tuple decision; resume must too, or a withdrawn
+// approval would still release the held candidate.
+func TestLaterTupleRejectionBlocksResume(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	signer := seedDependencyGateOwner(t, f)
+	_, mockDocker, stateDir := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+	decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+	f.clock.Advance(time.Minute)
+	recordDependencyDecision(t, f, attn, signer, uuidApprovalParams("o/r", 1), attention.StatusRejected)
+	containers, attempts := containerCount(t, stateDir), attemptCount(t, f)
+
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if !errors.Is(err, ghtriage.ErrDependencyRejected) || res.Record != nil {
+		t.Fatalf("resume after later tuple rejection: res=%+v err=%v, want ErrDependencyRejected", res, err)
+	}
+	updated, err := f.cases.Get(f.ctx, caseID)
+	if err != nil || updated.State != workflowcase.Blocked {
+		t.Fatalf("case state = %v (err=%v), want BLOCKED", updated.State, err)
+	}
+	if got := containerCount(t, stateDir); got != containers {
+		t.Fatalf("sandbox containers %d -> %d on withdrawn approval", containers, got)
+	}
+	if got := attemptCount(t, f); got != attempts {
+		t.Fatalf("attempts %d -> %d on withdrawn approval", attempts, got)
+	}
+}
+
+// F24b review minor: the hold lookup window must be scoped to this case.
+// Gate records of other cases, however many, must not push this case's hold
+// out of the newest-first window and lose the resume.
+func TestHoldLookupSurvivesOtherCasesGateRecords(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	signer := seedDependencyGateOwner(t, f)
+	_, mockDocker, _ := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+	f.clock.Advance(time.Minute)
+	for i := 0; i < 130; i++ {
+		other := ghtriage.DependencyGateRecord{
+			Schema:           ghtriage.KindDependencyGate,
+			CaseID:           domain.ID("case-other"),
+			BundleEvidenceID: domain.ID("evidence-other-bundle"),
+			CreatedAt:        f.clock.Now(),
+		}
+		raw, err := json.Marshal(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{
+			Kind: ghtriage.KindDependencyGate, MediaType: "application/json",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	resumed, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("resume Prepare behind 130 other-case gate records: %v", err)
+	}
+	if resumed.Held || resumed.Record == nil || !resumed.Record.AllPassed {
+		t.Fatalf("expected a validated resumed record, got %+v", resumed)
 	}
 }

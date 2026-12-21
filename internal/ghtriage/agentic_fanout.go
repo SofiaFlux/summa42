@@ -87,6 +87,7 @@ func (i *Implementer) runFanOutAttempt(
 
 	childrenOut := make([]repoworkspace.ChildCandidate, len(subTasks))
 	childEvidence := make([]domain.ID, len(subTasks))
+	childDiffBytes := make([]int, len(subTasks))
 	var firstErr error
 	var errMu sync.Mutex
 	setErr := func(e error) {
@@ -213,6 +214,7 @@ func (i *Implementer) runFanOutAttempt(
 				WorkRepoDir: childWorkRepo,
 				Candidate:   childCollected.Candidate,
 			}
+			childDiffBytes[idx] = childCollected.TotalDiffBytes
 		}(idx, st, childTasks[idx])
 	}
 
@@ -236,32 +238,54 @@ func (i *Implementer) runFanOutAttempt(
 		return fail(err)
 	}
 
-	// Calculate merged byte sum cleanly across changed blobs? Sum children diff bytes or inspect merged tree.
-	mergedResult := repoworkspace.CollectBundleResult{
-		Candidate:    mergedCand,
-		TipSHA:       mergedCand.CandidateSHA,
-		ChangedPaths: mergedPaths,
-		Oversized:    len(mergedPaths) > 64,
+	// Child changed paths are disjoint (the merge refuses overlaps), so the
+	// merged diff byte total is the sum of the children's: the same measure
+	// CollectBundleCandidate computes on resume, so the size caps judge a
+	// fresh fan-out and its resume identically (F24b review minor).
+	mergedDiffBytes := 0
+	for _, n := range childDiffBytes {
+		mergedDiffBytes += n
 	}
-	res, err := i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, fail)
+	mergedResult := repoworkspace.CollectBundleResult{
+		Candidate:      mergedCand,
+		TipSHA:         mergedCand.CandidateSHA,
+		ChangedPaths:   mergedPaths,
+		TotalDiffBytes: mergedDiffBytes,
+		Oversized:      len(mergedPaths) > 64 || mergedDiffBytes > repoworkspace.MaxContextBytes,
+	}
+	res, err := i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, childEvidence, dependencyHold{planEvidenceID: expected.PlanEvidenceID, childTaskIDs: childIDs, childEvidenceIDs: childEvidence}, fail)
 	if err != nil || res.Held || res.Record == nil || !res.Record.AllPassed || res.EvidenceID == "" {
 		// Combined validation did not pass (or the candidate is held):
 		// children stay completed-but-unaccepted.
 		return res, err
 	}
+	if aErr := i.acceptFanOutChildren(runCtx, childIDs, childEvidence, res.EvidenceID); aErr != nil {
+		// The parent attempt is already completed by finalize; report
+		// the acceptance failure instead of failing the attempt.
+		return res, aErr
+	}
+	return res, nil
+}
+
+// acceptFanOutChildren accepts completed-but-unaccepted fan-out children
+// after the parent candidate's validation passed, citing each child's own
+// candidate evidence and the parent implementation record. Shared by the
+// fan-out path and the dependency-hold resume (F24b).
+func (i *Implementer) acceptFanOutChildren(ctx context.Context, childIDs, childEvidence []domain.ID, implementationEvidenceID domain.ID) error {
+	if len(childIDs) != len(childEvidence) {
+		return fmt.Errorf("accept children: %d child tasks but %d child evidence records", len(childIDs), len(childEvidence))
+	}
 	for idx, childID := range childIDs {
-		if _, aErr := i.verify.AcceptTask(runCtx, childID, verification.AcceptanceRequest{
+		if _, err := i.verify.AcceptTask(ctx, childID, verification.AcceptanceRequest{
 			VerifierID:   domain.ID("box-child-verifier"),
 			VerifierType: "BOX_CHILD",
 			CriteriaMet:  true,
-			EvidenceIDs:  []domain.ID{childEvidence[idx], res.EvidenceID},
-		}); aErr != nil {
-			// The parent attempt is already completed by finalize; report
-			// the acceptance failure instead of failing the attempt.
-			return res, fmt.Errorf("accept child %d after parent validation: %w", idx, aErr)
+			EvidenceIDs:  []domain.ID{childEvidence[idx], implementationEvidenceID},
+		}); err != nil {
+			return fmt.Errorf("accept child %d after parent validation: %w", idx, err)
 		}
 	}
-	return res, nil
+	return nil
 }
 
 // subTaskInOwnerScope reports whether every path a sub_task may write is
