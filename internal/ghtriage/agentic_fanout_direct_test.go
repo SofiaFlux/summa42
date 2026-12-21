@@ -23,6 +23,8 @@ package ghtriage
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -37,6 +39,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/attention"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/execution"
@@ -1657,4 +1660,148 @@ func TestChildPlanReachesHarness(t *testing.T) {
 	if res.Record == nil || !res.Record.AllPassed {
 		t.Fatalf("expected passing fanout record, got %+v", res.Record)
 	}
+}
+
+// --- F24b: held fan-out children accepted on resume ---
+
+type fanoutDepSigner struct {
+	id  domain.ID
+	key ed25519.PrivateKey
+}
+
+func (s fanoutDepSigner) PrincipalID() domain.ID { return s.id }
+func (s fanoutDepSigner) Sign(message []byte) ([]byte, error) {
+	return ed25519.Sign(s.key, message), nil
+}
+
+// TestHeldFanOutChildrenAcceptedOnResume (F24b, F25 follow-up): a fan-out
+// whose merged candidate adds a dependency is held with its children
+// completed-but-unaccepted. After the Owner approves, a resume with passing
+// validation accepts each child citing [child evidence, resumed record];
+// with failing validation they stay unaccepted.
+func TestHeldFanOutChildrenAcceptedOnResume(t *testing.T) {
+	subTasks := []PlanSubTask{
+		{Objective: "Write pkg/alpha and go.mod", DoneWhen: "pkg/alpha/a.go exists", AllowedPaths: []string{"go.mod"}, AllowedPrefixes: []string{"pkg/alpha/"}},
+		{Objective: "Write pkg/beta", DoneWhen: "pkg/beta/b.go exists", AllowedPrefixes: []string{"pkg/beta/"}},
+	}
+	step := `
+      child_obj=""
+      for a in $(cat "$argsfile"); do
+        case "$a" in SUMMA42_SUBTASK_INDEX=*) child_obj="${a#SUMMA42_SUBTASK_INDEX=}" ;; esac
+      done
+      if [ "$child_obj" = "0" ]; then
+        mkdir -p "$ws_src/pkg/alpha"
+        printf 'package alpha\n' > "$ws_src/pkg/alpha/a.go"
+        printf 'module example.com/demo\n\ngo 1.24\n\nrequire github.com/google/uuid v1.6.0\n' > "$ws_src/go.mod"
+        git -C "$ws_src" add pkg/alpha/a.go go.mod
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child 0 alpha and uuid"
+      else
+        mkdir -p "$ws_src/pkg/beta"
+        printf 'package beta\n' > "$ws_src/pkg/beta/b.go"
+        git -C "$ws_src" add pkg/beta/b.go
+        git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child 1 beta"
+      fi
+`
+	planPaths := []string{"README.md", "go.mod", "pkg/alpha/a.go", "pkg/beta/b.go"}
+
+	run := func(t *testing.T, validation []string) (*fanoutStage, ImplementationResult) {
+		t.Helper()
+		s := readyFanOutStageWithPlanPaths(t, subTasks, step, planPaths, validation)
+		public, private, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := domain.FormatTime(s.f.clock.Now())
+		for _, stmt := range []struct {
+			sql  string
+			args []any
+		}{
+			{`INSERT INTO principals(principal_id, principal_kind, public_key, custody_profile, created_at) VALUES ('owner', 'HUMAN', ?, 'LOCAL', ?)`, []any{[]byte(public), now}},
+			{`INSERT INTO constitutions(version, content, content_hash, signature, signer_principal_id, active, created_at) VALUES (1, X'00', 'hash-1', X'00', 'owner', 1, ?)`, []any{now}},
+			{`INSERT INTO collective_metadata(singleton, collective_id, owner_principal_id, cube_principal_id, constitutional_root_principal_id, active_constitution_version, created_at)
+			  VALUES (1, 'collective-1', 'owner', 'owner', 'owner', 1, ?)`, []any{now}},
+		} {
+			if _, err := s.f.store.DB().ExecContext(s.f.ctx, stmt.sql, stmt.args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		attn := attention.NewService(s.f.store, s.f.clock, domain.ID("owner"))
+		impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond).WithAttention(attn)
+
+		res, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+		if err != nil || !res.Held || len(res.DependencyPackets) != 1 {
+			t.Fatalf("fan-out hold: res=%+v err=%v", res, err)
+		}
+		ids := fanoutChildIDs(t, s)
+		if len(ids) != 2 {
+			t.Fatalf("child tasks = %v, want 2", ids)
+		}
+		for _, cid := range ids {
+			ct, err := s.f.execSvc.Task(s.f.ctx, cid)
+			if err != nil || ct.State != domain.TaskAwaitingVerification {
+				t.Fatalf("held child %s state = %v (err=%v), want AWAITING_VERIFICATION", cid, ct.State, err)
+			}
+		}
+		summary, err := attn.GetOwnerSummary(s.f.ctx)
+		if err != nil || len(summary.PendingSovereignItems) != 1 {
+			t.Fatalf("pending packets = %d (err=%v)", len(summary.PendingSovereignItems), err)
+		}
+		signed, err := attention.NewDependencyDecision(
+			fanoutDepSigner{id: "owner", key: private}, domain.ID("collective-1"),
+			summary.PendingSovereignItems[0], attention.StatusApproved, "ok", s.f.clock.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := attn.RecordDependencyDecision(s.f.ctx, s.f.evidenceStore, signed); err != nil {
+			t.Fatal(err)
+		}
+		containers := s.containerCount(t)
+		resumed, err := impl.Prepare(s.f.ctx, s.c.ID, s.sourceRepo, t.TempDir())
+		if err != nil {
+			t.Fatalf("resume Prepare: %v", err)
+		}
+		if got := s.containerCount(t); got != containers {
+			t.Fatalf("sandbox containers %d -> %d on resume", containers, got)
+		}
+		return s, resumed
+	}
+
+	t.Run("passing validation accepts children", func(t *testing.T) {
+		s, resumed := run(t, []string{"true"})
+		if resumed.Record == nil || !resumed.Record.AllPassed {
+			t.Fatalf("resumed record = %+v, want AllPassed", resumed.Record)
+		}
+		for _, cid := range fanoutChildIDs(t, s) {
+			ct, err := s.f.execSvc.Task(s.f.ctx, cid)
+			if err != nil || ct.State != domain.TaskSucceeded {
+				t.Fatalf("child %s state = %v (err=%v), want SUCCEEDED after resume", cid, ct.State, err)
+			}
+			rec, found, err := s.f.verifSvc.FindAcceptance(s.f.ctx, cid)
+			if err != nil || !found {
+				t.Fatalf("child %s acceptance: found=%v err=%v", cid, found, err)
+			}
+			seen := map[domain.ID]bool{}
+			for _, id := range rec.EvidenceIDs {
+				seen[id] = true
+			}
+			if len(rec.EvidenceIDs) != 2 || !seen[resumed.EvidenceID] {
+				t.Fatalf("child %s acceptance evidence = %v, want [child, %s]", cid, rec.EvidenceIDs, resumed.EvidenceID)
+			}
+		}
+	})
+	t.Run("failing validation leaves children unaccepted", func(t *testing.T) {
+		s, resumed := run(t, []string{"false"})
+		if resumed.Record == nil || resumed.Record.AllPassed {
+			t.Fatalf("resumed record = %+v, want AllPassed=false", resumed.Record)
+		}
+		for _, cid := range fanoutChildIDs(t, s) {
+			ct, err := s.f.execSvc.Task(s.f.ctx, cid)
+			if err != nil || ct.State != domain.TaskAwaitingVerification {
+				t.Fatalf("child %s state = %v (err=%v), want AWAITING_VERIFICATION", cid, ct.State, err)
+			}
+			if _, found, err := s.f.verifSvc.FindAcceptance(s.f.ctx, cid); err != nil || found {
+				t.Fatalf("child %s acceptance found=%v err=%v, want none", cid, found, err)
+			}
+		}
+	})
 }

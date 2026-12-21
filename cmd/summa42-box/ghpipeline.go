@@ -40,6 +40,11 @@ var errBusy = errors.New("busy")
 // Like errBusy it is a skip, not a failure.
 var errCapacityGated = errors.New("capacity")
 
+// errHeld means an implementation candidate is held for the Owner (a new
+// dependency awaiting `summa42 dependency approve|reject`). It exits 4 and
+// is a skip in the pipeline, not a failure (F24b).
+var errHeld = errors.New("held")
+
 // A gate is the pools a stage can spend, and the stage that spends them. A stage
 // is held only when every pool in its gate is exhausted. An empty pool (a harness
 // with no capacity model) is always available.
@@ -49,6 +54,7 @@ type gate struct {
 }
 
 const busyExitCode = 3
+const heldExitCode = 4
 
 // exitStatus prints err and returns the subcommand's exit code.
 func exitStatus(err error, stderr io.Writer) int {
@@ -58,6 +64,9 @@ func exitStatus(err error, stderr io.Writer) int {
 	case errors.Is(err, errBusy):
 		fmt.Fprintln(stderr, "busy")
 		return busyExitCode
+	case errors.Is(err, errHeld):
+		fmt.Fprintln(stderr, err)
+		return heldExitCode
 	default:
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -368,7 +377,7 @@ func (p *pipeline) pass(ctx context.Context) error {
 	report := func(name, caseID string, err error) {
 		switch {
 		case err == nil:
-		case errors.Is(err, errBusy) || errors.Is(err, ghtriage.ErrCaseNotAtStage) || errors.Is(err, errCapacityGated):
+		case errors.Is(err, errBusy) || errors.Is(err, errHeld) || errors.Is(err, ghtriage.ErrCaseNotAtStage) || errors.Is(err, errCapacityGated):
 			fmt.Fprintf(p.stderr, "stage=%s case=%s skipped=%s\n", name, caseID, oneLine(err))
 		default:
 			failed++

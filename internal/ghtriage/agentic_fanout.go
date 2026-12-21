@@ -243,25 +243,39 @@ func (i *Implementer) runFanOutAttempt(
 		ChangedPaths: mergedPaths,
 		Oversized:    len(mergedPaths) > 64,
 	}
-	res, err := i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, fail)
+	res, err := i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, childEvidence, dependencyHold{planEvidenceID: expected.PlanEvidenceID, childTaskIDs: childIDs, childEvidenceIDs: childEvidence}, fail)
 	if err != nil || res.Held || res.Record == nil || !res.Record.AllPassed || res.EvidenceID == "" {
 		// Combined validation did not pass (or the candidate is held):
 		// children stay completed-but-unaccepted.
 		return res, err
 	}
+	if aErr := i.acceptFanOutChildren(runCtx, childIDs, childEvidence, res.EvidenceID); aErr != nil {
+		// The parent attempt is already completed by finalize; report
+		// the acceptance failure instead of failing the attempt.
+		return res, aErr
+	}
+	return res, nil
+}
+
+// acceptFanOutChildren accepts completed-but-unaccepted fan-out children
+// after the parent candidate's validation passed, citing each child's own
+// candidate evidence and the parent implementation record. Shared by the
+// fan-out path and the dependency-hold resume (F24b).
+func (i *Implementer) acceptFanOutChildren(ctx context.Context, childIDs, childEvidence []domain.ID, implementationEvidenceID domain.ID) error {
+	if len(childIDs) != len(childEvidence) {
+		return fmt.Errorf("accept children: %d child tasks but %d child evidence records", len(childIDs), len(childEvidence))
+	}
 	for idx, childID := range childIDs {
-		if _, aErr := i.verify.AcceptTask(runCtx, childID, verification.AcceptanceRequest{
+		if _, err := i.verify.AcceptTask(ctx, childID, verification.AcceptanceRequest{
 			VerifierID:   domain.ID("box-child-verifier"),
 			VerifierType: "BOX_CHILD",
 			CriteriaMet:  true,
-			EvidenceIDs:  []domain.ID{childEvidence[idx], res.EvidenceID},
-		}); aErr != nil {
-			// The parent attempt is already completed by finalize; report
-			// the acceptance failure instead of failing the attempt.
-			return res, fmt.Errorf("accept child %d after parent validation: %w", idx, aErr)
+			EvidenceIDs:  []domain.ID{childEvidence[idx], implementationEvidenceID},
+		}); err != nil {
+			return fmt.Errorf("accept child %d after parent validation: %w", idx, err)
 		}
 	}
-	return res, nil
+	return nil
 }
 
 // subTaskInOwnerScope reports whether every path a sub_task may write is

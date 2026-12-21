@@ -210,6 +210,7 @@ func TestPipelineExitCodeReflectsFailures(t *testing.T) {
 		"worker failed": {fail: map[string]error{"worker": errors.New("boom")}},
 		"recovery":      {fail: map[string]error{"recover": errors.New("db locked")}},
 		"code review":   {fail: map[string]error{"code-review": errors.New("held")}},
+		"held":          {fail: map[string]error{"implement": fmt.Errorf("%w: implementation-held:awaiting-owner (1 of 1 pending)", errHeld)}, ok: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p, stderr := parsedPipeline(t, validPipelineArgs(t))
@@ -221,6 +222,9 @@ func TestPipelineExitCodeReflectsFailures(t *testing.T) {
 			}
 			if code := exitStatus(err, &bytes.Buffer{}); (code == 0) != tc.ok || (!tc.ok && code != 1) {
 				t.Fatalf("exit = %d", code)
+			}
+			if name == "held" && !strings.Contains(stderr.String(), "skipped=held") {
+				t.Fatalf("held pass stderr = %q, want skipped=held", stderr.String())
 			}
 			if len(f.calls) != 9 {
 				t.Fatalf("stages run = %v, want all nine", f.calls)
@@ -252,27 +256,19 @@ func TestRunGHImplementBusyExitsThree(t *testing.T) {
 	}
 }
 
-// F02 removed the F49 distinct failure for a held sub_tasks plan: a hold
-// waits for the Owner and is a normal exit, like the dependency-gate hold.
-func TestRunGHImplementHeldSucceeds(t *testing.T) {
-	err := implementOutcome(ghtriage.ImplementationResult{Held: true, HeldReason: "implementation-held:waiting", EvidenceID: "plan-1"})
-	if err != nil {
-		t.Fatalf("held implement err = %v, want nil", err)
+// F24b: a held implementation exits 4, distinct from done (0), failed (1)
+// and busy (3), so a supervisor can tell "waiting for the Owner" apart.
+func TestHeldExitsNonZero(t *testing.T) {
+	err := implementOutcome(ghtriage.ImplementationResult{Held: true, HeldReason: "implementation-held:awaiting-owner (1 of 1 pending)", EvidenceID: "gate-1"})
+	if err == nil {
+		t.Fatal("held implement err = nil, want errHeld")
 	}
-	if code := exitStatus(err, &bytes.Buffer{}); code != 0 {
-		t.Fatalf("held implement exit = %d, want 0", code)
+	var stderr bytes.Buffer
+	if code := exitStatus(err, &stderr); code != 4 {
+		t.Fatalf("held implement exit = %d, want 4", code)
 	}
-}
-
-// A dependency-gate hold waits for the Owner; it was a normal exit before
-// F49 and must stay one, not be reported as a sub_tasks refusal.
-func TestRunGHImplementDependencyHoldSucceeds(t *testing.T) {
-	err := implementOutcome(ghtriage.ImplementationResult{Held: true, HeldReason: "implementation-held:new-dependency (1 new dependency packets)", EvidenceID: "gate-1"})
-	if err != nil {
-		t.Fatalf("dependency hold err = %v, want nil", err)
-	}
-	if code := exitStatus(err, &bytes.Buffer{}); code != 0 {
-		t.Fatalf("dependency hold exit = %d, want 0", code)
+	if !strings.HasPrefix(stderr.String(), "held") {
+		t.Fatalf("stderr = %q, want it to start with held", stderr.String())
 	}
 }
 

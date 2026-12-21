@@ -100,8 +100,8 @@ type ImplementationResult struct {
 	Busy   bool `json:"busy"`
 	Reused bool `json:"reused"`
 	Held   bool `json:"held,omitempty"`
-	// HeldReason is the assessment reason of a hold (today only the
-	// new-dependency gate holds; F02 removed the F49 sub_tasks hold).
+	// HeldReason is the reason of a hold: a new dependency awaiting the
+	// Owner, or a held candidate still awaiting approval (F24b).
 	HeldReason        string                `json:"held_reason,omitempty"`
 	EvidenceID        domain.ID             `json:"evidence_id,omitempty"`
 	DependencyPackets []domain.ID           `json:"dependency_packets,omitempty"`
@@ -250,6 +250,12 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 	}
 	if task.State != domain.TaskEligible {
 		return ImplementationResult{}, fmt.Errorf("implementation task %s requires operator attention", task.State)
+	}
+	// F24b: a stored dependency hold for this plan decides before any
+	// sandbox: pending packets stay Held, a rejection blocks the case,
+	// and full approval resumes the held bundle under a new Attempt.
+	if heldRes, handled, heldErr := i.tryResumeHeldCandidate(ctx, c, task, input, sourceRepo, root, expected, cfg, sourceState); handled || heldErr != nil {
+		return heldRes, heldErr
 	}
 	if agRes, handled, agErr := i.tryPrepareAgentic(ctx, c, task, input, sourceRepo, root, expected, cfg, sourceState); handled || agErr != nil {
 		return agRes, agErr
