@@ -307,6 +307,47 @@ func (s *Store) FindByKind(ctx context.Context, kind string, limit int, match fu
 		return EvidenceObject{}, nil, false, fmt.Errorf("list evidence of kind %s: %w", kind, err)
 	}
 	defer rows.Close()
+	return s.walkEvidenceRows(ctx, rows, kind, match)
+}
+
+// FindBySubjectPrefix is FindByKind scoped to subject links whose subject
+// starts with prefix: the newest-first walk and its limit cover only records
+// linked under that prefix, so records of other business keys cannot push
+// the caller's record out of the window. The prefix is matched as exact
+// bytes (substr), never as a LIKE pattern.
+func (s *Store) FindBySubjectPrefix(ctx context.Context, kind, prefix string, limit int, match func(EvidenceObject, []byte) bool) (EvidenceObject, []byte, bool, error) {
+	if s == nil || s.state == nil {
+		return EvidenceObject{}, nil, false, errors.New("evidence store is not configured")
+	}
+	if strings.TrimSpace(kind) == "" {
+		return EvidenceObject{}, nil, false, errors.New("evidence kind is required")
+	}
+	if strings.TrimSpace(prefix) == "" {
+		return EvidenceObject{}, nil, false, errors.New("evidence subject prefix is required")
+	}
+	if match == nil {
+		return EvidenceObject{}, nil, false, errors.New("evidence match is required")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.state.DB().QueryContext(ctx, `
+		SELECT o.evidence_id, o.content_hash, o.media_type, o.kind, o.size_bytes, o.created_at
+		FROM evidence_subjects s
+		JOIN evidence_objects o ON o.evidence_id = s.evidence_id
+		WHERE s.kind = ? AND substr(s.subject_id, 1, ?) = ?
+		ORDER BY o.created_at DESC, o.evidence_id DESC
+		LIMIT ?`, kind, len(prefix), prefix, limit)
+	if err != nil {
+		return EvidenceObject{}, nil, false, fmt.Errorf("list evidence of kind %s under subject prefix: %w", kind, err)
+	}
+	defer rows.Close()
+	return s.walkEvidenceRows(ctx, rows, kind, match)
+}
+
+// walkEvidenceRows scans candidate rows (newest first) and returns the first
+// whose bytes match accepts.
+func (s *Store) walkEvidenceRows(ctx context.Context, rows *sql.Rows, kind string, match func(EvidenceObject, []byte) bool) (EvidenceObject, []byte, bool, error) {
 	candidates := make([]EvidenceObject, 0)
 	for rows.Next() {
 		var object EvidenceObject
@@ -315,6 +356,7 @@ func (s *Store) FindByKind(ctx context.Context, kind string, limit int, match fu
 			&object.Kind, &object.SizeBytes, &createdAt); err != nil {
 			return EvidenceObject{}, nil, false, fmt.Errorf("scan evidence of kind %s: %w", kind, err)
 		}
+		var err error
 		object.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
 		if err != nil {
 			return EvidenceObject{}, nil, false, fmt.Errorf("parse evidence created_at %q: %w", createdAt, err)

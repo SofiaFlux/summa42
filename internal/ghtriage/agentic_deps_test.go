@@ -741,6 +741,28 @@ func gateRecord(t *testing.T, f *driverFixture, id domain.ID) ghtriage.Dependenc
 	return gate
 }
 
+// putGateFixture stores a mutated hold record the way the gate stores its
+// own: linked under the case's hold subject prefix, so the scoped resume
+// lookup sees it as the newest hold.
+func putGateFixture(t *testing.T, f *driverFixture, caseID domain.ID, gate ghtriage.DependencyGateRecord) {
+	t.Helper()
+	raw, err := json.Marshal(gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Advance(time.Minute)
+	object, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{
+		Kind: ghtriage.KindDependencyGate, Subject: string(gate.AttemptID) + ":fixture", MediaType: "application/json",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := "dependency-hold:" + string(caseID) + ":" + string(gate.AttemptID) + ":fixture"
+	if err := f.evidenceStore.LinkSubject(f.ctx, ghtriage.KindDependencyGate, subject, object.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHeldCandidateStoresBundle(t *testing.T) {
 	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
 	seedDependencyGateOwner(t, f)
@@ -887,16 +909,7 @@ func TestResumeRefusesNarrowedScopeOrOtherTree(t *testing.T) {
 		gate := gateRecord(t, f, res.EvidenceID)
 		gate.TreeSHA = strings.Repeat("a", 40)
 		gate.Dependencies[0].PacketID = res.DependencyPackets[0]
-		raw, err := json.Marshal(gate)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.clock.Advance(time.Minute)
-		if _, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{
-			Kind: ghtriage.KindDependencyGate, Subject: string(gate.AttemptID) + ":fixture", MediaType: "application/json",
-		}); err != nil {
-			t.Fatal(err)
-		}
+		putGateFixture(t, f, caseID, gate)
 		impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
 		out, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
 		if err == nil || out.Record != nil {
@@ -938,16 +951,7 @@ func TestResumedGateRequiresExactlyHeldChanges(t *testing.T) {
 	gate := gateRecord(t, f, res.EvidenceID)
 	gate.Dependencies = gate.Dependencies[:1]
 	gate.Dependencies[0].PacketID = res.DependencyPackets[0]
-	raw, err := json.Marshal(gate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.clock.Advance(time.Minute)
-	if _, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{
-		Kind: ghtriage.KindDependencyGate, Subject: string(gate.AttemptID) + ":fixture", MediaType: "application/json",
-	}); err != nil {
-		t.Fatal(err)
-	}
+	putGateFixture(t, f, caseID, gate)
 	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
 	out, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
 	if err == nil || out.Record != nil {
@@ -979,5 +983,72 @@ func TestHeldWithoutAttentionBlocksCase(t *testing.T) {
 	updated, err := f.cases.Get(f.ctx, caseID)
 	if err != nil || updated.State != workflowcase.Blocked {
 		t.Fatalf("case state = %v (err=%v), want BLOCKED without attention", updated.State, err)
+	}
+}
+
+// F24b review minor: a packet approval must not outrank a newer tuple
+// rejection for the same (repository, ecosystem, name, major). The fresh
+// gate consults the newest tuple decision; resume must too, or a withdrawn
+// approval would still release the held candidate.
+func TestLaterTupleRejectionBlocksResume(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	signer := seedDependencyGateOwner(t, f)
+	_, mockDocker, stateDir := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+	decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+	f.clock.Advance(time.Minute)
+	recordDependencyDecision(t, f, attn, signer, uuidApprovalParams("o/r", 1), attention.StatusRejected)
+	containers, attempts := containerCount(t, stateDir), attemptCount(t, f)
+
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	res, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if !errors.Is(err, ghtriage.ErrDependencyRejected) || res.Record != nil {
+		t.Fatalf("resume after later tuple rejection: res=%+v err=%v, want ErrDependencyRejected", res, err)
+	}
+	updated, err := f.cases.Get(f.ctx, caseID)
+	if err != nil || updated.State != workflowcase.Blocked {
+		t.Fatalf("case state = %v (err=%v), want BLOCKED", updated.State, err)
+	}
+	if got := containerCount(t, stateDir); got != containers {
+		t.Fatalf("sandbox containers %d -> %d on withdrawn approval", containers, got)
+	}
+	if got := attemptCount(t, f); got != attempts {
+		t.Fatalf("attempts %d -> %d on withdrawn approval", attempts, got)
+	}
+}
+
+// F24b review minor: the hold lookup window must be scoped to this case.
+// Gate records of other cases, however many, must not push this case's hold
+// out of the newest-first window and lose the resume.
+func TestHoldLookupSurvivesOtherCasesGateRecords(t *testing.T) {
+	f, cfg, caseID, attn := readyDependencyImplementation(t, depGateBaseMod)
+	signer := seedDependencyGateOwner(t, f)
+	_, mockDocker, _ := holdDependencyCandidate(t, f, cfg, caseID, attn, depGateUUIDMod, depGateUUIDCode, t.TempDir())
+	f.clock.Advance(time.Minute)
+	for i := 0; i < 130; i++ {
+		other := ghtriage.DependencyGateRecord{
+			Schema:           ghtriage.KindDependencyGate,
+			CaseID:           domain.ID("case-other"),
+			BundleEvidenceID: domain.ID("evidence-other-bundle"),
+			CreatedAt:        f.clock.Now(),
+		}
+		raw, err := json.Marshal(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.evidenceStore.Put(f.ctx, bytes.NewReader(raw), evidence.Metadata{
+			Kind: ghtriage.KindDependencyGate, MediaType: "application/json",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decideHeldPackets(t, f, attn, signer, attention.StatusApproved)
+
+	impl := dependencyImplementer(t, f, attn, mockDocker, cfg.AllowedPaths)
+	resumed, err := impl.Prepare(f.ctx, caseID, cfg.Source.LocalPath, t.TempDir())
+	if err != nil {
+		t.Fatalf("resume Prepare behind 130 other-case gate records: %v", err)
+	}
+	if resumed.Held || resumed.Record == nil || !resumed.Record.AllPassed {
+		t.Fatalf("expected a validated resumed record, got %+v", resumed)
 	}
 }

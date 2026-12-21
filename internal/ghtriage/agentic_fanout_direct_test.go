@@ -34,6 +34,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1771,6 +1772,28 @@ func TestHeldFanOutChildrenAcceptedOnResume(t *testing.T) {
 		if resumed.Record == nil || !resumed.Record.AllPassed {
 			t.Fatalf("resumed record = %+v, want AllPassed", resumed.Record)
 		}
+		// The hold record pairs each child task with its own candidate
+		// evidence; acceptance cites exactly that child's evidence and the
+		// resumed record. The verification service normalizes evidence IDs
+		// into sorted order on write, so the stored order is the sorted
+		// pair (F24b review minor).
+		var hold DependencyGateRecord
+		_, _, holdFound, err := s.f.evidenceStore.FindByKind(s.f.ctx, KindDependencyGate, 10,
+			func(_ evidence.EvidenceObject, raw []byte) bool {
+				var rec DependencyGateRecord
+				if json.Unmarshal(raw, &rec) != nil || rec.BundleEvidenceID == "" {
+					return false
+				}
+				hold = rec
+				return true
+			})
+		if err != nil || !holdFound || len(hold.ChildTaskIDs) != len(hold.ChildEvidenceIDs) {
+			t.Fatalf("hold record found=%v err=%v children=%v evidence=%v", holdFound, err, hold.ChildTaskIDs, hold.ChildEvidenceIDs)
+		}
+		childEvidence := make(map[domain.ID]domain.ID, len(hold.ChildTaskIDs))
+		for i, cid := range hold.ChildTaskIDs {
+			childEvidence[cid] = hold.ChildEvidenceIDs[i]
+		}
 		for _, cid := range fanoutChildIDs(t, s) {
 			ct, err := s.f.execSvc.Task(s.f.ctx, cid)
 			if err != nil || ct.State != domain.TaskSucceeded {
@@ -1780,12 +1803,10 @@ func TestHeldFanOutChildrenAcceptedOnResume(t *testing.T) {
 			if err != nil || !found {
 				t.Fatalf("child %s acceptance: found=%v err=%v", cid, found, err)
 			}
-			seen := map[domain.ID]bool{}
-			for _, id := range rec.EvidenceIDs {
-				seen[id] = true
-			}
-			if len(rec.EvidenceIDs) != 2 || !seen[resumed.EvidenceID] {
-				t.Fatalf("child %s acceptance evidence = %v, want [child, %s]", cid, rec.EvidenceIDs, resumed.EvidenceID)
+			want := []domain.ID{childEvidence[cid], resumed.EvidenceID}
+			sort.Slice(want, func(i, j int) bool { return want[i] < want[j] })
+			if len(rec.EvidenceIDs) != 2 || rec.EvidenceIDs[0] != want[0] || rec.EvidenceIDs[1] != want[1] {
+				t.Fatalf("child %s acceptance evidence = %v, want %v in order", cid, rec.EvidenceIDs, want)
 			}
 		}
 	})

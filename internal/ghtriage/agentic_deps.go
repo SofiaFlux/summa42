@@ -403,8 +403,9 @@ func (i *Implementer) enforceDependencyGate(
 	if i.attention == nil {
 		// No packets were submitted, so the Owner has nothing to answer
 		// and a HELD card would wait forever: block the case visibly, as
-		// before F24b. The stored bundle still lets a later run resume
-		// once attention is configured and the case is unblocked.
+		// before F24b. BLOCKED cannot be unblocked, so this hold will not
+		// resume; the stored bundle remains as evidence of the exact
+		// candidate that was refused, and the command still exits 4.
 		if _, aErr := i.cases.Assess(ctx, workflowcase.AssessmentRequest{
 			CaseID:                c.ID,
 			WorkID:                c.CurrentWorkID,
@@ -431,16 +432,40 @@ func (i *Implementer) enforceDependencyGate(
 	}, true, nil
 }
 
+// dependencyHoldSubjectPrefix scopes hold-record subject links to one case,
+// so the resume lookup's newest-first window covers only this case's holds
+// and other cases' gate records cannot push the hold out of it (F24b review
+// minor). The attempt ID makes each hold's subject unique.
+func dependencyHoldSubjectPrefix(caseID domain.ID) string {
+	return "dependency-hold:" + string(caseID) + ":"
+}
+
+// dependencyHoldReleasedSubject is the exact subject key of a hold's
+// released record, so the spent-hold check never walks a window.
+func dependencyHoldReleasedSubject(holdID domain.ID) string {
+	return "dependency-hold-released:" + string(holdID)
+}
+
 func (i *Implementer) putDependencyGateRecord(ctx context.Context, rec DependencyGateRecord) (evidence.EvidenceObject, error) {
 	raw, err := json.Marshal(rec)
 	if err != nil {
 		return evidence.EvidenceObject{}, err
 	}
-	return i.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
+	object, err := i.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
 		Kind:      KindDependencyGate,
 		Subject:   string(rec.AttemptID),
 		MediaType: "application/json",
 	})
+	if err != nil {
+		return evidence.EvidenceObject{}, err
+	}
+	if rec.BundleEvidenceID != "" {
+		subject := dependencyHoldSubjectPrefix(rec.CaseID) + string(rec.AttemptID)
+		if err := i.evidence.LinkSubject(ctx, KindDependencyGate, subject, object.ID); err != nil {
+			return evidence.EvidenceObject{}, fmt.Errorf("dependency gate: link hold record: %w", err)
+		}
+	}
+	return object, nil
 }
 
 // enforceResumedDependencyGate is the gate on resume: the collected bundle
@@ -527,6 +552,21 @@ func (i *Implementer) heldEntryDecision(ctx context.Context, repository string, 
 			(entry.CanonicalName != "" && decision.CanonicalName != entry.CanonicalName) {
 			return "", "", fmt.Errorf("dependency gate: decision %s does not match held change %s %s@%s", decisionID, entry.Ecosystem, entry.Name, entry.Version)
 		}
+		if decision.Decision == attention.StatusApproved &&
+			entry.ApprovalScope == attention.DependencyScopeMajor && entry.CanonicalName != "" {
+			// A packet approval does not outrank a newer tuple decision:
+			// the fresh gate consults the newest decision for the tuple,
+			// so a later rejection withdraws this approval on resume too
+			// (F24b review minor). Only a downgrade applies here; a packet
+			// rejection stays a rejection whatever the tuple says.
+			newest, newestID, found, err := i.attention.NewestDependencyDecision(ctx, i.evidence, repository, entry.Ecosystem, entry.CanonicalName, entry.ApprovalMajor)
+			if err != nil {
+				return "", "", fmt.Errorf("dependency gate: %w", err)
+			}
+			if found && newestID != decisionID && newest.Decision == attention.StatusRejected {
+				return attention.StatusRejected, newestID, nil
+			}
+		}
 		return decision.Decision, decisionID, nil
 	}
 	if entry.ApprovalScope != "major" || entry.CanonicalName == "" {
@@ -561,7 +601,10 @@ func (i *Implementer) tryResumeHeldCandidate(
 ) (res ImplementationResult, handled bool, err error) {
 	var hold DependencyGateRecord
 	var holdID domain.ID
-	_, _, found, err := i.evidence.FindByKind(ctx, KindDependencyGate, 128, func(obj evidence.EvidenceObject, raw []byte) bool {
+	// Scoped to this case's hold subjects: the 128 window covers only this
+	// case's holds, so other cases' gate records cannot lose the resume
+	// (F24b review minor).
+	_, _, found, err := i.evidence.FindBySubjectPrefix(ctx, KindDependencyGate, dependencyHoldSubjectPrefix(c.ID), 128, func(obj evidence.EvidenceObject, raw []byte) bool {
 		var rec DependencyGateRecord
 		if json.Unmarshal(raw, &rec) != nil {
 			return false
@@ -579,13 +622,10 @@ func (i *Implementer) tryResumeHeldCandidate(
 		return ImplementationResult{}, false, err
 	}
 	// A hold already released by a resume is spent, even if the task ever
-	// returns to ELIGIBLE under the same plan and base.
-	_, _, released, err := i.evidence.FindByKind(ctx, KindDependencyHoldReleased, 128, func(_ evidence.EvidenceObject, raw []byte) bool {
-		var rec struct {
-			HoldEvidenceID domain.ID `json:"hold_evidence_id"`
-		}
-		return json.Unmarshal(raw, &rec) == nil && rec.HoldEvidenceID == holdID
-	})
+	// returns to ELIGIBLE under the same plan and base. The released record
+	// is linked under the hold's ID, so this is an exact lookup with no
+	// newest-first window to fall out of (F24b review minor).
+	_, _, released, err := i.evidence.FindBySubject(ctx, KindDependencyHoldReleased, dependencyHoldReleasedSubject(holdID))
 	if err != nil {
 		return ImplementationResult{}, false, err
 	}
@@ -759,12 +799,16 @@ func (i *Implementer) resumeHeldCandidate(
 	if err != nil {
 		return res, err
 	}
-	if _, err := i.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
+	releasedObj, err := i.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
 		Kind:      KindDependencyHoldReleased,
 		Subject:   string(attempt.ID),
 		MediaType: "application/json",
-	}); err != nil {
+	})
+	if err != nil {
 		return res, err
+	}
+	if err := i.evidence.LinkSubject(ctx, KindDependencyHoldReleased, dependencyHoldReleasedSubject(holdID), releasedObj.ID); err != nil {
+		return res, fmt.Errorf("dependency resume: link released record: %w", err)
 	}
 	return res, nil
 }

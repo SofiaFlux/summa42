@@ -87,6 +87,7 @@ func (i *Implementer) runFanOutAttempt(
 
 	childrenOut := make([]repoworkspace.ChildCandidate, len(subTasks))
 	childEvidence := make([]domain.ID, len(subTasks))
+	childDiffBytes := make([]int, len(subTasks))
 	var firstErr error
 	var errMu sync.Mutex
 	setErr := func(e error) {
@@ -213,6 +214,7 @@ func (i *Implementer) runFanOutAttempt(
 				WorkRepoDir: childWorkRepo,
 				Candidate:   childCollected.Candidate,
 			}
+			childDiffBytes[idx] = childCollected.TotalDiffBytes
 		}(idx, st, childTasks[idx])
 	}
 
@@ -236,12 +238,20 @@ func (i *Implementer) runFanOutAttempt(
 		return fail(err)
 	}
 
-	// Calculate merged byte sum cleanly across changed blobs? Sum children diff bytes or inspect merged tree.
+	// Child changed paths are disjoint (the merge refuses overlaps), so the
+	// merged diff byte total is the sum of the children's: the same measure
+	// CollectBundleCandidate computes on resume, so the size caps judge a
+	// fresh fan-out and its resume identically (F24b review minor).
+	mergedDiffBytes := 0
+	for _, n := range childDiffBytes {
+		mergedDiffBytes += n
+	}
 	mergedResult := repoworkspace.CollectBundleResult{
-		Candidate:    mergedCand,
-		TipSHA:       mergedCand.CandidateSHA,
-		ChangedPaths: mergedPaths,
-		Oversized:    len(mergedPaths) > 64,
+		Candidate:      mergedCand,
+		TipSHA:         mergedCand.CandidateSHA,
+		ChangedPaths:   mergedPaths,
+		TotalDiffBytes: mergedDiffBytes,
+		Oversized:      len(mergedPaths) > 64 || mergedDiffBytes > repoworkspace.MaxContextBytes,
 	}
 	res, err := i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, childEvidence, dependencyHold{planEvidenceID: expected.PlanEvidenceID, childTaskIDs: childIDs, childEvidenceIDs: childEvidence}, fail)
 	if err != nil || res.Held || res.Record == nil || !res.Record.AllPassed || res.EvidenceID == "" {

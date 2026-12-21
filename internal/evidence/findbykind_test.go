@@ -215,3 +215,44 @@ func TestFindByKindOnAnUnconfiguredStore(t *testing.T) {
 		t.Fatal("a store with no state store was accepted")
 	}
 }
+
+// FindBySubjectPrefix scopes the newest-first walk to one subject prefix, so
+// records linked under other prefixes cannot push the caller's record out of
+// the limit window. The prefix match is exact bytes, not a LIKE pattern: an
+// underscore in the prefix matches only an underscore.
+func TestFindBySubjectPrefixScopesTheWalk(t *testing.T) {
+	ctx := context.Background()
+	clk := testutil.NewClock(time.Date(2026, 9, 15, 14, 0, 0, 0, time.UTC))
+	store := newFindStore(t, clk)
+	mine := putDoc(t, store, clk, "doc", "mine")
+	if err := store.LinkSubject(ctx, "doc", "hold:case_1:attempt-1", mine.ID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		other := putDoc(t, store, clk, "doc", "theirs")
+		if err := store.LinkSubject(ctx, "doc", "hold:caseX1:attempt-"+string(rune('a'+i)), other.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var seen []string
+	object, _, found, err := store.FindBySubjectPrefix(ctx, "doc", "hold:case_1:", 2, keyMatch("mine", &seen))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found || object.ID != mine.ID {
+		t.Fatalf("found=%v object=%s, want the record linked under the prefix (%s)", found, object.ID, mine.ID)
+	}
+	if strings.Join(seen, ",") != "mine" {
+		t.Fatalf("candidates offered to match = %v, want only the prefix's own records", seen)
+	}
+	if _, _, found, err := store.FindBySubjectPrefix(ctx, "doc", "hold:case_2:", 2, keyMatch("mine", &seen)); err != nil || found {
+		t.Fatalf("unknown prefix: found=%v err=%v, want no match", found, err)
+	}
+	if _, _, _, err := store.FindBySubjectPrefix(ctx, "doc", "  ", 2, keyMatch("mine", &seen)); err == nil {
+		t.Fatal("a blank prefix was accepted")
+	}
+	if _, _, _, err := store.FindBySubjectPrefix(ctx, "doc", "hold:", 2, nil); err == nil {
+		t.Fatal("a nil match was accepted")
+	}
+}
