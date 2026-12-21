@@ -108,6 +108,7 @@ carries these amendments. Where they conflict with the sections above, the amend
    scope refuses. Greenfield replaces only the manifest part, and only for a repository the signed manifest marks greenfield.
 2. **Sub-tasks.** Until F02 is merged, production refuses a plan that carries `sub_tasks` (fix card F49). After F02,
    sub-task paths must be a subset of the scope in item 1. Turning sub-tasks on in the planner prompt is a separate decision.
+   Status 2026-12-21: F02 is merged (#207) and the F49 refusal is removed; the planner prompt still does not ask for sub-tasks.
 3. **Limits (fix card F26).** Implement and review share one default for path and byte limits. Until the chunked review
    projection of §2.2 exists, manifest validation refuses limits above the review limits.
 4. **Greenfield (fix card F27).** Full greenfield grounding (§3.1 empty or scaffold-only repositories, §3.2.3 `Capture`

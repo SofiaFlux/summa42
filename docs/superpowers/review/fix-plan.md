@@ -12,6 +12,9 @@ This file has three parts:
 
 ## 1. Verdicts and recommendations
 
+The verdicts and recommendations below are as written on 2026-12-07 and are kept as history. Which cards are merged is in
+the status table (§4); the order for the cards that are left is at the start of §3.
+
 | Cluster | Scope | Verdict | H | Recommendation |
 |---|---|---|---|---|
 | C5 | M1A-T3 agentic implement | BLOCK | 3 | Do not run `agentic: required/preferred` on any real repository until F01, F02, F10 to F14 are merged. Mark the README row "partly wired" now (F48). |
@@ -52,7 +55,7 @@ Read this section and AGENTS.md before every card. Plan rules R1 to R12 still ap
    - `OWNER`: touches a protected path (R5), or needs the Owner's signature or decision. Prepare the PR, but do not merge it.
 
    A weaker model must skip `O` and `OWNER` cards rather than guess. Section 2.1 lists exactly when to stop and hand over.
-8. **Ordering.** Waves run in order. Cards inside a wave are independent unless `After:` says otherwise, so they can be done in parallel or in any order.
+8. **Ordering.** `After:` lines come first, then the order table at the start of §3, then the wave number. Cards with no `After:` between them are independent, unless the order table says they share a file.
 9. **Done.** The card is done when all of these hold: its test passes, verification passes, the docs are fixed, and the finding lines in the card are addressed. Then set the card's status in the table at the end of this file.
 
 ### 2.1 Stop and hand over to Opus
@@ -113,6 +116,28 @@ When Opus answers, it writes the decision under the handover. The card goes back
 ## 3. Fix cards
 
 Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change**, **Done when**.
+
+### Order of the remaining cards (2026-12-21, `main` @ `ef729c6`)
+
+A review of the whole repository on 2026-12-21 checked the cards that are left against the code. Several could not be done
+in wave order. "2026-12-21 review" in a card's Findings line means that review; it has no C*.md file, so each card states
+its evidence itself.
+
+| Order | Chain | Why |
+|---|---|---|
+| 1 | F55 → F28 → F26 (`S` part) → F58a (Part 1, also after F27) | Publish cannot know its mode while the config error is swallowed (F55). F28 fixes when the size limit may select push, and F26 then changes the limits. F58a reads F26's shared constant. |
+| 2 | F59 | One file, no dependency: a containment signal can be lost for good. |
+| 3 | F30 → F50 | F50's backfill reads the envelope's Project, which F30 corrects. F50 is an isolation hole between Projects, so it comes before the other Wave 5 cards. |
+| 4 | F35 → F32 | F32 lets steps of several Projects overlap, and the role-home probe registration is process-global until F35. |
+| 5 | F60, F61 | F61 must be merged before `sub_tasks` are turned on in the planner prompt (spec §7 item 2). |
+| 6 | F56 → F45 | Both change `scripts/parity_benchmark.py`. |
+| 7 | F29, F31, F33, F36, F37, F39, F40, F43, F46, F47 | No dependency on an unmerged card. |
+
+- Need the Owner to merge (protected path, R5): F34, F35, F38, F41, F42.
+- Need a decision note before any code (S1): F26 (`O` part), F27, F44, F50, F61, and F58a Part 2 and F58b. None is recorded yet.
+- Not in parallel, because they change the same file: F29 with F32 (`serve.go`); F35 with F36 (`cmd/summa42-box/main.go`);
+  F39 with F40 (`approval_gate.go`); F38 with F45 and F58a (`casereport/report.go`); F27, F29 and F58a (`planner.go`).
+- F30 and F50 each add a migration with the next free number, and F44 may need one: take the number when the branch is rebased.
 
 ### Wave 0: decisions (no code)
 
@@ -319,7 +344,47 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
   - `protected-paths` job: it currently runs only on `pull_request`, so removing that trigger would silently drop the Owner gate from PRs. Make it run on `workflow_dispatch` too: resolve the open PR for the dispatched branch via the API (`pulls?head=<owner>:<branch>&state=open`), then run the base commit's gate with that PR's base/head SHAs and labels (read live, so a re-run after the Owner sets the label sees it). On a push to main, or a dispatch on a branch with no open PR, there is no PR to check, so the job passes with a message. The gate script itself does not change.
 - Done when: YAML parses; the new tests pass; `verify_docs.py` passes; pushing a commit to the PR branch starts no workflow run; a manual dispatch on the PR branch runs the full pipeline and the `test` gate is green on the PR head; a dispatch on a PR touching `.github/workflows/ci.yml` without the label fails `protected-paths`, and passes after the Owner sets `owner-approved-protected`.
 
+**F55 `S`: code review and publish also fail closed on agentic config errors.**
+- After: F13 (merged in #213). Before F28.
+- Findings: independent review of PR #213 (F13), 2026-12-12; 2026-12-21 review. No C5.md line: found while reviewing F13; same class as C5.md:24.
+- Problem: F13 makes `run-gh-implement` return agentic configuration errors, but `run-gh-code-review` (`cmd/summa42-box/ghcode_review.go:84`) and `run-gh-publish` (`cmd/summa42-box/ghpublish.go:94`) still ignore the error from `projectRepoAgenticConfig` (`err == nil && agCfg != nil`) and continue without an agentic config. Then:
+  - replay checks the record against the plan scope only, which is wider than plan ∩ manifest (F02);
+  - review drops the manifest's `max_changed_paths` and `max_diff_bytes`;
+  - publish drops `publish_mode`: `usePush` requires `p.agentic != nil` (`internal/ghtriage/publication.go:238`), so a `git_push` Project silently publishes through the API.
+- Trigger: a manifest that does not verify, but since F11 also just a missing `SUMMA42_OAUTH_CRED_FILE`, because `projectAgenticImplementConfig` builds the model provider route first (`cmd/summa42-box/ghimplement.go:196`).
+- Files: `cmd/summa42-box/ghcode_review.go`, `cmd/summa42-box/ghpublish.go`, `cmd/summa42-box/ghimplement.go` (`projectRepoAgenticConfig`, `projectAgenticImplementConfig`).
+- Test first:
+  - `TestCodeReviewFailsClosedOnAgenticConfigError`: through the `run-gh-code-review` entry point, with the same corrupted-manifest setup as F13's `TestAgenticRequiredFailsClosedOnConfigError`, the command returns the agentic configuration error and reviewer replay does not run.
+  - `TestPublishFailsClosedOnAgenticConfigError`: through the `run-gh-publish` entry point, with the same setup, the command returns the agentic configuration error and publication does not run.
+  - `TestReviewAndPublishKeepManifestScopeWithoutOAuthCredential`: with a valid manifest and no `SUMMA42_OAUTH_CRED_FILE`, both commands get the manifest scope, limits and publish mode, and no error.
+- Change: split the configuration. `projectRepoAgenticConfig` returns the manifest part (scope, limits, publish mode, greenfield) without building the provider route; only implement builds the route. Return its error in both commands before `reviewer.Review` and `pub.Publish`. A legitimately absent agentic config (`nil, nil`) still continues without one, as today.
+- Do not: only return today's error. Review and publish would then refuse to run without an OAuth credential they never use.
+- Done when: the three tests pass, an agentic configuration error ends both commands before replay or publication, and `run-gh-implement` still refuses without the credential (F11's tests pass unchanged).
+
+**F56 `S`: the parity benchmark does not assume `--oauth-cred-file` is optional.**
+- After: F11 (merged in #215). Before F45, which changes the same script.
+- Findings: PR #215 (F11) independent review, 2026-12-12. No C5.md line: found while reviewing F11.
+- Problem: `scripts/parity_benchmark.py` treats `--oauth-cred-file` as optional in three places: the flag itself (`default=None`), `run_bare_task` (default `None`), and `start_bare_proxy`, which passes the flag to `agentic-proxy-serve` only when a file is given. Since F11, `agentic-proxy-serve` requires `--oauth-cred-file` and exits early with a clear error without it. A bare benchmark run without the flag therefore fails at proxy start with the generic `agentic-proxy-serve exited early; see <log>` instead of a clear config error. This is hygiene, not security: the run fails, it does not silently run without a credential.
+- Files: `scripts/parity_benchmark.py`, `scripts/test_parity_benchmark.py`.
+- Test first: `test_bare_proxy_requires_oauth_cred_file`: starting the bare proxy (or running a bare task) without a credential file fails closed with a clear config error naming the missing credential file, before any container work.
+- Change: require a credential file for the bare half — either make `--oauth-cred-file` required, or read `SUMMA42_OAUTH_CRED_FILE` the way F11's `cmd/` path does — and refuse with a clear error naming the missing credential before launching `agentic-proxy-serve`.
+- Done when: the test passes, and a bare benchmark run without a credential file fails with a clear config error instead of the generic early-exit message.
+
 ### Wave 3: proxy correctness (C4)
+
+**F59 `S`: a denied-egress signal is not lost when the client disconnects.**
+- After: none. F19 (merged in #224) fixed the same fault for settlement only.
+- Findings: 2026-12-21 review, finding 4. No C4.md line.
+- Problem: `RecordEgressDenied` (`internal/runtime/proxy_usage.go:158-176`) puts the attempt, host and reason in its `denied` map before it writes the containment signal, and it writes on the caller's context. The three callers pass the request context (`internal/teb/agentic_proxy.go:413`, `internal/teb/registry_proxy.go:338`, `internal/teb/mediated_fetch.go:279`). When the client disconnects, the write fails with `context canceled`, the caller only logs it, and every later identical denial returns nil without writing. The request is still refused; what is lost is the containment escalation.
+- Evidence: a throwaway test on `ef729c6` called the sink with a cancelled context, then twice with a live one. Cancelled: error, 0 containment events. Same host again: nil error, still 0 events. Another host: 1 event. This was shown at the sink, not through a proxy handler.
+- Files: `internal/runtime/proxy_usage.go`.
+- Test first, in `internal/runtime/proxy_usage_test.go`:
+  - `TestEgressDeniedSignalSurvivesCancelledContext`: one call with a cancelled context leaves one containment event.
+  - `TestEgressDeniedFailedWriteIsRetried`: when the write fails, the error is returned, and the next identical denial writes the event.
+  - `TestEgressDeniedWithoutDetectorIsAnError`: a sink with no detector returns an error, as `RecordFetchEvidence` does without a store.
+- Change: write on a context detached from the caller's cancellation and bounded in time, as `SettleRequest` does in the same file. Take the dedup entry back when the write fails.
+- Do not: remove the dedup or move the mark after the write. Two identical denials at the same time would then both count and escalate containment twice.
+- Done when: the tests pass and `TestProxyUsageSinkRecordEgressDeniedEscalatesAndDedups` still passes.
 
 **F18 `S`: SSE is streamed.**
 - Findings: C4.md:19.
@@ -458,19 +523,23 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
   - `cmd/summa42-box`: `errHeld = errors.New("held")` and `heldExitCode = 4` in `ghpipeline.go`. `exitStatus` maps it and prints `held: <reason>` (`implementOutcome` returns `fmt.Errorf("%w: %s", errHeld, reason)` for any `result.Held`). `pass` treats it as a skip. Update the `implementOutcome` comment.
 - Done when: the named tests pass; verification passes; the counter tests show no sandbox for a held case; the README says that a held implementation exits 4, waits for `summa42 dependency approve|reject`, and resumes from the stored bundle.
 
-**F26 `S` (shared defaults) / `O` (chunked review).**
-- Findings: C6.md:41.
-- `S` part: one constant for the path and byte limits, shared by implement and review, in `internal/repoworkspace/review.go` and `internal/ghtriage/codereview.go`. Test: `TestImplementAndReviewLimitsMatch`.
-- `O` part: the chunked review projection from spec §2.2. Until it exists, refuse limits above the review limits in manifest validation.
-
 **F28 `S`: create-only push and publish mode.**
-- Findings: C6.md:48 to C6.md:50.
-- Files: `internal/repoworkspace/push.go:76-91`, `internal/ghtriage/publication.go:237-266`, `internal/ghtriage/agentic_fanout.go:219-224`.
+- After: F55. Until the config error is returned, publish cannot tell an API Project from one whose manifest did not load.
+- Findings: C6.md:48, C6.md:49. The merged diff bytes of a fan-out candidate (C6.md:50) are already computed since F24b (#240, `mergedDiffBytes` in `agentic_fanout.go`), so that test and file are no longer part of this card.
+- Files: `internal/repoworkspace/push.go:76-91`, `internal/ghtriage/publication.go:237-266`.
 - Test first:
   - `TestPushRefusesBranchCreatedConcurrently`
   - `TestApiModeNeverFallsBackToPush`
-  - `TestMergedCandidateCountsDiffBytes`
-- Change: use `--force-with-lease=refs/heads/<head>:`. Fall back to push only when the mode allows it and the cause is the size limit. Compute the merged diff bytes.
+- Change: use `--force-with-lease=refs/heads/<head>:`. Fall back to push only when the mode allows it and the cause is the size limit.
+
+**F26 `S` (shared defaults) / `O` (chunked review).**
+- After: F28.
+- Findings: C6.md:41.
+- Problem, checked on `ef729c6`: without manifest limits, implement accepts 512 paths and 16 MiB (`agentic_implement.go:321-328`), while review refuses more than 64 paths or 512 KiB (`internal/repoworkspace/review.go`). The number 64 and the byte limit are also written out in `bundle_collect.go:255`, `agentic_fanout.go:254` and `export.go:71`.
+- Files, `S` part: `internal/repoworkspace/review.go`, `internal/repoworkspace/bundle_collect.go`, `internal/repoworkspace/export.go`, `internal/ghtriage/codereview.go`, `internal/ghtriage/agentic_implement.go` (`checkCollectedSize`), `internal/ghtriage/agentic_fanout.go`, `internal/project/manifest.go` (validation).
+- `S` part: one constant for the path and byte limits, shared by implement and review. Test: `TestImplementAndReviewLimitsMatch`. Until the `O` part exists, manifest validation refuses limits above the review limits. Test: `TestManifestRefusesLimitsAboveReview`.
+- Keep apart: the API export limit (64 files, 256 KiB, `MaxContextBytes`) decides whether a candidate is `Oversized` and needs push. It is a different, smaller limit. Name it, but do not merge it into the shared one.
+- `O` part: the chunked review projection from spec §2.2.
 
 **F27 `O` then `S+`: full greenfield grounding.**
 - Decision F00(e): implement spec §3.1 and §3.2.3 in full.
@@ -500,6 +569,43 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Change: pass the parent plan text as `planText` in the child's `sandboxBundleParams` (the same `input.Plan.Canonical()` the parent path uses). Mount only when there is plan text, as F10 does (`len(planText) > 0`); a child with no plan text keeps the current behaviour. Do not put the plan file inside the child workspace checkout.
 - Done when: the test passes, and a child sandbox receives the same mounted plan as the parent sandbox.
 
+**F60 `S+`: agentic workspaces are collected.**
+- After: none. Uses F12 (merged in #222).
+- Findings: 2026-12-21 review, finding 6. No C6.md line.
+- Problem: directories of failed agentic Attempts stay under the workspace root forever.
+  - `Implementer.prepare` calls `repoworkspace.GC` only after `tryPrepareAgentic` has returned unhandled (`internal/ghtriage/implementation.go:260-269`), so a repository served by the agentic path never reaches it.
+  - The keep function looks the directory name up as an Attempt ID, and a failed lookup means keep. The agentic names never match: `box-<attempt>` (`agentic_implement.go:762`, `agentic_deps.go:755`), `box-merged-<attempt>` (`agentic_fanout.go:229`), `cp-box-<attempt>-<seq>` (`agentic_checkpoint.go:258`) and `<attempt>-<16 hex>` (`createAttemptParent`, `agentic_implement.go:366`).
+  - The last two are removed when the Attempt returns, so they are left only by a crash of the Box. The `box-*` ones have no other cleanup.
+- Files: `internal/ghtriage/implementation.go`.
+- Test first:
+  - `TestAgenticWorkspacesOfFailedAttemptsAreCollected`: one directory of each name form, for a `FAILED`, a `CANCELLED` and an `EXPIRED` Attempt, is gone after the next `Prepare` that the agentic path handles.
+  - `TestGCKeepsLiveAndCompletedAgenticWorkspaces`: directories of an Attempt that is running or completed stay. Review and publish still read the completed one.
+  - `TestGCKeepsUnknownDirectories`: a name that is none of these forms, or whose Attempt is not found, stays.
+  - `TestUnremovableLeftoverDoesNotBlockImplementation`: a leftover that cannot be deleted is reported, and the next Attempt still runs.
+- Change: run the collection before the agentic path, map each name form back to its Attempt ID, and keep the current state rule (only failed, cancelled and expired Attempts are collected).
+- Do not: let a failed removal fail the Attempt on the agentic path. After a crash, `<attempt>-<hex>` can hold files owned by the container UID (65532) that the Box user cannot delete; today's `return ..., err` would then block every later implementation. If removing those needs the F12 cleanup container (`CleanupWorkspaceContents`), stop and hand over (S6): it is outside this card's files.
+- Non-goals: collecting completed Attempts after publication (the JSON path keeps them too), and the directories of completed fan-out children whose parent failed (F61 decides whether they are reused).
+- Done when: the four tests pass and the JSON path collects as before.
+
+**F61 `O` then `S+`: a fan-out retry resumes its children and leaves none behind.**
+- After: F25 (#235) and F54 (#232), both merged. Must be merged before `sub_tasks` are turned on in the planner prompt (spec §7 item 2) and before F58c. Dormant until then: no planner prompt asks for `sub_tasks`.
+- Findings: 2026-12-21 review, finding 7. No C6.md line.
+- Problem:
+  - `runFanOutAttempt` creates its child Tasks without an idempotency key (`internal/ghtriage/agentic_fanout.go:64-71`), so every parent Attempt creates new ones. `latestCheckpoint` matches on the Task ID (`agentic_checkpoint.go:184`), so the child checkpoints F25 turned on (spec §4.1.2) are stored and never resumed. `TestChildCheckpointsEnabled` proves only that they are stored.
+  - A child whose sandbox fails goes back to `ELIGIBLE` (`execution.FailAttempt`), and a child that was never started stays `ELIGIBLE`. When the parent fails, nothing retires them.
+- Decision needed (Opus), before any code:
+  - Child identity. Recommended: an idempotency key from the parent Task ID, the sub-task index and a hash of the sub-task. A changed plan is new work with a new parent Task, so its children are new too.
+  - What a retry does with a child that already completed (`AWAITING_VERIFICATION`): it cannot be leased again. Recommended: reuse its candidate after `VerifyCandidate` on its stored repository, because running paid work again is what checkpoints are there to avoid. The note must say what happens when that repository is gone, since the child evidence holds the candidate record, not a bundle.
+  - What a retry does with a `BLOCKED` child. With stable IDs a child is blocked on its second failure with the same signature, and the signature is the constant `child-sandbox-failed`, so the parent could not retry it a third time.
+  - When children are retired. Recommended: when the parent Task can no longer be retried, cancel its `ELIGIBLE` children with `execution.CancelEligibleTask`.
+- Files: `internal/ghtriage/agentic_fanout.go`. The note may add files; name them there.
+- Test first:
+  - `TestParentRetryReusesChildTasks`: two Attempts of one parent Task use the same child Task IDs.
+  - `TestChildResumesFromItsCheckpointOnParentRetry`: the child of the second parent Attempt starts from the commit its first Attempt checkpointed, and must add a commit (F23).
+  - `TestChangedPlanGetsNewChildTasks`
+  - `TestTerminalFanOutLeavesNoEligibleChild`
+- Done when: the decision note is in the PR and the tests pass through `Implementer.Prepare`, not only through `runFanOutAttempt`.
+
 **F58 (parent, historical): large work is recognised and reconnoitred before planning. Split into F58a, F58b and F58c on 2026-12-17.**
 - History: added in #230 as one decision card (`O`, `OWNER`) after an Owner discussion on 2026-12-17. On the same day the Owner asked for three build cards and fixed their frame: the estimator is deterministic and runs in shadow mode before it may hold anything; recon has no network, reports a diff against the manifest with every widening flagged, and reads outside `allowed_prefixes` only with a per-case Owner permission; the `sub_tasks` split waits for live fan-out and spec §7 item 2. F58 is no longer a card to work on (status `split`). The text below is kept because F58a to F58c cite it.
 - Findings: Owner discussion, 2026-12-17. No C*.md line: this is a new capability, not a review finding.
@@ -512,8 +618,8 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
   - Full checkout: `repoworkspace` clones the whole repository and checks out the full tree at the pinned commit (`internal/repoworkspace/source.go:204`). No shallow or sparse checkout.
   - Single-host fan-out: spec `2026-12-01-large-and-greenfield-work-design.md` §4.1; cross-host is a non-goal there (§5). `max_parallel_sandboxes` defaults to 2 (`internal/ghtriage/agentic_fanout.go:71-73`).
   - Git in `repoworkspace` cannot reach a remote: every call runs with `protocol.allow=never` (`internal/repoworkspace/source.go:134`), and `git()` output is capped at `MaxContextBytes` (`:111-119`).
-- Status table: it is behind `main` for several cards (for example F11 to F23 and F51 are merged but still `todo`). The
-  merge facts cited in F58a to F58c come from `git log` on 2026-12-17; this change does not edit other cards' rows.
+- Status table: it was behind `main` when this was written; the rows were brought up to date on 2026-12-21. The merge
+  facts cited in F58a to F58c come from `git log` on 2026-12-17.
 - Lesson from F21 (merged in #229 on 2026-12-17): its Opus review finding B1 was that ordinary npm and Go client traffic raised a High rogue signal at the registry proxy. No F58 card uses the network, so none can repeat it; F58b keeps a test that proves it.
 - Where the ten "decisions needed" of #230 are answered: 1 (signals, thresholds) in F58a; 2 (when recon runs) in F58a and F58b; 3 (who approves scope and split) in F58b and F58c; 4 (where the report lives) in F58a and F58b; 5 (caps) and 6 (grounding budget) in F58b; 7 (where recon runs, what it reads) in F58b; 8 (traffic, rogue signals) in F58a and F58b; 9 (fail closed) in all three; 10 (mechanism) in F58a and F58b. What is still open is named in each card under "Open, for the Owner".
 
@@ -640,15 +746,19 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Change: move the card inside the assessment transaction, or reconcile on replay.
 
 **F32 `S+`: a Project pass starts work and yields.**
-- After: F05, F06.
+- After: F05, F06 (both merged), F35. `modelrun.RegisterRoleHomes` is process-global and every command clears it on return (`cmd/summa42-box/main.go:1184-1185`, `ghpipeline.go:565-566`), so overlapping steps would clear or overwrite each other's probes.
 - Decision F00(f): the pass only starts or continues a lease and moves to the next Project. Execution runs under its own lease and the manifest wall time.
 - Findings: C8.md:23.
-- Files: `cmd/summa42-box/serve.go` (lines 348 and 425-426), `cmd/summa42-box/project_manifest.go:263-265`.
+- Files: `cmd/summa42-box/serve.go` (`runRound`, `runProjectOncePass`, `defaultProjectPassTimeout`), `cmd/summa42-box/project_manifest.go`.
 - Test first: `TestLongWorkerStepNotCancelledByPassTimeout`. A worker step longer than `--project-timeout` keeps running, and the next Project's pass still starts on time.
 - Change: launch the worker step detached from the pass context. The step is bound by its lease and wall time. Track running steps per Project so that a Project with a running step is not started twice.
+- Watch for:
+  - The agentic implementation runs in the pipeline stage of the pass, not in the worker step, and the same pass timeout bounds it (`runRound`, `defaultProjectPassTimeout`, 10 minutes). The card must cover both, or the paid step is still cancelled.
+  - `runRound` reaps orphan containers at the start of every multi-Project round. `ReapOrphanSandboxes` spares only Attempts in the watcher registry, and the helper containers (audit, ownership handoff, export, cleanup, probe) are not registered. Today passes run one after another, so none is live then. A detached step's helper would be killed after a paid run. Add the test `TestReaperSparesHelpersOfRunningStep`.
 
 **F50 `O` then `S+`: gh-pipeline per-case stages run only the pass Project's cases.**
-- After: F05.
+- After: F05 (merged in #204), F30. The backfill below reads the envelope's Project, which F30 corrects, and both cards change `observe.go`.
+- Priority: after F30, before the rest of Wave 5. F05 and F06 closed the scheduler half of C8.md:17; until this card is merged, a multi-Project `serve` can still mix cases of Projects that share a Mission.
 - Findings: PR #204 (F05) review, threads 14 and 25. No C8.md line: found while reviewing F05.
 - Problem: a pipeline scoped with `--project-id` scopes only its recover and worker stages. Triage-review, plan, plan-review, implement, code-review and publish pick cases by Mission (`workflowcase.Service.ListActive` and the other list methods), and `workflow_cases` has no `project_id`. Projects share the collective Mission, so Project A's pass can process Project B's cases, send B's issue text to A's model, and publish B's change with A's `--repository` and `--credential-file`. This is the same leak class as F05, outside the scheduler.
 - Decision needed (Opus or Owner), before any code:
@@ -664,7 +774,8 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 
 ### Wave 6: containment (C3)
 
-**F34 `S`: login scope audit uses an allowlist.**
+**F34 `S`, `OWNER`: login scope audit uses an allowlist.**
+- Note: `scripts/setup-model-user.sh` is a protected path (R5). Prepare the change; the Owner merges.
 - Findings: C3.md:23, C3.md:27.
 - Files: `scripts/setup-model-user.sh:180,195-223`, `scripts/test_setup_model_user.py`.
 - Test first:
@@ -672,9 +783,11 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
   - `test_unparseable_json_login_dropped`
 - Change: keep only `read:*` scopes and an explicit read-only list. Drop everything else. A JSON login file that fails to parse is dropped.
 
-**F35 `S`: role-home probes are registered per command.**
+**F35 `S`, `OWNER`: role-home probes are registered per command.**
+- Before: F32.
+- Note: removing `RegisterRoleHomes` changes `internal/modelrun/preflight.go`, a protected path (R5) this card did not list. Prepare the change; the Owner merges.
 - Findings: C3.md:24.
-- Files: `cmd/summa42-box/main.go:1081-1094,1136`, `cmd/summa42-box/ghpipeline.go:480-481`.
+- Files: `cmd/summa42-box/main.go` (`registerRoleHomesForCommand` and its callers), `cmd/summa42-box/ghpipeline.go:565-566`, `internal/modelrun/preflight.go`.
 - Test first: `TestWorkerLoopRestartKeepsPipelineProbe`.
 - Change: pass the homes in `Spec.Unreadable` for each launch, and remove the global `RegisterRoleHomes`.
 
@@ -694,7 +807,8 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 
 ### Wave 7: approvals (C2)
 
-**F38 `S`: approvals end with their Task.**
+**F38 `S`, `OWNER`: approvals end with their Task.**
+- Note: `internal/approvals/` is a protected path (R5). Prepare the change; the Owner merges.
 - Findings: C2.md:32.
 - Files: `internal/casereport/report.go:233-255`, `internal/approvals/service.go`, `internal/notify/notify.go:143`.
 - Test first:
@@ -725,13 +839,26 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 - Test first: `test_codeowners_equals_json_derived_set`.
 - Change: derive the patterns from `protected_pipeline_paths.json`, and fail when the JSON is missing (C1.md:80, C5.md:41).
 
-**F42 `OWNER`: the CI gate is required and fails closed.**
-- Findings: C1.md:27, C1.md:53.
-- Files: `.github/workflows/ci.yml`, plus the runbook text for M0-T5.
+**F42 `OWNER`: the CI gate is required and fails closed.** Rewritten on 2026-12-21: F53 and F57 changed the workflow this card was written for.
+- After: F53 (#217), F57 (#218), both merged.
+- Findings: C1.md:27, C1.md:53; 2026-12-21 review, findings 3 and 5.
+- Problem, checked on `ef729c6`:
+  - Nothing is required on `main`. The branch API returns `required_status_checks.enforcement_level: off` with no contexts, and there are no rulesets (read on 2026-12-21; the full protection settings return 403 to the agent, so the Owner must confirm). The `ci.yml` header and F57 rely on a required green CI, and M0-T5 asks for it.
+  - `protected-paths` passes when the dispatched branch has no open PR (`ci.yml:299-301`). A PR opened later on the same commit keeps that green check, although the gate never ran.
+  - `protected-paths` also passes when the base commit has no gate script (`ci.yml:334-341`).
+  - `verify_docs.py` runs only in `make verify`, never in CI. `test` is now a gate job without a checkout, so the step cannot be added there as this card used to say.
+- Note: `.github/workflows/ci.yml` is a protected path. Prepare the change; the Owner merges.
+- Files: `.github/workflows/ci.yml`, `scripts/test_ci_workflow.py` (new test).
+- Test first, `scripts/test_ci_workflow.py`, reading `ci.yml` as text (no YAML package in the standard library):
+  - `test_docs_job_runs_on_docs_only_changes`: the docs job exists, runs `verify_docs.py`, does not depend on `docs_only`, and is in the `needs` list of `test`.
+  - `test_dispatch_without_open_pr_fails_the_gate`
+  - `test_missing_gate_script_fails_the_gate`
 - Change:
-  - Fail when the base commit lacks the script, unless the base is the commit that introduced it.
-  - Add `verify_docs.py` over all tracked `.md` files to the `test` job.
-  - The Owner adds `protected-paths` to the required checks.
+  - Add a `docs` job: checkout, then `git ls-files -z '*.md' | xargs -0 python3 scripts/verify_docs.py`. It has no `docs_only` condition, because a docs-only change is the one it is for. Add it to the `needs` list of `test`.
+  - `protected-paths`: a `workflow_dispatch` on a branch other than `main` with no open PR fails, and says to open the PR and dispatch again. A push to `main` or a dispatch on `main` still passes with a message.
+  - `protected-paths`: fail when the base commit has no gate script. The gate is in `main` since #186, so only an older base can hit this.
+- Owner settings, after the merge (M0-T5): require `test`, `oci-acceptance` and `protected-paths` on `main`, and code-owner review. `oci-acceptance` and `protected-paths` are separate checks: `test` does not wait for them, so each must be required by name. On a docs-only run `oci-acceptance` is skipped, which GitHub counts as passed.
+- Done when: the tests pass; a dispatch before the PR is opened is red and a dispatch after it is green; a docs-only PR with a broken link is red; and the branch API lists the three required checks.
 
 **F43 `S+`: restore neutralises open operations.**
 - Findings: C1.md:35.
@@ -753,7 +880,7 @@ Card format: **Findings** (lines in C*.md), **Files**, **Test first**, **Change*
 ### Wave 9: benchmark and docs (C7)
 
 **F45 `S`: the parity runner is honest.**
-- After: F09.
+- After: F09 (merged in #209), F56 (same script).
 - Findings: C7.md:37, C7.md:49, C7.md:59, C7.md:66, C7.md:74, C7.md:81.
 - Files: `scripts/parity_benchmark.py`, its test, `internal/casereport/report.go` (`proxy_usage` totals).
 - Tests first: one test per finding. Examples:
@@ -894,7 +1021,7 @@ These cards depend on cards in Waves 4 and 9 and on data that F58a collects, so 
 
 **F58c `O`, `OWNER`, deferred: a proposed `sub_tasks` split for large work.**
 - After: F25, F54, spec §7 item 2, live fan-out; also F58b (added: the split is built from its report) and F51 (merged in #225; a plan's sub-tasks must already pass the manifest scope check).
-  - Live fan-out means all of: F25, F54 and F28 merged; the `O` part of F26 (chunked review) merged, because a fan-out candidate above the review limits dies at code review (C6.md:41); and the README "What runs today" row for fan-out says it runs, backed by an end-to-end test through `cmd/summa42-box` (R7).
+  - Live fan-out means all of: F25, F54, F28 and F61 (added 2026-12-21) merged; the `O` part of F26 (chunked review) merged, because a fan-out candidate above the review limits dies at code review (C6.md:41); and the README "What runs today" row for fan-out says it runs, backed by an end-to-end test through `cmd/summa42-box` (R7).
   - Spec §7 item 2 means the decision to turn on `sub_tasks` in the planner prompt is made and recorded in the spec. This card does not make that decision.
 - Wave: 10. Status `deferred`: do not open a branch or a PR. A model that picks it stops under S1 to S3.
 - Findings: F58 (parent).
@@ -931,6 +1058,8 @@ Tier `S`.
 
 ## 4. Status
 
+Checked against `git log` and the merged pull requests on 2026-12-21, `main` @ `ef729c6`. There is no card F17.
+
 | Card | Tier | Status |
 |---|---|---|
 | F00 | OWNER | done (2026-12-07) |
@@ -944,59 +1073,65 @@ Tier `S`.
 | F08 | S | done (#200) |
 | F09 | S | done (#209) |
 | F10 | S | done (#210) |
-| F11 | S | todo |
-| F12 | O→S+, OWNER | todo |
-| F13 | S | todo |
-| F14 | S | todo |
-| F15 | S | todo |
-| F16 | S | todo |
-| F18 | S | todo |
-| F19 | S | todo |
-| F20 | S | todo |
-| F21 | S+ | todo |
-| F22 | S | todo |
-| F23 | S | todo |
-| F24 | parent | split into F24a, F24b (2026-12-20); decision in `handover/F24.md` |
-| F24a | S+ | todo |
-| F24b | S+ | todo (after F24a) |
-| F25 | S | todo |
-| F26 | S / O | todo |
+| F11 | S | done (#215) |
+| F12 | O→S+, OWNER | done (#222) |
+| F13 | S | done (#213) |
+| F14 | S | done (#219) |
+| F15 | S | done (#220) |
+| F16 | S | done (#221) |
+| F18 | S | done (#223) |
+| F19 | S | done (#224) |
+| F20 | S | done (#226) |
+| F21 | S+ | done (#229) |
+| F22 | S | done (#227) |
+| F23 | S | done (#228) |
+| F24 | parent | split into F24a, F24b (2026-12-20), both done; decision in `handover/F24.md` |
+| F24a | S+ | done (#239) |
+| F24b | S+ | done (#240) |
+| F25 | S | done (#235) |
+| F26 | S / O | todo (after F28) |
 | F27 | O→S+ | todo |
-| F28 | S | todo |
+| F28 | S | todo (after F55) |
 | F29 | S | todo |
 | F30 | S | todo |
 | F31 | S | todo |
-| F32 | S+ | todo |
+| F32 | S+ | todo (after F35) |
 | F33 | S | todo |
-| F34 | S | todo |
-| F35 | S | todo |
+| F34 | S, OWNER | todo |
+| F35 | S, OWNER | todo |
 | F36 | S | todo |
 | F37 | S | todo |
-| F38 | S | todo |
+| F38 | S, OWNER | todo |
 | F39 | S | todo |
 | F40 | S | todo |
 | F41 | OWNER | todo |
 | F42 | OWNER | todo |
 | F43 | S+ | todo |
 | F44 | O→S+ | todo |
-| F45 | S | todo |
+| F45 | S | todo (after F56) |
 | F46 | S | todo |
 | F47 | S | todo |
 | F48 | S | done (#198) |
 | F49 | S | done (#201) |
-| F50 | O→S+ | todo |
-| F51 | S+ | todo |
-| F52 | S | todo |
-| F53 | OWNER | todo |
-| F54 | S | todo |
+| F50 | O→S+ | todo (after F30) |
+| F51 | S+ | done (#225) |
+| F52 | S | done (#236) |
+| F53 | OWNER | done (#217) |
+| F54 | S | done (#232) |
+| F55 | S | todo |
+| F56 | S | todo |
+| F57 | OWNER | done (#218) |
 | F58 | parent | split into F58a, F58b, F58c (2026-12-17); text kept as history (#230) |
 | F58a | S+ (Part 1) / O→S+, OWNER (Part 2) | todo |
 | F58b | O→S+, OWNER | todo |
 | F58c | O, OWNER | deferred |
+| F59 | S | todo |
+| F60 | S+ | todo |
+| F61 | O→S+ | todo |
 
 Status `split` marks a parent card whose work moved to its child cards. Status `deferred` marks a card that is planned
 but must not be started until the conditions in its `After:` line hold (F58c).
 
-Recommended start for cheap models: F48, F04, F08, F49, F03, F07, F18, F39 (each under an hour, no design needed).
-Opus time is best spent on the decision notes of F02, F12, F24, F27 and F44, the F58a calibration note and the F58b
+Recommended start for cheap models: F55, F59, F30, F39, F56 (no design needed).
+Opus time is best spent on the decision notes of F50, F27, F44, F61 and the `O` part of F26, the F58a calibration note and the F58b
 decision note, and on reviewing the `S+` diffs.

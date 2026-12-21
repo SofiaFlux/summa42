@@ -1,8 +1,9 @@
 # Current State
 
 Reverse-engineering audit of the codebase as inherited on 2026-12-02, before any
-new implementation work. Snapshot: `main` @ `d9a4ff8` (= `origin/main`), clean
-working tree.
+new implementation work, at `main` @ `d9a4ff8`. The statements about what is wired
+and which fix cards are open were brought up to `main` @ `ef729c6` on 2026-12-21;
+the verification section keeps both runs apart.
 
 This document records what exists, what is verified, and what new code must
 respect. Where it disagrees with `README.md`, the disagreement is listed under
@@ -18,7 +19,7 @@ monolith with two binaries:
   envelope, approvals, approve/reject, board, task, cases/case, inspect,
   emergency, policy, feedback, experience, backup.
 - `cmd/summa42-box` — the Box runtime and the flag-driven `run-*` pipeline
-  drivers plus `serve`; 63 files (21 non-test) covering GitHub,
+  drivers plus `serve`; 71 Go files (22 non-test) covering GitHub,
   repo/greenfield, ADO, triage, plan, implement, validate, review, publish,
   agentic sandbox, notifier and inbox intake.
 
@@ -34,9 +35,11 @@ Attempt lease → model call or deterministic executor → Evidence → independ
 verification → review → publication through the external-operation boundary.
 Agentic implementation is partly wired behind an OCI sandbox path with
 `--network=none`, a Unix-socket proxy, an audited image, offline bundle export
-and `git fsck`, tested only with mock `docker` runners; M1A is currently blocked
-by review C5/C6 (`docs/superpowers/review/fix-plan.md`, open cards `F01`,
-`F10`–`F16`, `F23`–`F28`).
+and `git fsck`. CI runs it end to end on a real Docker daemon with the real sandbox
+image and a scripted model provider (`F12`, `F53`); no run with a live model is
+recorded. The C5 cards of the fix plan are merged except the follow-ups `F55` and `F56`; open
+for M1A are `F26`–`F28`, `F55`, `F60` and `F61`
+(`docs/superpowers/review/fix-plan.md`).
 
 ```text
 cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
@@ -61,12 +64,14 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
   for the strong enforcement profile; native paths are explicitly
   `UNENFORCED`/`PARTIAL`.
 - Tests: standard `testing`, real SQLite through `internal/testutil`, plus
-  cross-cutting `tests/acceptance`; 1,399 `Test*` functions. CI (GitHub
-  Actions) runs gofmt, Python tests, acceptance, `go test ./...`, a bootstrap
-  smoke test, `-race`, `go vet`, build, SQLite spike, an OCI smoke acceptance job
-  (real-daemon agentic end-to-end coverage is tracked in `F12`) and the
-  protected-path gate (`F41`/`F42` track narrower `CODEOWNERS` / gate gaps). CI
-  does not run `scripts/verify_docs.py`.
+  cross-cutting `tests/acceptance`; 1,559 `Test*` functions. CI (GitHub
+  Actions) runs on a push to `main` and on manual dispatch, not on PR commits
+  (`F57`): gofmt, Python tests, acceptance, `go test ./...`, a bootstrap smoke
+  test, `-race`, `go vet`, build, SQLite spike, an OCI acceptance job with the
+  real-daemon agentic tests and the egress probe (`F12`, `F53`), and the
+  protected-path gate. Open: `F41` (narrower `CODEOWNERS`) and `F42` (no check is
+  required on `main`, the gate passes without an open PR, and CI does not run
+  `scripts/verify_docs.py`).
 
 ## Module Map
 
@@ -104,19 +109,20 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
   outside `internal` only when they are not part of the kernel.
 - **Fail closed (target rule; open fixes tracked in `fix-plan.md`).** Policy
   compile/evaluation errors, unreadable emergency state, unknown outcomes and
-  mismatched digests deny rather than default, though review C4–C8 identified
-  specific fail-open paths (`F03`, `F13`, `F14`, `F20`, `F33`). Errors are
+  mismatched digests deny rather than default. Fail-open paths still open: config
+  errors ignored at review and publish (`F55`), a lost egress signal (`F59`), a
+  swallowed Project lookup at intake (`F30`) and board sync (`F33`). Errors are
   wrapped with `%w` (~1,000 sites); panics are limited to embedded data/ID
   invariants.
-- **No fabricated state (target rule; open fixes `F01`, `F25`).** Evidence,
+- **No fabricated state.** Evidence,
   verdicts, enforcement levels and "runs" claims must come from a real call or
   test (R4/R7). SQLite records are the only truth; model prose is untrusted
-  input. Open gaps remain in `F01` and `F25`.
+  input. The two gaps the review found (`F01`, `F25`) are merged.
 - **Every effect goes through `internal/operations` (open exception `F44`).**
   Models never hold a credential and never call providers directly; the Box
   dispatches prepared operations after policy + approval. Open hardening cards
-  track shared proxy credentials (`F22`), env token scope checks (`F37`), and
-  routing notifications through `internal/operations` (`F44`).
+  track env token scope checks (`F37`) and routing notifications through
+  `internal/operations` (`F44`).
 - **Migrations are append-only.** Add the next numbered file; never edit an
   applied one. No schema outside `internal/state/sqlite/migrations`.
 - **Tests use the real kernel.** `internal/testutil` opens a real SQLite store;
@@ -139,17 +145,23 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
    not. The M1A-T5/T7/T8 merges changed execution behaviour without touching the
    README table; the publication section still claimed the 64-file API limit
    after trusted `git push` publication landed.
-2. **Projects partly wired (`F05`–`F07`, `F29`–`F33`).** M2-T2…T5 shipped
+2. **Projects partly wired (`F29`–`F33`, `F50`).** M2-T2…T5 shipped
    `summa42 project`, signed manifests, child envelopes and fair multi-Project
-   `serve`, and single-Project mode works; multi-project `serve` isolation and
-   scheduling, `PAUSED` enforcement, legacy envelopes and private
-   fallback-reviewer enforcement remain open under review C8.
+   `serve`, and single-Project mode works. The worker is scoped to its Project and
+   private Projects never use fallback reviewers (`F05`–`F07`, merged). Still open:
+   pipeline stages pick cases by Mission, not by Project (`F50`), long steps are cut
+   by the pass timeout (`F32`), and `PAUSED` enforcement, legacy envelopes, the
+   signing prompt and board sync (`F29`–`F31`, `F33`).
 3. **R3 gate checks imports, not calls.** `tests/acceptance/architecture_test.go`
    only proves a package is a `go list -deps` dependency of `cmd/...`. Company OS
    packages (`company`, `obligation`, `invariant`, `attention`) pass because
    `runtime.Open` constructs them, yet the README states they are never called
    by a running path. The guardrail therefore does not detect shelfware by
-   itself.
+   itself. Code only tests call today: `ContextCompiler` and
+   `MediatedCapabilityAuthorizer` (`internal/runmanifest/compiler.go`),
+   `executors.NewCommandExecutor`, `teb.NewConnectProxy`; code nothing calls:
+   `withPipelineValidatedUsers` (`cmd/summa42-box/main.go`) and `mcpSession`
+   (`internal/adoeffects/effects.go`).
 4. **Dependency direction is fuzzy at the composition root.** The plan says the
    Company OS profile may depend on the kernel, never the reverse, but
    `internal/runtime` (kernel) imports `company`, `obligation`, `invariant` and
@@ -163,9 +175,9 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
    runbook exist (`docs/superpowers/research/2026-12-01-m1a-t6-parity-benchmark-runbook.md`),
    but no live benchmark results file exists. Do not claim parity or
    "hours-long unattended application build" until the Owner runs it.
-8. **Concentration and branch hygiene.** `internal/ghtriage` is ~21k lines in
-   79 files and `cmd/summa42-box` has ~63 files; the plan's R8 (~400 changed
-   non-test lines per card) is the main defence. There are ~73 local+remote
+8. **Concentration and branch hygiene.** `internal/ghtriage` is ~27k lines in
+   84 files and `cmd/summa42-box` has 71 files; the plan's R8 (~400 changed
+   non-test lines per card) is the main defence. There are ~75 remote
    branches, mostly stale PR branches, and no release tags.
 9. **`summa42-box --help` starts the Box** instead of printing help (flag-driven
    main). Use explicit flags; `--help` is not a safe discovery command.
@@ -194,7 +206,23 @@ Hard constraints for any new feature (from plan section 3, binding):
 - **R12** no agent-to-agent channel: only Box evidence may cross Attempts; no
   shared writable role directory, no model-held effect credential.
 
-## Verification Evidence for This Review
+## Verification Evidence, 2026-12-21
+
+Run on `main` @ `ef729c6`:
+
+- `go build ./...`, `go vet ./...` — pass; `gofmt -l .` — empty.
+- `go test ./... -count=1` — pass for every package. `internal/ghtriage` and
+  `internal/repoworkspace` were run as an unprivileged user; as root they refuse
+  to start their validation-user tests (fix plan §2 rule 5).
+- `python3 -m unittest discover -s scripts -p 'test_*.py'` — 152 tests, pass.
+- `scripts/verify_docs.py` over all tracked Markdown — all links valid.
+- CI on the push of `ef729c6` — every job green, `go-race` and `oci-acceptance`
+  included.
+
+Not run: `govulncheck` (its database was not reachable), a live model run, and the
+parity benchmark.
+
+## Verification Evidence, 2026-12-02
 
 Run on 2026-12-02 against `d9a4ff8`:
 
