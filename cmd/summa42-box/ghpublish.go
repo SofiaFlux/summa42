@@ -91,7 +91,15 @@ func runGHPublish(ctx context.Context, args []string) error {
 		return errors.New("explicit publication repository differs from Case")
 	}
 	pub := ghtriage.NewPublisher(cases, box.Execution, box.Verification, box.Evidence, box.Operations)
-	if agCfg, err := projectRepoAgenticConfig(ctx, box, home, source); err == nil && agCfg != nil {
+	// F55: a broken agentic config fails closed before publication, as in
+	// implement (F13); publishing without the manifest would drop
+	// publish_mode and silently use the API for a git_push Project. A
+	// legitimately absent config (nil, nil) still continues without one.
+	agCfg, err := projectRepoAgenticConfig(ctx, box, home, source)
+	if err != nil {
+		return err
+	}
+	if agCfg != nil {
 		pub.WithAgentic(*agCfg)
 	}
 	got, err := pub.Publish(ctx, c.ID, source, base)
