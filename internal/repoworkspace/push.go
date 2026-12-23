@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -86,10 +87,68 @@ func PushCandidateBranch(ctx context.Context, opts PushBranchOptions) error {
 	}
 
 	refspec := opts.Candidate.CandidateSHA + ":refs/heads/" + opts.HeadBranch
-	if _, err := runPushGit(ctx, opts.Timeout, opts.WorkRepoDir, extraEnv, "push", "--no-verify", opts.RemoteURL, refspec); err != nil {
+	// Zero-expected lease makes the create-only check atomic: a branch
+	// created after the ls-remote above, even at an ancestor of the
+	// candidate that a plain push would fast-forward, refuses the push.
+	// (An empty expected value, "--force-with-lease=<ref>:", does not
+	// refuse in git 2.43; the all-zero SHA is the must-not-exist form.)
+	lease := "--force-with-lease=refs/heads/" + opts.HeadBranch + ":0000000000000000000000000000000000000000"
+	if _, err := runPushGit(ctx, opts.Timeout, opts.WorkRepoDir, extraEnv, "push", "--no-verify", lease, opts.RemoteURL, refspec); err != nil {
+		// Classify a lease refusal the same way as the ls-remote check
+		// above: a branch that appeared meanwhile at the candidate SHA is
+		// the idempotent outcome, at any other SHA it is the terminal
+		// conflict, and only an absent branch keeps the original error.
+		if lsOut, lsErr := runPushGit(ctx, opts.Timeout, opts.WorkRepoDir, extraEnv, "ls-remote", "--heads", opts.RemoteURL, "refs/heads/"+opts.HeadBranch); lsErr == nil {
+			if existingSHA := parseLSRemoteSHA(string(lsOut), "refs/heads/"+opts.HeadBranch); existingSHA != "" {
+				if existingSHA == opts.Candidate.CandidateSHA {
+					return nil
+				}
+				return fmt.Errorf("%w: remote %s is at %s, want %s", ErrBranchConflict, opts.HeadBranch, existingSHA, opts.Candidate.CandidateSHA)
+			}
+		}
 		return fmt.Errorf("git push %s failed: %w", opts.HeadBranch, err)
 	}
 	return nil
+}
+
+// CandidateDiffBytes sums the new blob sizes of the candidate's changed
+// paths, the same total collection records as TotalDiffBytes. Sizes come
+// from tree metadata only, never file contents, so a changed path that
+// context exposure would refuse (a deleted .env.example, say) still
+// counts correctly: deleted paths contribute nothing, and any other
+// lookup failure refuses rather than guessing a size.
+func CandidateDiffBytes(ctx context.Context, dir string, c Candidate) (int, error) {
+	if ctx == nil || !filepath.IsAbs(dir) || !FullCommit(c.CandidateSHA) {
+		return 0, errors.New("absolute work repo dir and full candidate SHA required")
+	}
+	total := 0
+	for _, p := range c.ChangedPaths {
+		if !candidatePath(p) {
+			return 0, fmt.Errorf("forbidden candidate path %q", p)
+		}
+		raw, err := git(ctx, dir, "ls-tree", "-z", c.CandidateSHA, "--", p)
+		if err != nil {
+			return 0, err
+		}
+		if len(raw) == 0 {
+			continue
+		}
+		header, name, ok := strings.Cut(strings.TrimSuffix(string(raw), "\x00"), "\t")
+		fields := strings.Fields(header)
+		if !ok || name != p || len(fields) != 3 || fields[1] != "blob" || (fields[0] != "100644" && fields[0] != "100755") {
+			return 0, fmt.Errorf("candidate path %q is not a regular file blob", p)
+		}
+		sizeRaw, err := git(ctx, dir, "cat-file", "-s", fields[2])
+		if err != nil {
+			return 0, err
+		}
+		size, err := strconv.Atoi(strings.TrimSpace(string(sizeRaw)))
+		if err != nil || size < 0 {
+			return 0, fmt.Errorf("candidate path %q has unreadable blob size", p)
+		}
+		total += size
+	}
+	return total, nil
 }
 
 func validPushRef(s string) bool {
