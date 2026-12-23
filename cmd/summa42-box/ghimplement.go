@@ -123,8 +123,14 @@ func runGHImplement(ctx context.Context, args []string) error {
 	return implementOutcome(result)
 }
 
+// projectRepoAgenticConfig is the manifest part of the agentic config:
+// scope, limits, publish mode and greenfield, without the provider route.
+// Code review and publish load it (F55): they need the manifest bounds but
+// never call the model, so a missing OAuth credential must not refuse them
+// or silently drop the bounds. Only implement builds the route.
 func projectRepoAgenticConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string) (*ghtriage.AgenticConfig, error) {
-	return projectAgenticImplementConfig(ctx, box, home, sourceRepo, climodel.Config{})
+	cfg, _, err := projectManifestAgenticConfig(ctx, box, home, sourceRepo)
+	return cfg, err
 }
 
 // oauthCredFileEnv names the private OAuth credential JSON file the Box
@@ -163,7 +169,50 @@ func anthropicOAuthRoute() (teb.ProxyRoute, error) {
 	}, nil
 }
 
+// projectAgenticImplementConfig adds what only implement needs on top of
+// the manifest part: the provider route with the Box-held OAuth credential
+// (F11), the usage sink with its fetch evidence recorder (F20), the model
+// profile's cost control and the sandbox watcher registry.
 func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string, mc climodel.Config) (*ghtriage.AgenticConfig, error) {
+	cfg, slug, err := projectManifestAgenticConfig(ctx, box, home, sourceRepo)
+	if err != nil || cfg == nil {
+		return cfg, err
+	}
+	// F11 (C5.md:25, C4.md:21): the model route carries the Box-held OAuth
+	// credential, or the command refuses to start. Missing or unreadable
+	// credentials are a config error in required and preferred mode alike
+	// (F13).
+	route, err := anthropicOAuthRoute()
+	if err != nil {
+		return nil, fmt.Errorf("agentic project %s: %w", slug, err)
+	}
+	sink := box.ProxyUsageSink()
+	// F20 (C4.md:22): the evidence recorder is required; a sink that cannot
+	// record fetch evidence is a config error, not a silent nil.
+	evRec, ok := sink.(teb.FetchEvidenceRecorder)
+	if !ok {
+		return nil, fmt.Errorf("agentic project %s: proxy usage sink cannot record fetch evidence", slug)
+	}
+	cfg.Model = mc.ProfileModel
+	cfg.Fetch.EvidenceRecorder = evRec
+	cfg.ProviderRoutes = []teb.ProxyRoute{route}
+	cfg.UsageSink = sink
+	cfg.WatchRegistry = sharedSandboxWatcherRegistry
+	if profName := strings.TrimSpace(mc.Profile); profName != "" {
+		prof, pErr := climodel.FindProfile(profName, mc.ProfileDir)
+		if pErr != nil {
+			return nil, pErr
+		}
+		cfg.CostControl = prof.CostControl
+		cfg.ResolveWriteArgs = prof.AgenticWriteArgs
+	}
+	return cfg, nil
+}
+
+// projectManifestAgenticConfig resolves the manifest part for the active
+// Project binding sourceRepo, with the Project slug for error messages. A
+// repository no agentic Project binds is legitimately absent: nil, "", nil.
+func projectManifestAgenticConfig(ctx context.Context, box *summa42runtime.Box, home, sourceRepo string) (*ghtriage.AgenticConfig, string, error) {
 	// F13 (C5.md:24): config errors fail closed. Returning nil, nil here
 	// would silently downgrade a Project whose manifest says
 	// agentic: required to the unsandboxed JSON stage, with no fallback
@@ -172,11 +221,11 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 	// the binding itself comes from the manifest that failed to verify.
 	projects, err := project.New(box.Store, clock.System{}).List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list projects for agentic config: %w", err)
+		return nil, "", fmt.Errorf("list projects for agentic config: %w", err)
 	}
 	eng, _, err := project.LoadActivePolicyEngine(ctx, box.Store)
 	if err != nil {
-		return nil, fmt.Errorf("load active policy engine for agentic config: %w", err)
+		return nil, "", fmt.Errorf("load active policy engine for agentic config: %w", err)
 	}
 	srcAbs, _ := filepath.Abs(sourceRepo)
 	for _, p := range projects {
@@ -185,32 +234,15 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 		}
 		_, m, _, err := project.New(box.Store, clock.System{}).VerifyActiveManifest(ctx, home, p.Slug, eng)
 		if err != nil {
-			return nil, fmt.Errorf("verify active manifest for project %s: %w", p.Slug, err)
+			return nil, "", fmt.Errorf("verify active manifest for project %s: %w", p.Slug, err)
 		}
 		for _, r := range m.Repositories {
 			if abs, _ := filepath.Abs(r.LocalPath); abs == srcAbs && m.EffectiveAgenticMode() != project.AgenticOff {
-				// F11 (C5.md:25, C4.md:21): the model route carries the
-				// Box-held OAuth credential, or the command refuses to
-				// start. Missing or unreadable credentials are a config
-				// error in required and preferred mode alike (F13).
-				route, err := anthropicOAuthRoute()
-				if err != nil {
-					return nil, fmt.Errorf("agentic project %s: %w", p.Slug, err)
-				}
 				lim := m.EffectiveSandboxLimits()
-				sink := box.ProxyUsageSink()
-				// F20 (C4.md:22): the evidence recorder is required;
-				// a sink that cannot record fetch evidence is a
-				// config error, not a silent nil.
-				evRec, ok := sink.(teb.FetchEvidenceRecorder)
-				if !ok {
-					return nil, fmt.Errorf("agentic project %s: proxy usage sink cannot record fetch evidence", p.Slug)
-				}
 				cfg := &ghtriage.AgenticConfig{
 					Mode:                 m.EffectiveAgenticMode(),
 					DockerBinary:         "docker",
 					Image:                m.SandboxImage,
-					Model:                mc.ProfileModel,
 					AllowedPaths:         append([]string(nil), r.AllowedPaths...),
 					AllowedPrefixes:      append([]string(nil), r.AllowedPrefixes...),
 					PipelinePaths:        append([]string(nil), r.PipelinePaths...),
@@ -237,9 +269,8 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 					MaxDiffBytes:         r.Sandbox.MaxDiffBytes,
 					MaxParallelSandboxes: r.Sandbox.MaxParallelSandboxes,
 					Fetch: &teb.MediatedFetchConfig{
-						DataClass:        r.EffectiveDataClass(m.DataClass),
-						Allowlist:        append([]string(nil), r.Sandbox.FetchAllowlist...),
-						EvidenceRecorder: evRec,
+						DataClass: r.EffectiveDataClass(m.DataClass),
+						Allowlist: append([]string(nil), r.Sandbox.FetchAllowlist...),
 					},
 					// F21 (C4.md:23): wire the registry proxy from
 					// the manifest. Mode/prefixes come from
@@ -266,23 +297,12 @@ func projectAgenticImplementConfig(ctx context.Context, box *summa42runtime.Box,
 							return summa42runtime.LoadBaseRegistryAllowlist(loadCtx, srcAbs, strings.TrimSpace(baseSHA))
 						},
 					},
-					ProviderRoutes: []teb.ProxyRoute{route},
-					UsageSink:      sink,
-					WatchRegistry:  sharedSandboxWatcherRegistry,
 				}
-				if profName := strings.TrimSpace(mc.Profile); profName != "" {
-					prof, pErr := climodel.FindProfile(profName, mc.ProfileDir)
-					if pErr != nil {
-						return nil, pErr
-					}
-					cfg.CostControl = prof.CostControl
-					cfg.ResolveWriteArgs = prof.AgenticWriteArgs
-				}
-				return cfg, nil
+				return cfg, p.Slug, nil
 			}
 		}
 	}
-	return nil, nil
+	return nil, "", nil
 }
 
 // validationToolchainEnv names the colon-separated, absolute directories put in
