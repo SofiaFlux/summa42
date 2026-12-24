@@ -2,6 +2,7 @@ package repoworkspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -180,5 +181,135 @@ func TestGitPushRefusesForceOverwriteAndCredentialsStayOutOfRepo(t *testing.T) {
 	stillSHA := run(bareRemote, "rev-parse", "refs/heads/"+headBranch)
 	if stillSHA != c1.CandidateSHA {
 		t.Fatalf("existing remote ref mutated from %s to %s", c1.CandidateSHA, stillSHA)
+	}
+}
+
+func TestPushRefusesBranchCreatedConcurrently(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	bareRemote := filepath.Join(tmp, "remote.git")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(ctx, realGit, "init", "--bare", "-q", bareRemote).CombinedOutput(); err != nil {
+		t.Fatalf("init bare remote: %v\n%s", err, out)
+	}
+	sourceRepo := filepath.Join(tmp, "source")
+	if err := os.MkdirAll(sourceRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, realGit, append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Base", "GIT_AUTHOR_EMAIL=base@invalid",
+			"GIT_COMMITTER_NAME=Base", "GIT_COMMITTER_EMAIL=base@invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run(sourceRepo, "init", "-q")
+	if err := os.WriteFile(filepath.Join(sourceRepo, "code.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(sourceRepo, "add", "code.go")
+	run(sourceRepo, "commit", "-qm", "base")
+	baseSHA := run(sourceRepo, "rev-parse", "HEAD")
+	candidate, err := PrepareCandidate(ctx, sourceRepo, baseSHA, []string{"code.go"}, []Edit{{Path: "code.go", Content: "package b\n"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headBranch := "summa42/issue-79-0123456789abcdef"
+
+	// A git wrapper that creates the head branch at the candidate's ancestor
+	// (baseSHA) right after the create-only ls-remote check has observed it
+	// absent: the exact race between check and push. A plain push would
+	// fast-forward that branch to the candidate; create-only must refuse.
+	wrapperDir := filepath.Join(tmp, "wrapper")
+	if err := os.MkdirAll(wrapperDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(tmp, "race-done")
+	script := fmt.Sprintf(`#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = "ls-remote" ] && [ ! -e %q ]; then
+    %q "$@"
+    status=$?
+    : > %q
+    %q -C %q push -q %q %q
+    exit $status
+  fi
+done
+exec %q "$@"
+`, marker, realGit, marker, realGit, sourceRepo, bareRemote, baseSHA+":refs/heads/"+headBranch, realGit)
+	if err := os.WriteFile(filepath.Join(wrapperDir, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", wrapperDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	err = PushCandidateBranch(ctx, PushBranchOptions{
+		WorkRepoDir: sourceRepo,
+		Candidate:   candidate,
+		RemoteURL:   bareRemote,
+		HeadBranch:  headBranch,
+		Token:       "test-token",
+	})
+	if !errors.Is(err, ErrBranchConflict) {
+		t.Fatalf("expected ErrBranchConflict for a branch created concurrently at an ancestor, got %v", err)
+	}
+	if _, statErr := os.Stat(marker); statErr != nil {
+		t.Fatalf("race wrapper never fired, test proves nothing: %v", statErr)
+	}
+	if got := run(bareRemote, "rev-parse", "refs/heads/"+headBranch); got != baseSHA {
+		t.Fatalf("concurrently created branch mutated to %s, want ancestor %s", got, baseSHA)
+	}
+}
+
+func TestCandidateDiffBytesCountsNewBlobsAndSkipsSensitiveDeletion(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "source")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Base", "GIT_AUTHOR_EMAIL=base@invalid",
+			"GIT_COMMITTER_NAME=Base", "GIT_COMMITTER_EMAIL=base@invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-q")
+	if err := os.WriteFile(filepath.Join(repo, "code.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".env.example"), []byte("TOKEN=example\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "code.go", ".env.example")
+	run("commit", "-qm", "base")
+	baseSHA := run("rev-parse", "HEAD")
+	candidate, err := PrepareCandidate(ctx, repo, baseSHA,
+		[]string{".env.example", "code.go"},
+		[]Edit{{Path: ".env.example", Delete: true}, {Path: "code.go", Content: "package b\n"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	total, err := CandidateDiffBytes(ctx, repo, candidate)
+	if err != nil {
+		t.Fatalf("CandidateDiffBytes refused a sensitive-path deletion: %v", err)
+	}
+	if want := len("package b\n"); total != want {
+		t.Fatalf("CandidateDiffBytes = %d, want %d (new blob only, deletion counts 0)", total, want)
 	}
 }

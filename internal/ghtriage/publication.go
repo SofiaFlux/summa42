@@ -234,16 +234,43 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 	var branchProvider string
 	var branchDesc operations.IntentDescriptor
 	var branchRaw any
+	mode := ""
+	greenfield := false
+	if p.agentic != nil {
+		mode = strings.TrimSpace(p.agentic.PublishMode)
+		greenfield = p.agentic.Greenfield
+	}
 	exported, expErr := repoworkspace.ExportCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate)
-	usePush := p.agentic != nil && (p.agentic.PublishMode == "git_push" || p.agentic.Greenfield)
-	if expErr == nil && !usePush {
+	oversized := len(impl.Record.ChangedPaths) > 64
+	totalDiffBytes := 0
+	if expErr == nil {
+		for _, f := range exported.Files {
+			totalDiffBytes += len(f.Content)
+		}
+		oversized = oversized || totalDiffBytes > repoworkspace.MaxContextBytes
+	} else if greenfield || mode == "git_push" || mode == "auto" {
+		// The route decision (auto) and the push intent both need the real
+		// diff size; api/unset never reach push, so they never pay for it.
+		total, sizeErr := repoworkspace.CandidateDiffBytes(ctx, impl.Record.Workspace, impl.Record.Candidate)
+		if sizeErr != nil {
+			return PublicationResult{}, errors.Join(expErr, sizeErr)
+		}
+		totalDiffBytes = total
+		oversized = oversized || totalDiffBytes > repoworkspace.MaxContextBytes
+	}
+	usePush, routeErr := publishRoute(mode, greenfield, expErr, oversized)
+	if routeErr != nil {
+		return PublicationResult{}, routeErr
+	}
+	if !usePush {
 		branch := ghpublish.BranchIntent{Repository: input.Plan.Repository, BaseBranch: baseBranch, HeadBranch: head, Export: exported}
 		branchProvider = ghpublish.BranchProviderName
 		branchDesc = branch
 		branchRaw = branch
 	} else {
-		// Candidate exceeds 64 files / 256 KiB per-file API limits or Project configured git_push/greenfield:
-		// verify git integrity and publish via Box-trusted git push instead (M1A-T5-a/b).
+		// Project configured git_push/greenfield, or auto with a candidate
+		// over the 64 files / 256 KiB per-file API limits: verify git
+		// integrity and publish via Box-trusted git push instead (M1A-T5-a/b).
 		if vErr := repoworkspace.VerifyCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate); vErr != nil {
 			if expErr != nil {
 				return PublicationResult{}, errors.Join(expErr, vErr)
@@ -258,6 +285,7 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 			RemoteURL:        p.pushRemoteURL,
 			Candidate:        impl.Record.Candidate,
 			ChangedPathCount: len(impl.Record.ChangedPaths),
+			TotalDiffBytes:   totalDiffBytes,
 		}
 		branchProvider = ghpublish.PushBranchProviderName
 		branchDesc = pushIntent
@@ -480,4 +508,24 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 		return PublicationResult{}, err
 	}
 	return PublicationResult{Reused: reused, EvidenceID: receiptObject.ID, Record: &receipt}, nil
+}
+
+// publishRoute decides between the per-file API branch export and the
+// Box-trusted git push. Push is chosen only when the Project's publish mode
+// allows it: git_push (and greenfield work) always pushes; auto falls back
+// to push only when the export failed because the candidate exceeds the API
+// size limits (oversized). api, unset and unknown modes never fall back:
+// an export error there refuses publication instead of silently widening
+// how the candidate leaves the Box.
+func publishRoute(mode string, greenfield bool, exportErr error, oversized bool) (bool, error) {
+	if greenfield || mode == "git_push" {
+		return true, nil
+	}
+	if exportErr == nil {
+		return false, nil
+	}
+	if mode == "auto" && oversized {
+		return true, nil
+	}
+	return false, fmt.Errorf("export candidate for api publication: %w", exportErr)
 }
