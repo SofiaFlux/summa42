@@ -68,7 +68,7 @@ func identityHeader(i Identity) (string, error) {
 }
 func (e Export) Validate() error {
 	c := e.Candidate
-	if !FullCommit(c.BaseSHA) || !FullCommit(c.CandidateSHA) || !FullCommit(c.TreeSHA) || !FullCommit(e.BaseTreeSHA) || len(e.Files) < 1 || len(e.Files) > 64 || len(e.Files) != len(c.ChangedPaths) || len(e.Message) > 4096 || !utf8.ValidString(e.Message) || strings.ContainsRune(e.Message, 0) {
+	if !FullCommit(c.BaseSHA) || !FullCommit(c.CandidateSHA) || !FullCommit(c.TreeSHA) || !FullCommit(e.BaseTreeSHA) || len(e.Files) < 1 || len(e.Files) > MaxExportPaths || len(e.Files) != len(c.ChangedPaths) || len(e.Message) > 4096 || !utf8.ValidString(e.Message) || strings.ContainsRune(e.Message, 0) {
 		return errors.New("invalid publication export identity/limits")
 	}
 	author, err := identityHeader(e.Author)

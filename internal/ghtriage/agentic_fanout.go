@@ -251,7 +251,7 @@ func (i *Implementer) runFanOutAttempt(
 		TipSHA:         mergedCand.CandidateSHA,
 		ChangedPaths:   mergedPaths,
 		TotalDiffBytes: mergedDiffBytes,
-		Oversized:      len(mergedPaths) > 64 || mergedDiffBytes > repoworkspace.MaxContextBytes,
+		Oversized:      len(mergedPaths) > repoworkspace.MaxExportPaths || mergedDiffBytes > repoworkspace.MaxContextBytes,
 	}
 	res, err := i.finalizeAgenticCandidate(runCtx, c, parentTask, parentAttempt, input, sourceRepo, mergedBoxRepo, sourceState, cfg.Commit, expected, mergedResult, childIDs, childEvidence, dependencyHold{planEvidenceID: expected.PlanEvidenceID, childTaskIDs: childIDs, childEvidenceIDs: childEvidence}, fail)
 	if err != nil || res.Held || res.Record == nil || !res.Record.AllPassed || res.EvidenceID == "" {

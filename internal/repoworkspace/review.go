@@ -7,7 +7,26 @@ import (
 	"unicode/utf8"
 )
 
-const MaxReviewBytes = 512 * 1024
+// Candidate size limits shared by implement and review (F26): without
+// manifest limits, both stages apply the same caps. The byte measures
+// still differ (implement counts new blob sizes, review counts
+// before+after contents), so a modify/delete-heavy candidate near the
+// cap can still die at review; unifying the measure is F26 O-part work.
+// A manifest may lower the caps, never raise them, until chunked review
+// exists.
+const (
+	MaxCandidatePaths = 64
+	MaxCandidateBytes = 512 * 1024
+)
+
+// MaxReviewBytes is the review projection byte limit: MaxCandidateBytes.
+const MaxReviewBytes = MaxCandidateBytes
+
+// MaxExportPaths is the per-file API export path limit. Together with
+// MaxContextBytes (256 KiB) it decides whether a candidate is Oversized
+// and needs the push publication route. It is a different, smaller limit
+// than the candidate limits above; do not merge them.
+const MaxExportPaths = 64
 
 type ReviewFile struct {
 	Mode    string `json:"mode"`
@@ -19,18 +38,19 @@ type FileChange struct {
 	After  *ReviewFile `json:"after"`
 }
 
-// ReviewCandidate projects complete immutable blobs up to 64 files and 512 KiB.
+// ReviewCandidate projects complete immutable blobs up to MaxCandidatePaths
+// files and MaxCandidateBytes.
 func ReviewCandidate(ctx context.Context, dir string, c Candidate) ([]FileChange, error) {
-	return ReviewCandidateBounded(ctx, dir, c, 64, MaxReviewBytes)
+	return ReviewCandidateBounded(ctx, dir, c, MaxCandidatePaths, MaxCandidateBytes)
 }
 
 // ReviewCandidateBounded projects complete immutable blobs within manifest/operator path and byte limits.
 func ReviewCandidateBounded(ctx context.Context, dir string, c Candidate, maxPaths, maxBytes int) ([]FileChange, error) {
 	if maxPaths <= 0 {
-		maxPaths = 64
+		maxPaths = MaxCandidatePaths
 	}
 	if maxBytes <= 0 {
-		maxBytes = MaxReviewBytes
+		maxBytes = MaxCandidateBytes
 	}
 	if err := VerifyCandidate(ctx, dir, c); err != nil {
 		return nil, err

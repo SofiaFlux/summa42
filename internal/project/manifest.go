@@ -20,6 +20,7 @@ import (
 
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/policy"
+	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 )
 
@@ -362,6 +363,11 @@ func (r *RepositorySpec) validate(projectClass string) error {
 	}
 	if r.Sandbox.MaxChangedPaths < 0 || r.Sandbox.MaxDiffBytes < 0 || r.Sandbox.MaxParallelSandboxes < 0 {
 		return fmt.Errorf("%w: repository %q sandbox limits must be non-negative", ErrManifestInvalid, r.ID)
+	}
+	// F26: until chunked review exists, a manifest may lower the candidate
+	// limits but never raise them above what review can project.
+	if r.Sandbox.MaxChangedPaths > repoworkspace.MaxCandidatePaths || r.Sandbox.MaxDiffBytes > repoworkspace.MaxCandidateBytes {
+		return fmt.Errorf("%w: repository %q sandbox candidate limits (%d paths, %d bytes) exceed the review limits (%d paths, %d bytes)", ErrManifestInvalid, r.ID, r.Sandbox.MaxChangedPaths, r.Sandbox.MaxDiffBytes, repoworkspace.MaxCandidatePaths, repoworkspace.MaxCandidateBytes)
 	}
 	if projectClass == DataClassPrivate && cls == DataClassPublic {
 		return fmt.Errorf("%w: repository %q cannot downgrade private project data_class to public", ErrManifestInvalid, r.ID)
