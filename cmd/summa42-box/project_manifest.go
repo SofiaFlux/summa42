@@ -257,6 +257,9 @@ func buildManifestArgs(proj project.Project, m project.Manifest, missionID domai
 	if gh.PlanReadMode {
 		pipeline = append(pipeline, "--plan-read-mode")
 	}
+	if gh.Sandbox.Greenfield {
+		pipeline = append(pipeline, "--greenfield")
+	}
 	for _, cmdArgv := range gh.Validation.Commands {
 		rawCmd, _ := json.Marshal(cmdArgv)
 		pipeline = append(pipeline, "--validation-command-json="+string(rawCmd))

@@ -21,6 +21,11 @@ const KindSourceContext = "github.issue.source.context"
 
 // GroundingConfig is either exact (AllowedPaths plus Source.Paths) or prefix mode
 // (AllowedPrefixes; a per-issue model selection picks files under them, Source.Paths pins extras).
+// With Greenfield the whole scaffold tree is the context and the plan names
+// its own allowed paths; AllowedPaths or AllowedPrefixes then only narrow
+// that naming (and stand by as the normal mode if the tree outgrows
+// greenfield grounding), and neither list means a free layout. The flag is
+// a request only: the signed manifest is the authority (F27 decision 3).
 type GroundingConfig struct {
 	Source             repoworkspace.Config
 	AllowedPaths       []string
@@ -31,6 +36,7 @@ type GroundingConfig struct {
 	// harness truncates long input (agy keeps about 119 KB) needs it.
 	ContextBytes int
 	ReadMode     bool
+	Greenfield   bool
 }
 
 func (cfg GroundingConfig) Validate() error {
@@ -41,7 +47,7 @@ func (cfg GroundingConfig) Validate() error {
 	if cfg.ReadMode && !prefixMode {
 		return errors.New("read mode is valid only in prefix mode")
 	}
-	if !filepath.IsAbs(cfg.Source.LocalPath) || !repoworkspace.FullCommit(cfg.Source.Commit) || strings.Count(cfg.Source.Repository, "/") != 1 || (!prefixMode && len(cfg.Source.Paths) < 1) || len(cfg.Source.Paths) > repoworkspace.MaxFiles {
+	if !filepath.IsAbs(cfg.Source.LocalPath) || !repoworkspace.FullCommit(cfg.Source.Commit) || strings.Count(cfg.Source.Repository, "/") != 1 || (!prefixMode && !cfg.Greenfield && len(cfg.Source.Paths) < 1) || len(cfg.Source.Paths) > repoworkspace.MaxFiles {
 		return errors.New("explicit repository, full commit and context selection required")
 	}
 	seen := map[string]bool{}
@@ -50,6 +56,10 @@ func (cfg GroundingConfig) Validate() error {
 			return errors.New("unsafe or duplicate context selection")
 		}
 		seen[p] = true
+	}
+	if cfg.Greenfield && !prefixMode && len(cfg.AllowedPaths) == 0 {
+		// Free layout: no paths and no prefixes; the plan names its own.
+		return validateCommands(cfg.ValidationCommands)
 	}
 	if !prefixMode {
 		return validateContract(cfg.AllowedPaths, cfg.ValidationCommands)
@@ -151,11 +161,10 @@ func (p *Planner) SetGrounding(cfg GroundingConfig) error {
 	p.grounding = &cfg
 	return nil
 }
-func (p *Planner) captureGrounding(ctx context.Context, repository string, issue Snapshot) (*GroundedInput, error) {
-	if p.grounding == nil {
+func (p *Planner) captureGrounding(ctx context.Context, cfg *GroundingConfig, repository string, issue Snapshot) (*GroundedInput, error) {
+	if cfg == nil {
 		return nil, nil
 	}
-	cfg := p.grounding
 	if cfg.Source.Repository != repository {
 		return nil, errors.New("configured source repository differs from issue repository")
 	}
@@ -176,6 +185,12 @@ func (p *Planner) captureGrounding(ctx context.Context, repository string, issue
 	if err != nil {
 		return nil, err
 	}
+	return p.storeGrounding(ctx, snapshot, allowed, cfg.ValidationCommands)
+}
+
+// storeGrounding stores a captured snapshot as KindSourceContext,
+// deduplicated by content hash, and returns it with its plan contract.
+func (p *Planner) storeGrounding(ctx context.Context, snapshot repoworkspace.Snapshot, allowed []string, commands [][]string) (*GroundedInput, error) {
 	raw, err := snapshot.Canonical()
 	if err != nil {
 		return nil, err
@@ -190,8 +205,125 @@ func (p *Planner) captureGrounding(ctx context.Context, repository string, issue
 			return nil, err
 		}
 	}
-	source := PlanSource{BaseSHA: snapshot.Commit, ContextEvidenceID: object.ID, ContextHash: object.ContentHash, AllowedPaths: append([]string(nil), allowed...), ValidationCommands: cloneCommands(cfg.ValidationCommands)}
+	source := PlanSource{BaseSHA: snapshot.Commit, ContextEvidenceID: object.ID, ContextHash: object.ContentHash, AllowedPaths: append([]string(nil), allowed...), ValidationCommands: cloneCommands(commands)}
 	return &GroundedInput{Context: snapshot, Contract: source}, nil
+}
+
+// captureGreenfieldGrounding captures the whole tree once (F27 decision 4):
+// the configured context files are not passed, the tree already holds them.
+// A smaller ContextBytes than the readable contents is ErrNotScaffold, like
+// the capture bounds. The contract's allowed paths are filled in once the
+// plan has named (or the Owner has fixed) them.
+func (p *Planner) captureGreenfieldGrounding(ctx context.Context, cfg *GroundingConfig) (*GroundedInput, error) {
+	source := cfg.Source
+	source.Paths = nil
+	source.Greenfield = true
+	snapshot, err := repoworkspace.Capture(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.ContextBytes > 0 {
+		total := 0
+		for _, f := range snapshot.Files {
+			total += len(f.Content)
+		}
+		if total > cfg.ContextBytes {
+			return nil, fmt.Errorf("%w: readable contents exceed the configured context byte budget", repoworkspace.ErrNotScaffold)
+		}
+	}
+	return p.storeGrounding(ctx, snapshot, nil, cfg.ValidationCommands)
+}
+
+// greenfieldExactPaths is the Owner-fixed contract when exact allowed_paths
+// are configured in the grounding or the manifest: the intersection, in
+// grounding order, so either list only narrows. Nil means the plan names
+// its own paths.
+func greenfieldExactPaths(cfg *GroundingConfig, manifest *AgenticConfig) []string {
+	var lists [][]string
+	if len(cfg.AllowedPaths) > 0 {
+		lists = append(lists, cfg.AllowedPaths)
+	}
+	if manifest != nil && len(manifest.AllowedPaths) > 0 {
+		lists = append(lists, manifest.AllowedPaths)
+	}
+	if len(lists) == 0 {
+		return nil
+	}
+	out := []string{}
+	for _, p := range lists[0] {
+		if len(lists) == 1 || slices.Contains(lists[1], p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// checkGreenfieldPaths applies F27 decision 5 to the paths a greenfield plan
+// names (or the Owner fixed): safe and unique, no .git component, no
+// protected pipeline path, no omitted entry, no collision with a tracked
+// entry, no letter-case collision, and under the configured prefixes when
+// there are any. This only narrows the plan part; OwnerScope is unchanged.
+func checkGreenfieldPaths(paths []string, snapshot repoworkspace.Snapshot, cfg *GroundingConfig, manifest *AgenticConfig) error {
+	if len(paths) < 1 || len(paths) > 64 {
+		return errors.New("greenfield plan must name 1 to 64 allowed paths")
+	}
+	var pipelinePaths []string
+	if manifest != nil {
+		pipelinePaths = manifest.PipelinePaths
+	}
+	omitted := map[string]bool{}
+	var tracked []string
+	for _, f := range snapshot.Files {
+		tracked = append(tracked, f.Path)
+	}
+	for _, o := range snapshot.Omitted {
+		omitted[o.Path] = true
+		tracked = append(tracked, o.Path)
+	}
+	prefixLists := [][]string{}
+	if len(cfg.AllowedPrefixes) > 0 {
+		prefixLists = append(prefixLists, cfg.AllowedPrefixes)
+	}
+	if manifest != nil && len(manifest.AllowedPrefixes) > 0 {
+		prefixLists = append(prefixLists, manifest.AllowedPrefixes)
+	}
+	seen := map[string]bool{}
+	seenLower := map[string]string{}
+	for _, p := range paths {
+		if !repoworkspace.SafePath(p) || seen[p] {
+			return fmt.Errorf("unsafe or duplicate allowed path %q", p)
+		}
+		seen[p] = true
+		for _, part := range strings.Split(p, "/") {
+			if strings.EqualFold(part, ".git") {
+				return fmt.Errorf("allowed path %q reaches Git metadata", p)
+			}
+		}
+		if repoworkspace.IsProtectedPipelinePath(p, pipelinePaths) {
+			return fmt.Errorf("allowed path %q is a protected pipeline path", p)
+		}
+		if omitted[p] {
+			return fmt.Errorf("allowed path %q is an omitted tree entry whose content was not supplied", p)
+		}
+		if other, dup := seenLower[strings.ToLower(p)]; dup {
+			return fmt.Errorf("allowed path %q collides in letter case with %q", p, other)
+		}
+		seenLower[strings.ToLower(p)] = p
+		for _, existing := range tracked {
+			if strings.HasPrefix(existing, p+"/") || strings.HasPrefix(p, existing+"/") {
+				return fmt.Errorf("allowed path %q collides with tracked path %q", p, existing)
+			}
+			if existing != p && strings.EqualFold(existing, p) {
+				return fmt.Errorf("allowed path %q collides in letter case with tracked path %q", p, existing)
+			}
+		}
+		for _, prefixes := range prefixLists {
+			if !slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(p, prefix) }) {
+				return fmt.Errorf("allowed path %q is outside the allowed prefixes", p)
+			}
+		}
+	}
+	return nil
 }
 
 // selectFiles asks the model for this issue's files under the owner prefixes and

@@ -365,6 +365,26 @@ func (r *PlanReviewer) reviewCase(ctx context.Context, c workflowcase.Case) (boo
 		}
 		return result.Decision.Outcome == workflow.OutcomeBlocked, nil
 	}
+	// F27 decision 7: a greenfield-grounded plan is reviewed only while the
+	// signed manifest still marks the repository greenfield. The mark being
+	// taken away (or no resolver to confirm it) holds the case before any
+	// model call or Attempt; a resolver error fails the tick for retry.
+	if source.Schema == repoworkspace.GreenfieldSchema {
+		var manifest *AgenticConfig
+		if r.manifestResolver != nil {
+			var err error
+			if manifest, err = r.manifestResolver(ctx, plan.Repository); err != nil {
+				return false, fmt.Errorf("resolve verified manifest for %s: %w", plan.Repository, err)
+			}
+		}
+		if manifest == nil || !manifest.Greenfield {
+			result, err := r.cases.Assess(ctx, workflowcase.AssessmentRequest{CaseID: c.ID, WorkID: c.CurrentWorkID, Assessment: workflow.Assessment{Verdict: workflow.Unknown, Reason: "plan-review:greenfield-manifest-removed", EvidenceIDs: []string{string(planID)}}, RemainingBudget: c.RemainingBudget, ProgressSignature: c.ProgressSignature})
+			if err != nil {
+				return false, err
+			}
+			return result.Decision.Outcome == workflow.OutcomeBlocked, nil
+		}
+	}
 	if r.baseSHA != "" && plan.Source.BaseSHA != r.baseSHA {
 		result, err := r.cases.Assess(ctx, workflowcase.AssessmentRequest{CaseID: c.ID, WorkID: c.CurrentWorkID, Assessment: workflow.Assessment{Verdict: workflow.Unknown, Reason: "plan-review:stale-base:" + plan.Source.BaseSHA, EvidenceIDs: []string{string(planID)}}, RemainingBudget: c.RemainingBudget, ProgressSignature: c.ProgressSignature})
 		if err != nil {
