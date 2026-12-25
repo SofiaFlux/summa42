@@ -64,3 +64,22 @@ func TestManifestAgenticAndSandboxLimitsValidation(t *testing.T) {
 		t.Fatalf("EffectiveSandboxLimits() = %+v, unexpected values", lim)
 	}
 }
+
+// F26 (S part): until chunked review exists, a manifest may not raise the
+// candidate limits above what review can project (64 paths / 512 KiB).
+func TestManifestRefusesLimitsAboveReview(t *testing.T) {
+	withSandbox := func(extra string) []byte {
+		return sampleManifestJSON(func(s string) string {
+			return strings.Replace(s, `"greenfield": false`, `"greenfield": false, `+extra, 1)
+		})
+	}
+	if _, err := ParseManifest(withSandbox(`"max_changed_paths": 64, "max_diff_bytes": 524288`)); err != nil {
+		t.Fatalf("limits at the review ceiling refused: %v", err)
+	}
+	if _, err := ParseManifest(withSandbox(`"max_changed_paths": 65`)); err == nil {
+		t.Fatal("max_changed_paths above the review limit accepted")
+	}
+	if _, err := ParseManifest(withSandbox(`"max_diff_bytes": 524289`)); err == nil {
+		t.Fatal("max_diff_bytes above the review limit accepted")
+	}
+}

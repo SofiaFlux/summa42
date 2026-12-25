@@ -309,25 +309,29 @@ func (i *Implementer) finalizeAgenticCandidate(
 	return ImplementationResult{EvidenceID: object.ID, ChildTaskIDs: childTaskIDs, Record: &expected}, nil
 }
 
+// checkCollectedSize applies the candidate caps shared with review (F26):
+// the manifest limits when set, otherwise MaxCandidatePaths/Bytes.
+// Separately, a
+// candidate over the API export limits (Oversized) needs a publish mode
+// that can push; raised manifest limits alone are not push consent, which
+// matches publishRoute (F28).
 func (i *Implementer) checkCollectedSize(collected repoworkspace.CollectBundleResult) error {
-	if !collected.Oversized {
-		return nil
-	}
-	pubMode := strings.TrimSpace(i.agentic.PublishMode)
-	allowLarge := pubMode == "git_push" || pubMode == "auto" || i.agentic.MaxChangedPaths > 64 || i.agentic.MaxDiffBytes > repoworkspace.MaxContextBytes
-	if !allowLarge {
-		return errors.New("candidate exceeds M1A-T3 limits (64 files / 256 KiB); enable git_push publish_mode or raise manifest limits")
-	}
 	maxPaths := i.agentic.MaxChangedPaths
 	if maxPaths <= 0 {
-		maxPaths = 512
+		maxPaths = repoworkspace.MaxCandidatePaths
 	}
 	maxBytes := i.agentic.MaxDiffBytes
 	if maxBytes <= 0 {
-		maxBytes = 16 << 20
+		maxBytes = repoworkspace.MaxCandidateBytes
 	}
 	if len(collected.ChangedPaths) > maxPaths || collected.TotalDiffBytes > maxBytes {
-		return fmt.Errorf("candidate (%d paths, %d bytes) exceeds project manifest caps (%d paths, %d bytes)", len(collected.ChangedPaths), collected.TotalDiffBytes, maxPaths, maxBytes)
+		return fmt.Errorf("candidate (%d paths, %d bytes) exceeds candidate caps (%d paths, %d bytes)", len(collected.ChangedPaths), collected.TotalDiffBytes, maxPaths, maxBytes)
+	}
+	if collected.Oversized {
+		pubMode := strings.TrimSpace(i.agentic.PublishMode)
+		if pubMode != "git_push" && pubMode != "auto" && !i.agentic.Greenfield {
+			return errors.New("candidate exceeds M1A-T3 limits (64 files / 256 KiB); enable git_push or auto publish_mode")
+		}
 	}
 	return nil
 }

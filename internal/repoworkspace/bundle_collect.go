@@ -252,7 +252,7 @@ func CollectBundleCandidate(ctx context.Context, opts CollectBundleOptions) (Col
 		ChangedPaths:   changedPaths,
 		CommitMessages: commitMessages,
 		TotalDiffBytes: totalDiffBytes,
-		Oversized:      len(changedPaths) > 64 || totalDiffBytes > MaxContextBytes,
+		Oversized:      len(changedPaths) > MaxExportPaths || totalDiffBytes > MaxContextBytes,
 	}, nil
 }
 
