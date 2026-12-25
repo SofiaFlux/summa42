@@ -456,6 +456,12 @@ func TestGreenfieldPlanPathsRefused(t *testing.T) {
 		{"outside allowed prefixes", greenfieldPlanOutput("other/x.go"), "src/new.go",
 			func(cfg *ghtriage.GroundingConfig) { cfg.AllowedPrefixes = []string{"src/"} },
 			&ghtriage.AgenticConfig{Greenfield: true, AllowedPrefixes: []string{"src/"}}},
+		{"manifest prefix without trailing slash does not widen", greenfieldPlanOutput("internal-evil/x.go"), "internal/x.go", nil,
+			&ghtriage.AgenticConfig{Greenfield: true, AllowedPrefixes: []string{"internal"}}},
+		{"case collision in tracked directory", greenfieldPlanOutput("SRC/new.go"), "code.go", nil, nil},
+		{"case collision beneath tracked file", greenfieldPlanOutput("readme.MD/x.go"), "code.go", nil, nil},
+		{"case collision in named directories", greenfieldPlanOutput("Foo/a.go", "foo/b.go"), "code.go", nil, nil},
+		{"named parent and child", greenfieldPlanOutput("a", "a/b.go"), "code.go", nil, nil},
 	}
 	for _, row := range rows {
 		t.Run(row.name, func(t *testing.T) {
@@ -515,7 +521,42 @@ func TestGreenfieldPlanPathsRefused(t *testing.T) {
 		if len(model.inputs) != 1 {
 			t.Fatalf("model calls = %d", len(model.inputs))
 		}
+		question := model.inputs[0].Question
+		if strings.Contains(question, `must also contain "allowed_paths"`) {
+			t.Fatalf("exact-paths prompt tells the model to name allowed_paths and not to: %q", question)
+		}
+		if !strings.Contains(question, "src/app.go") || !strings.Contains(question, "do not name your own") {
+			t.Fatalf("exact-paths prompt does not name the Owner contract: %q", question)
+		}
 	})
+}
+
+// The model can only stay inside the Owner's prefixes if the question (and
+// the single re-ask) names them; a manifest prefix without a trailing slash
+// is shown normalised.
+func TestGreenfieldPromptNamesAllowedPrefixes(t *testing.T) {
+	dir, commit := greenfieldRepo(t, func(dir string) {
+		writeRepoFile(t, dir, "README.md", []byte("# app\n"))
+	})
+	cfg := greenfieldGrounding(dir, commit)
+	cfg.AllowedPrefixes = []string{"zebra/"}
+	model := &sequencedPlanModel{outputs: []ghtriage.PlanOutput{
+		greenfieldPlanOutput("other/x.go"), greenfieldPlanOutput("zebra/x.go")}}
+	_, p := greenfieldPlanned(t, cfg, model,
+		&ghtriage.AgenticConfig{Greenfield: true, AllowedPrefixes: []string{"zebra"}})
+	if len(model.inputs) != 2 {
+		t.Fatalf("model calls = %d, want the single re-ask", len(model.inputs))
+	}
+	if !strings.Contains(model.inputs[0].Question, "zebra/") {
+		t.Fatalf("first question does not name the allowed prefix: %q", model.inputs[0].Question)
+	}
+	if !strings.Contains(model.inputs[1].Question, "refused") ||
+		!strings.Contains(model.inputs[1].Question, "zebra/") {
+		t.Fatalf("re-ask does not name the allowed prefix: %q", model.inputs[1].Question)
+	}
+	if fmt.Sprint(p.Source.AllowedPaths) != "[zebra/x.go]" {
+		t.Fatalf("contract = %v", p.Source.AllowedPaths)
+	}
 }
 
 func TestGreenfieldOutgrownRepository(t *testing.T) {
@@ -583,6 +624,43 @@ func TestGreenfieldOutgrownRepository(t *testing.T) {
 		}
 		if snap := storedContext(t, f, p); snap.Schema != repoworkspace.Schema {
 			t.Fatalf("fallback context schema = %s, want v1", snap.Schema)
+		}
+	})
+	t.Run("manifest prefix without trailing slash takes over normalised", func(t *testing.T) {
+		dir, commit := greenfieldRepo(t, manyFiles)
+		cfg := greenfieldGrounding(dir, commit)
+		cfg.Source.Paths = []string{"README.md"}
+		inner := &plannerModel{output: validPlannerOutput()}
+		model := &selectingModel{plannerModel: inner, selection: ghtriage.FileSelection{
+			ContextFiles: []string{"src/f00.go"}, AllowedPaths: []string{"src/f00.go", "src/new.go"}}}
+		_, p := greenfieldPlanned(t, cfg, model, &ghtriage.AgenticConfig{Greenfield: true, AllowedPrefixes: []string{"src"}})
+		if fmt.Sprint(model.selInput.AllowedPrefixes) != "[src/]" {
+			t.Fatalf("selection prefixes = %v, want normalised [src/]", model.selInput.AllowedPrefixes)
+		}
+		if fmt.Sprint(p.Source.AllowedPaths) != "[src/f00.go src/new.go]" {
+			t.Fatalf("contract = %v, want the prefix-mode selection", p.Source.AllowedPaths)
+		}
+	})
+	t.Run("malformed manifest prefix refuses the fallback", func(t *testing.T) {
+		dir, commit := greenfieldRepo(t, manyFiles)
+		cfg := greenfieldGrounding(dir, commit)
+		cfg.Source.Paths = []string{"README.md"}
+		f, _ := readyPlannerFixture(t)
+		inner := &plannerModel{output: validPlannerOutput()}
+		model := &selectingModel{plannerModel: inner, selection: ghtriage.FileSelection{
+			ContextFiles: []string{"src/f00.go"}, AllowedPaths: []string{"src/f00.go"}}}
+		planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model).
+			WithManifestResolver(greenfieldResolver(&ghtriage.AgenticConfig{Greenfield: true, AllowedPrefixes: []string{"../evil"}}))
+		if err := planner.SetGrounding(cfg); err != nil {
+			t.Fatal(err)
+		}
+		result, err := planner.Tick(f.ctx, f.missionID)
+		if err != nil || result.Planned != 0 || len(result.Failures) != 1 ||
+			!strings.Contains(result.Failures[0], "manifest allowed_prefixes") {
+			t.Fatalf("result = %+v %v", result, err)
+		}
+		if model.selCalls != 0 || inner.calls != 0 {
+			t.Fatalf("model called with a malformed manifest prefix: selection=%d plan=%d", model.selCalls, inner.calls)
 		}
 	})
 	t.Run("exact mode takes over when configured", func(t *testing.T) {

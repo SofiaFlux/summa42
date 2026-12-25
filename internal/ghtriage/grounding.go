@@ -258,11 +258,97 @@ func greenfieldExactPaths(cfg *GroundingConfig, manifest *AgenticConfig) []strin
 	return out
 }
 
+// greenfieldPrefixLists is the prefix narrowing a greenfield plan must
+// satisfy: the grounding list and the manifest list, each of which the path
+// must be under one prefix of. Manifest prefixes are not validated to end
+// in "/", so matching and display both normalise the trailing slash.
+func greenfieldPrefixLists(cfg *GroundingConfig, manifest *AgenticConfig) [][]string {
+	var lists [][]string
+	if len(cfg.AllowedPrefixes) > 0 {
+		lists = append(lists, cfg.AllowedPrefixes)
+	}
+	if manifest != nil && len(manifest.AllowedPrefixes) > 0 {
+		lists = append(lists, manifest.AllowedPrefixes)
+	}
+	return lists
+}
+
+// greenfieldPrefixGuidance names the effective prefixes for the planner
+// question and refusal text, normalised to end in "/"; empty when the
+// Owner configured none.
+func greenfieldPrefixGuidance(cfg *GroundingConfig, manifest *AgenticConfig) string {
+	var lists []string
+	seen := map[string]bool{}
+	for _, prefixes := range greenfieldPrefixLists(cfg, manifest) {
+		shown := make([]string, len(prefixes))
+		for i, prefix := range prefixes {
+			shown[i] = strings.TrimSuffix(strings.TrimSpace(prefix), "/") + "/"
+		}
+		joined := strings.Join(shown, ", ")
+		if !seen[joined] {
+			seen[joined] = true
+			lists = append(lists, joined)
+		}
+	}
+	switch len(lists) {
+	case 0:
+		return ""
+	case 1:
+		return "under one of these Owner allowed_prefixes: " + lists[0]
+	default:
+		for i := range lists {
+			lists[i] = "[" + lists[i] + "]"
+		}
+		return "under one prefix from each of these Owner allowed_prefixes lists: " + strings.Join(lists, " and ")
+	}
+}
+
+// normalizeAllowedPrefixes validates manifest prefixes copied into a normal
+// GroundingConfig (which never passes GroundingConfig.Validate) and returns
+// them ending in "/", under the same rules Validate applies.
+func normalizeAllowedPrefixes(prefixes []string) ([]string, error) {
+	if len(prefixes) < 1 || len(prefixes) > 16 {
+		return nil, errors.New("at most 16 allowed prefixes")
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		dir := strings.TrimSuffix(strings.TrimSpace(prefix), "/")
+		if !repoworkspace.SafePath(dir) || seen[dir] {
+			return nil, fmt.Errorf("allowed prefix %q is not a safe, unique directory", prefix)
+		}
+		seen[dir] = true
+		out = append(out, dir+"/")
+	}
+	return out, nil
+}
+
+// greenfieldPathCollision reports whether two paths cannot coexist: one is
+// an ancestor of the other, or a shared component differs only in letter
+// case (SRC/new.go beside src/app.go, readme.MD/x.go beneath README.md).
+// Identical paths do not collide; naming a tracked file itself is allowed.
+func greenfieldPathCollision(p, other string) bool {
+	if p == other {
+		return false
+	}
+	parts, otherParts := strings.Split(p, "/"), strings.Split(other, "/")
+	for i := 0; i < min(len(parts), len(otherParts)); i++ {
+		if parts[i] == otherParts[i] {
+			continue
+		}
+		return strings.EqualFold(parts[i], otherParts[i])
+	}
+	return true // every shared component is equal: one is an ancestor of the other
+}
+
 // checkGreenfieldPaths applies F27 decision 5 to the paths a greenfield plan
 // names (or the Owner fixed): safe and unique, no .git component, no
 // protected pipeline path, no omitted entry, no collision with a tracked
-// entry, no letter-case collision, and under the configured prefixes when
-// there are any. This only narrows the plan part; OwnerScope is unchanged.
+// entry or another named path (letter case included, directory components
+// too), and under the configured prefixes when there are any. Prefix
+// matching is prefixCovers, the OwnerScope semantics: a manifest prefix
+// "internal" covers internal/x.go but never internal-evil/x.go. This only
+// narrows the plan part; OwnerScope is unchanged.
 func checkGreenfieldPaths(paths []string, snapshot repoworkspace.Snapshot, cfg *GroundingConfig, manifest *AgenticConfig) error {
 	if len(paths) < 1 || len(paths) > 64 {
 		return errors.New("greenfield plan must name 1 to 64 allowed paths")
@@ -280,15 +366,9 @@ func checkGreenfieldPaths(paths []string, snapshot repoworkspace.Snapshot, cfg *
 		omitted[o.Path] = true
 		tracked = append(tracked, o.Path)
 	}
-	prefixLists := [][]string{}
-	if len(cfg.AllowedPrefixes) > 0 {
-		prefixLists = append(prefixLists, cfg.AllowedPrefixes)
-	}
-	if manifest != nil && len(manifest.AllowedPrefixes) > 0 {
-		prefixLists = append(prefixLists, manifest.AllowedPrefixes)
-	}
+	prefixLists := greenfieldPrefixLists(cfg, manifest)
 	seen := map[string]bool{}
-	seenLower := map[string]string{}
+	var named []string
 	for _, p := range paths {
 		if !repoworkspace.SafePath(p) || seen[p] {
 			return fmt.Errorf("unsafe or duplicate allowed path %q", p)
@@ -305,21 +385,21 @@ func checkGreenfieldPaths(paths []string, snapshot repoworkspace.Snapshot, cfg *
 		if omitted[p] {
 			return fmt.Errorf("allowed path %q is an omitted tree entry whose content was not supplied", p)
 		}
-		if other, dup := seenLower[strings.ToLower(p)]; dup {
-			return fmt.Errorf("allowed path %q collides in letter case with %q", p, other)
-		}
-		seenLower[strings.ToLower(p)] = p
-		for _, existing := range tracked {
-			if strings.HasPrefix(existing, p+"/") || strings.HasPrefix(p, existing+"/") {
-				return fmt.Errorf("allowed path %q collides with tracked path %q", p, existing)
+		for _, other := range named {
+			if greenfieldPathCollision(p, other) {
+				return fmt.Errorf("allowed path %q collides with %q", p, other)
 			}
-			if existing != p && strings.EqualFold(existing, p) {
-				return fmt.Errorf("allowed path %q collides in letter case with tracked path %q", p, existing)
+		}
+		named = append(named, p)
+		for _, existing := range tracked {
+			if greenfieldPathCollision(p, existing) {
+				return fmt.Errorf("allowed path %q collides with tracked path %q", p, existing)
 			}
 		}
 		for _, prefixes := range prefixLists {
-			if !slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(p, prefix) }) {
-				return fmt.Errorf("allowed path %q is outside the allowed prefixes", p)
+			if !slices.ContainsFunc(prefixes, func(prefix string) bool { return prefixCovers(prefix, p) }) {
+				return fmt.Errorf("allowed path %q is outside the allowed prefixes; each allowed path must be %s",
+					p, greenfieldPrefixGuidance(cfg, manifest))
 			}
 		}
 	}

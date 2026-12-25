@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,5 +146,54 @@ func TestGreenfieldCaptureOutgrownIsTyped(t *testing.T) {
 	})
 	if _, err := Capture(context.Background(), big); !errors.Is(err, ErrNotScaffold) {
 		t.Fatalf("oversized blob: err = %v, want ErrNotScaffold", err)
+	}
+}
+
+// A tree whose ls-tree listing alone overflows the 256 KiB Git output cap is
+// still just outgrown: ErrNotScaffold, so the planner fallback can engage
+// instead of planning failing on an untyped size error every tick.
+func TestGreenfieldCaptureHugeTreeIsTyped(t *testing.T) {
+	cfg := greenfieldCaptureFixture(t, func(dir string) {
+		sub := filepath.Join(dir, strings.Repeat("d", 100))
+		if err := os.MkdirAll(sub, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 1200; i++ {
+			name := fmt.Sprintf("f%04d-%s.txt", i, strings.Repeat("x", 80))
+			if err := os.WriteFile(filepath.Join(sub, name), []byte("x\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if _, err := Capture(context.Background(), cfg); !errors.Is(err, ErrNotScaffold) {
+		t.Fatalf("huge tree: err = %v, want ErrNotScaffold", err)
+	}
+}
+
+// LocalPath may be a subdirectory of the repository; the capture still pins
+// the whole tree, not the subdirectory's slice of it.
+func TestGreenfieldCaptureFromSubdirectoryPinsWholeTree(t *testing.T) {
+	cfg := greenfieldCaptureFixture(t, func(dir string) {
+		os.WriteFile(filepath.Join(dir, "README.md"), []byte("# app\n"), 0600)
+		if err := os.MkdirAll(filepath.Join(dir, "sub"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		os.WriteFile(filepath.Join(dir, "sub", "app.go"), []byte("package sub\n"), 0600)
+	})
+	root := cfg
+	cfg.LocalPath = filepath.Join(cfg.LocalPath, "sub")
+	snap, err := Capture(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	for _, f := range snap.Files {
+		files = append(files, f.Path)
+	}
+	if fmt.Sprint(files) != "[README.md sub/app.go]" {
+		t.Fatalf("files from subdirectory capture = %v, want the whole tree", files)
+	}
+	if want := gitTest(t, root.LocalPath, "rev-parse", root.Commit+"^{tree}"); snap.TreeSHA != want {
+		t.Fatalf("tree_sha = %s, want %s", snap.TreeSHA, want)
 	}
 }

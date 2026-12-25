@@ -275,6 +275,34 @@ func Capture(ctx context.Context, cfg Config) (Snapshot, error) {
 	return snapshot, nil
 }
 
+// greenfieldTreeListing streams an ls-tree -z listing with bounded memory:
+// it retains at most MaxContextBytes+1 bytes, counts entries by their NUL
+// terminators, and cancels the git process once either bound is exceeded, so
+// a huge tree is recognised as outgrown instead of dying on the generic Git
+// output cap. excess marks that the cancellation was ours.
+type greenfieldTreeListing struct {
+	buffer       bytes.Buffer
+	entries      int
+	byteOverflow bool
+	excess       bool
+	cancel       context.CancelFunc
+}
+
+func (l *greenfieldTreeListing) Write(p []byte) (int, error) {
+	n := len(p)
+	l.entries += bytes.Count(p, []byte{0})
+	if remaining := MaxContextBytes + 1 - l.buffer.Len(); n > remaining {
+		l.byteOverflow = true
+		p = p[:remaining]
+	}
+	l.buffer.Write(p)
+	if (l.entries > MaxFiles || l.byteOverflow) && !l.excess {
+		l.excess = true
+		l.cancel()
+	}
+	return n, nil
+}
+
 // captureGreenfield pins the complete tree at cfg.Commit (F27 decisions 1
 // and 2): every entry ReadFile would serve becomes a File, every other entry
 // an OmittedEntry without content, and a tree above the scaffold bounds is
@@ -299,10 +327,24 @@ func captureGreenfield(ctx context.Context, cfg Config) (Snapshot, error) {
 		Schema: GreenfieldSchema, Repository: cfg.Repository, Commit: cfg.Commit,
 		Files: []File{}, TreeSHA: strings.TrimSpace(string(treeRaw)),
 	}
-	raw, err := git(ctx, cfg.LocalPath, "ls-tree", "-r", "-l", "-z", cfg.Commit)
-	if err != nil {
+	// --full-tree: LocalPath may be a subdirectory of the repository, and
+	// the capture pins the whole tree, not that subdirectory's slice.
+	listCtx, cancel := context.WithCancel(ctx)
+	listing := &greenfieldTreeListing{cancel: cancel}
+	err = gitStream(listCtx, cfg.LocalPath, listing, "ls-tree", "--full-tree", "-r", "-l", "-z", cfg.Commit)
+	cancel()
+	if err != nil && !(listing.excess && errors.Is(err, context.Canceled)) {
 		return Snapshot{}, err
 	}
+	if listing.entries > MaxFiles {
+		return Snapshot{}, fmt.Errorf("%w: more than %d entries", ErrNotScaffold, MaxFiles)
+	}
+	if listing.byteOverflow {
+		// At most MaxFiles entries but a listing over the byte cap (very
+		// long paths): not a scaffold-size signal, keep the plain refusal.
+		return Snapshot{}, errors.New("Git output exceeds context limit")
+	}
+	raw := listing.buffer.Bytes()
 	total := 0
 	entries := 0
 	for _, entry := range bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0}) {
