@@ -374,11 +374,11 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 // attempt workspace must still hold exactly the recorded candidate (commit, tree, diff hash).
 // The owner's working tree may move on; SourceState equality is an implementation-attempt check only.
 func observeReview(ctx context.Context, sourceRepo string, input ImplementationInput, record ImplementationRecord) error {
-	paths := make([]string, len(input.Context.Files))
-	for n, f := range input.Context.Files {
-		paths[n] = f.Path
-	}
-	actual, err := repoworkspace.Capture(ctx, repoworkspace.Config{LocalPath: sourceRepo, Repository: input.Plan.Repository, Commit: record.BaseSHA, Paths: paths})
+	cfg := repoworkspace.ReplayConfig(input.Context, sourceRepo)
+	// The candidate's base is the commit replay must hold; a record citing
+	// another base than the snapshot refuses on the comparison below.
+	cfg.Commit = record.BaseSHA
+	actual, err := repoworkspace.Capture(ctx, cfg)
 	if err != nil {
 		return err
 	}

@@ -22,6 +22,13 @@ import (
 )
 
 const Schema = "repository.context.v1"
+
+// GreenfieldSchema pins the whole tree of an empty or scaffold-only
+// repository (F27): tree_sha plus every entry, readable ones as Files and
+// the rest as Omitted without content. A separate schema keeps old readers
+// from accepting a snapshot with zero files as grounded.
+const GreenfieldSchema = "repository.context.greenfield.v1"
+
 const MaxContextBytes = 256 * 1024
 
 // MaxLockfileBytes bounds lockfile reads (go.sum / package-lock.json
@@ -33,22 +40,45 @@ const MaxLockfileBytes = 32 << 20
 // opposed to a read failure.
 var ErrNotTrackedFile = errors.New("not a regular tracked file")
 
+// ErrNotScaffold marks a tree above the greenfield bounds (F27 decision 2):
+// more than MaxFiles entries, readable contents over MaxContextBytes, or a
+// single blob over MaxContextBytes. The planner may fall back to a normal
+// selection; every other capture failure refuses.
+var ErrNotScaffold = errors.New("repository tree is not scaffold-only")
+
 const MaxFiles = 32
 
 type Config struct {
 	LocalPath, Repository, Commit string
 	Paths                         []string
+	// Greenfield captures the whole tree at Commit instead of Paths; the
+	// two selections are mutually exclusive.
+	Greenfield bool
 }
 type File struct {
 	Path    string `json:"path"`
 	SHA256  string `json:"sha256"`
 	Content string `json:"content"`
 }
+
+// OmittedEntry is a tree entry whose content a greenfield snapshot does not
+// carry, with exactly one reason: not_regular (symlink, submodule),
+// sensitive (isSensitivePath) or not_text (invalid UTF-8 or NUL).
+type OmittedEntry struct {
+	Path      string `json:"path"`
+	Mode      string `json:"mode"`
+	ObjectSHA string `json:"object_sha"`
+	Reason    string `json:"reason"`
+}
 type Snapshot struct {
 	Schema     string `json:"schema"`
 	Repository string `json:"repository"`
 	Commit     string `json:"commit"`
 	Files      []File `json:"files"`
+	// TreeSHA and Omitted are greenfield-only and omitempty, so a v1
+	// snapshot's canonical bytes and hash do not change.
+	TreeSHA string         `json:"tree_sha,omitempty"`
+	Omitted []OmittedEntry `json:"omitted,omitempty"`
 }
 
 func SafePath(p string) bool {
@@ -62,11 +92,26 @@ func FullCommit(s string) bool {
 	return err == nil
 }
 func (s Snapshot) Validate() error {
-	if s.Schema != Schema || strings.Count(s.Repository, "/") != 1 || strings.TrimSpace(s.Repository) != s.Repository || strings.HasPrefix(s.Repository, "/") || strings.HasSuffix(s.Repository, "/") || !FullCommit(s.Commit) || len(s.Files) < 1 || len(s.Files) > MaxFiles {
+	if strings.Count(s.Repository, "/") != 1 || strings.TrimSpace(s.Repository) != s.Repository || strings.HasPrefix(s.Repository, "/") || strings.HasSuffix(s.Repository, "/") || !FullCommit(s.Commit) || len(s.Files) > MaxFiles {
+		return errors.New("invalid repository context identity or size")
+	}
+	switch s.Schema {
+	case Schema:
+		// v1 requires at least one file and no greenfield fields, so its
+		// bytes and hashes are exactly what they were before F27.
+		if len(s.Files) < 1 || s.TreeSHA != "" || len(s.Omitted) > 0 {
+			return errors.New("invalid repository context identity or size")
+		}
+	case GreenfieldSchema:
+		if !FullCommit(s.TreeSHA) || len(s.Files)+len(s.Omitted) > MaxFiles {
+			return errors.New("invalid greenfield context identity or size")
+		}
+	default:
 		return errors.New("invalid repository context identity or size")
 	}
 	total := 0
 	previous := ""
+	seen := map[string]bool{}
 	for _, f := range s.Files {
 		hash := sha256.Sum256([]byte(f.Content))
 		if !SafePath(f.Path) || f.Path <= previous || !utf8.ValidString(f.Content) || strings.ContainsRune(f.Content, 0) || f.SHA256 != hex.EncodeToString(hash[:]) {
@@ -74,9 +119,20 @@ func (s Snapshot) Validate() error {
 		}
 		total += len(f.Content)
 		previous = f.Path
+		seen[f.Path] = true
 	}
 	if total > MaxContextBytes {
 		return errors.New("repository context exceeds byte limit")
+	}
+	previous = ""
+	for _, o := range s.Omitted {
+		if !SafePath(o.Path) || o.Path <= previous || seen[o.Path] || !FullCommit(o.ObjectSHA) ||
+			(o.Mode != "100644" && o.Mode != "100755" && o.Mode != "120000" && o.Mode != "160000") ||
+			(o.Reason != "not_regular" && o.Reason != "sensitive" && o.Reason != "not_text") {
+			return errors.New("invalid omitted entry, order or reason")
+		}
+		previous = o.Path
+		seen[o.Path] = true
 	}
 	return nil
 }
@@ -152,7 +208,26 @@ func gitStreamTimeout(ctx context.Context, dir string, out io.Writer, timeout ti
 	return nil
 }
 
+// ReplayConfig builds the capture Config that recomputes a stored snapshot
+// (F27 decision 6): a greenfield snapshot re-captures the whole tree, so a
+// changed tree_sha, inventory or omission reason refuses on comparison; a
+// v1 snapshot re-captures its file list, as before.
+func ReplayConfig(snapshot Snapshot, localPath string) Config {
+	cfg := Config{LocalPath: localPath, Repository: snapshot.Repository, Commit: snapshot.Commit}
+	if snapshot.Schema == GreenfieldSchema {
+		cfg.Greenfield = true
+		return cfg
+	}
+	for _, f := range snapshot.Files {
+		cfg.Paths = append(cfg.Paths, f.Path)
+	}
+	return cfg
+}
+
 func Capture(ctx context.Context, cfg Config) (Snapshot, error) {
+	if cfg.Greenfield {
+		return captureGreenfield(ctx, cfg)
+	}
 	snapshot := Snapshot{Schema: Schema, Repository: cfg.Repository, Commit: cfg.Commit}
 	if !FullCommit(cfg.Commit) || len(cfg.Paths) < 1 || len(cfg.Paths) > MaxFiles || !filepath.IsAbs(cfg.LocalPath) {
 		return Snapshot{}, errors.New("explicit absolute local repository, full commit and bounded file selection required")
@@ -194,6 +269,136 @@ func Capture(ctx context.Context, cfg Config) (Snapshot, error) {
 		hash := sha256.Sum256(raw)
 		snapshot.Files = append(snapshot.Files, File{Path: p, SHA256: hex.EncodeToString(hash[:]), Content: string(raw)})
 	}
+	if err := snapshot.Validate(); err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, nil
+}
+
+// greenfieldTreeListing streams an ls-tree -z listing with bounded memory:
+// it retains at most MaxContextBytes+1 bytes, counts entries by their NUL
+// terminators, and cancels the git process once either bound is exceeded, so
+// a huge tree is recognised as outgrown instead of dying on the generic Git
+// output cap. excess marks that the cancellation was ours.
+type greenfieldTreeListing struct {
+	buffer       bytes.Buffer
+	entries      int
+	byteOverflow bool
+	excess       bool
+	cancel       context.CancelFunc
+}
+
+func (l *greenfieldTreeListing) Write(p []byte) (int, error) {
+	n := len(p)
+	l.entries += bytes.Count(p, []byte{0})
+	if remaining := MaxContextBytes + 1 - l.buffer.Len(); n > remaining {
+		l.byteOverflow = true
+		p = p[:remaining]
+	}
+	l.buffer.Write(p)
+	if (l.entries > MaxFiles || l.byteOverflow) && !l.excess {
+		l.excess = true
+		l.cancel()
+	}
+	return n, nil
+}
+
+// captureGreenfield pins the complete tree at cfg.Commit (F27 decisions 1
+// and 2): every entry ReadFile would serve becomes a File, every other entry
+// an OmittedEntry without content, and a tree above the scaffold bounds is
+// ErrNotScaffold. An unsafe path or an unreadable object is an error, never
+// an omission.
+func captureGreenfield(ctx context.Context, cfg Config) (Snapshot, error) {
+	if !FullCommit(cfg.Commit) || len(cfg.Paths) > 0 || !filepath.IsAbs(cfg.LocalPath) {
+		return Snapshot{}, errors.New("explicit absolute local repository, full commit and no path selection required for greenfield capture")
+	}
+	objectType, err := git(ctx, cfg.LocalPath, "cat-file", "-t", cfg.Commit)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if strings.TrimSpace(string(objectType)) != "commit" {
+		return Snapshot{}, errors.New("source SHA must identify a commit")
+	}
+	treeRaw, err := git(ctx, cfg.LocalPath, "rev-parse", cfg.Commit+"^{tree}")
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snapshot := Snapshot{
+		Schema: GreenfieldSchema, Repository: cfg.Repository, Commit: cfg.Commit,
+		Files: []File{}, TreeSHA: strings.TrimSpace(string(treeRaw)),
+	}
+	// --full-tree: LocalPath may be a subdirectory of the repository, and
+	// the capture pins the whole tree, not that subdirectory's slice.
+	listCtx, cancel := context.WithCancel(ctx)
+	listing := &greenfieldTreeListing{cancel: cancel}
+	err = gitStream(listCtx, cfg.LocalPath, listing, "ls-tree", "--full-tree", "-r", "-l", "-z", cfg.Commit)
+	cancel()
+	if err != nil && !(listing.excess && errors.Is(err, context.Canceled)) {
+		return Snapshot{}, err
+	}
+	if listing.entries > MaxFiles {
+		return Snapshot{}, fmt.Errorf("%w: more than %d entries", ErrNotScaffold, MaxFiles)
+	}
+	if listing.byteOverflow {
+		// At most MaxFiles entries but a listing over the byte cap (very
+		// long paths): not a scaffold-size signal, keep the plain refusal.
+		return Snapshot{}, errors.New("Git output exceeds context limit")
+	}
+	raw := listing.buffer.Bytes()
+	total := 0
+	entries := 0
+	for _, entry := range bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		entries++
+		if entries > MaxFiles {
+			return Snapshot{}, fmt.Errorf("%w: more than %d entries", ErrNotScaffold, MaxFiles)
+		}
+		meta, name, ok := strings.Cut(string(entry), "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 4 {
+			return Snapshot{}, errors.New("unexpected git ls-tree output")
+		}
+		mode, objectType, objectSHA, sizeField := fields[0], fields[1], fields[2], fields[3]
+		if !SafePath(name) {
+			return Snapshot{}, fmt.Errorf("tree entry %q has an unsafe path", name)
+		}
+		omit := func(reason string) {
+			snapshot.Omitted = append(snapshot.Omitted, OmittedEntry{Path: name, Mode: mode, ObjectSHA: objectSHA, Reason: reason})
+		}
+		if (mode != "100644" && mode != "100755") || objectType != "blob" {
+			omit("not_regular")
+			continue
+		}
+		size, err := strconv.Atoi(sizeField)
+		if err != nil {
+			return Snapshot{}, errors.New("unexpected git ls-tree output")
+		}
+		if size > MaxContextBytes {
+			return Snapshot{}, fmt.Errorf("%w: %q alone exceeds the context byte limit", ErrNotScaffold, name)
+		}
+		if isSensitivePath(name) {
+			omit("sensitive")
+			continue
+		}
+		content, err := git(ctx, cfg.LocalPath, "cat-file", "blob", objectSHA)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if !utf8.Valid(content) || bytes.IndexByte(content, 0) >= 0 {
+			omit("not_text")
+			continue
+		}
+		total += len(content)
+		if total > MaxContextBytes {
+			return Snapshot{}, fmt.Errorf("%w: readable contents exceed the context byte limit", ErrNotScaffold)
+		}
+		hash := sha256.Sum256(content)
+		snapshot.Files = append(snapshot.Files, File{Path: name, SHA256: hex.EncodeToString(hash[:]), Content: string(content)})
+	}
+	sort.Slice(snapshot.Files, func(i, j int) bool { return snapshot.Files[i].Path < snapshot.Files[j].Path })
+	sort.Slice(snapshot.Omitted, func(i, j int) bool { return snapshot.Omitted[i].Path < snapshot.Omitted[j].Path })
 	if err := snapshot.Validate(); err != nil {
 		return Snapshot{}, err
 	}

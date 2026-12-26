@@ -37,8 +37,11 @@ Agentic implementation is partly wired behind an OCI sandbox path with
 `--network=none`, a Unix-socket proxy, an audited image, offline bundle export
 and `git fsck`. CI runs it end to end on a real Docker daemon with the real sandbox
 image and a scripted model provider (`F12`, `F53`); no run with a live model is
-recorded. The C5 cards of the fix plan are merged except the follow-ups `F55` and `F56`; open
-for M1A are `F26`–`F28`, `F55`, `F60` and `F61`
+recorded. Greenfield grounding (`F27`) pins the whole tree of an empty or
+scaffold-only repository under a separate snapshot schema, with the signed
+manifest's `sandbox.greenfield` mark as the authority and the pinned tree
+re-checked at implement, code review and publication. The C5 cards of the fix plan are merged except the follow-ups `F55` and `F56`; open
+for M1A are `F26`, `F28`, `F55`, `F60` and `F61`
 (`docs/superpowers/review/fix-plan.md`).
 
 ```text

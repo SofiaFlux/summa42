@@ -209,11 +209,7 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 	if err != nil {
 		return ImplementationResult{}, err
 	}
-	paths := make([]string, len(input.Context.Files))
-	for n, f := range input.Context.Files {
-		paths[n] = f.Path
-	}
-	cfg := repoworkspace.Config{LocalPath: sourceRepo, Repository: input.Plan.Repository, Commit: input.Plan.Source.BaseSHA, Paths: paths}
+	cfg := repoworkspace.ReplayConfig(input.Context, sourceRepo)
 	source, err := repoworkspace.Capture(ctx, cfg)
 	if err != nil {
 		return ImplementationResult{}, err

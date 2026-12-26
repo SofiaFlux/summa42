@@ -27,6 +27,20 @@ const (
 	// Owner list of allowed paths: the plan itself names its write boundary.
 	ReadModeAllowedPathsNote = "\n\nThe final plan object must also contain \"allowed_paths\": the files under allowed_prefixes " +
 		"that the plan changes or creates (1 to 64). List only files the plan changes: a reviewer rejects a boundary with files the plan does not need."
+	// GreenfieldPlanNote extends PlanQuestion for greenfield grounding: the
+	// whole scaffold tree is already in the prompt, so there are no file
+	// reads, and the plan names its own write boundary (F27 decision 4).
+	GreenfieldPlanNote = "\n\nThis repository is greenfield: the pinned source context holds its whole tree. " +
+		"Entries listed under \"omitted\" exist but their content was not supplied; do not plan to change them. " +
+		"Do not request file reads. The final plan object must also contain \"allowed_paths\": the files " +
+		"the plan changes or creates (1 to 64). List only files the plan changes: a reviewer rejects a boundary with files the plan does not need."
+	// GreenfieldExactPathsNote is GreenfieldPlanNote when the Owner fixed
+	// allowed_paths: the plan must not name its own, so the note must not
+	// ask for them either.
+	GreenfieldExactPathsNote = "\n\nThis repository is greenfield: the pinned source context holds its whole tree. " +
+		"Entries listed under \"omitted\" exist but their content was not supplied; do not plan to change them. " +
+		"Do not request file reads. The Owner fixed allowed_paths (listed below); do not name your own, " +
+		"and omit \"allowed_paths\" from the final plan object."
 	PlanningAssessmentReason = "planning-started"
 	PlanReviewWorkKind       = "github.issue.plan.review"
 	KindPlanTurnLog          = "github.issue.plan.turnlog"
