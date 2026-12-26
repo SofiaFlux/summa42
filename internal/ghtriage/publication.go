@@ -218,6 +218,9 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 	if err != nil {
 		return PublicationResult{}, err
 	}
+	if _, err := repoworkspace.PlanReview(ctx, impl.Record.Workspace, impl.Record.Candidate, repoworkspace.MaxCandidatePaths, repoworkspace.MaxCandidateBytes); err != nil {
+		return PublicationResult{}, err
+	}
 	review, err := validateCodeReview(reviewObject, reviewRaw, reviewTask, CodeReviewRecord{Schema: CodeReviewVersion, CaseID: c.ID, WorkID: c.CurrentWorkID, ImplementationEvidenceID: impl.EvidenceID, ImplementationHash: object.ContentHash, ImplementationTaskID: implTask.ID, ImplementationAttemptID: implTask.CurrentAttemptID, ImplementationFence: implTask.CurrentFence, Candidate: impl.Record.Candidate})
 	if err != nil {
 		return PublicationResult{}, err
@@ -241,7 +244,7 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 		greenfield = p.agentic.Greenfield
 	}
 	exported, expErr := repoworkspace.ExportCandidate(ctx, impl.Record.Workspace, impl.Record.Candidate)
-	oversized := len(impl.Record.ChangedPaths) > 64
+	oversized := len(impl.Record.ChangedPaths) > repoworkspace.MaxExportPaths
 	totalDiffBytes := 0
 	if expErr == nil {
 		for _, f := range exported.Files {

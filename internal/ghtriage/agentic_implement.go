@@ -257,7 +257,7 @@ func (i *Implementer) finalizeAgenticCandidate(
 	hold dependencyHold,
 	fail func(error) (ImplementationResult, error),
 ) (ImplementationResult, error) {
-	if err := i.checkCollectedSize(collected); err != nil {
+	if err := i.checkCollectedSize(runCtx, boxRepo, collected); err != nil {
 		return fail(err)
 	}
 	if depRes, held, depErr := i.enforceDependencyGate(runCtx, c, task, attempt, input.Plan.Repository, boxRepo, baseSHA, collected, hold); depErr != nil {
@@ -309,23 +309,41 @@ func (i *Implementer) finalizeAgenticCandidate(
 	return ImplementationResult{EvidenceID: object.ID, ChildTaskIDs: childTaskIDs, Record: &expected}, nil
 }
 
-// checkCollectedSize applies the candidate caps shared with review (F26):
-// the manifest limits when set, otherwise MaxCandidatePaths/Bytes.
-// Separately, a
-// candidate over the API export limits (Oversized) needs a publish mode
-// that can push; raised manifest limits alone are not push consent, which
-// matches publishRoute (F28).
-func (i *Implementer) checkCollectedSize(collected repoworkspace.CollectBundleResult) error {
-	maxPaths := i.agentic.MaxChangedPaths
-	if maxPaths <= 0 {
-		maxPaths = repoworkspace.MaxCandidatePaths
+// candidateLimits returns the manifest candidate caps, defaulting to
+// the shared code ceilings.
+func (i *Implementer) candidateLimits() (int, int) {
+	maxPaths := repoworkspace.MaxCandidatePaths
+	maxBytes := repoworkspace.MaxCandidateBytes
+	if i.agentic != nil {
+		if i.agentic.MaxChangedPaths > 0 {
+			maxPaths = i.agentic.MaxChangedPaths
+		}
+		if i.agentic.MaxDiffBytes > 0 {
+			maxBytes = i.agentic.MaxDiffBytes
+		}
 	}
-	maxBytes := i.agentic.MaxDiffBytes
-	if maxBytes <= 0 {
-		maxBytes = repoworkspace.MaxCandidateBytes
-	}
-	if len(collected.ChangedPaths) > maxPaths || collected.TotalDiffBytes > maxBytes {
-		return fmt.Errorf("candidate (%d paths, %d bytes) exceeds candidate caps (%d paths, %d bytes)", len(collected.ChangedPaths), collected.TotalDiffBytes, maxPaths, maxBytes)
+	return maxPaths, maxBytes
+}
+
+// checkReviewMeasure refuses a candidate review could not project,
+// using the one review-byte measure (before plus after contents).
+// max_diff_bytes means review bytes; for an existing manifest this
+// only narrows. The export measure stays apart (F26 part O, O1).
+func (i *Implementer) checkReviewMeasure(ctx context.Context, dir string, candidate repoworkspace.Candidate) error {
+	maxPaths, maxBytes := i.candidateLimits()
+	_, err := repoworkspace.PlanReview(ctx, dir, candidate, maxPaths, maxBytes)
+	return err
+}
+
+// checkCollectedSize applies the candidate caps shared with review
+// (F26): the manifest limits when set, otherwise
+// MaxCandidatePaths/Bytes, measured in review bytes. Separately, a
+// candidate over the API export limits (Oversized) needs a publish
+// mode that can push; raised manifest limits alone are not push
+// consent, which matches publishRoute (F28).
+func (i *Implementer) checkCollectedSize(ctx context.Context, dir string, collected repoworkspace.CollectBundleResult) error {
+	if err := i.checkReviewMeasure(ctx, dir, collected.Candidate); err != nil {
+		return err
 	}
 	if collected.Oversized {
 		pubMode := strings.TrimSpace(i.agentic.PublishMode)

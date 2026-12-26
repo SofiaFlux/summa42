@@ -100,13 +100,6 @@ func (r *CodeReviewer) WithAgentic(cfg AgenticConfig) *CodeReviewer {
 	return r
 }
 
-// WithReviewLimits raises review path/byte ceilings from Project manifest bounds (M1A-T5).
-func (r *CodeReviewer) WithReviewLimits(maxPaths, maxBytes int) *CodeReviewer {
-	r.maxPaths = maxPaths
-	r.maxBytes = maxBytes
-	return r
-}
-
 // WithContainment attaches a containment signal sink for output-hygiene tripwires.
 func (r *CodeReviewer) WithContainment(c ContainmentSignal) *CodeReviewer {
 	r.containment = c
@@ -195,10 +188,11 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 	if err := observe(); err != nil {
 		return CodeReviewResult{}, err
 	}
-	changes, err := repoworkspace.ReviewCandidateBounded(ctx, impl.Record.Workspace, impl.Record.Candidate, r.maxPaths, r.maxBytes)
+	plan, err := repoworkspace.PlanReview(ctx, impl.Record.Workspace, impl.Record.Candidate, r.maxPaths, r.maxBytes)
 	if err != nil {
 		return CodeReviewResult{}, err
 	}
+	changes := plan.Changes
 	guard := r.guard(c, implTask, triageTask, planReviewTask)
 	payload, _ := codeReviewPayload(expected)
 	task, err := r.exec.CreateTaskWithGuard(ctx, execution.TaskRequest{Purpose: implTask.Purpose, TaskClass: KindCodeReview, Objective: "Independently review candidate " + impl.Record.CandidateSHA, PayloadJSON: payload, IdempotencyKey: "code-review:" + string(c.CurrentWorkID), AcceptanceCriteria: []string{"Exact implementation evidence and independently claimed verdict"}, RequiredEnforcement: domain.EnforcementUnenforced, ResourceEnvelopeID: implTask.ResourceEnvelopeID}, guard)
