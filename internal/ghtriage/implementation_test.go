@@ -50,6 +50,16 @@ func (m fixedEditModel) Implement(ctx context.Context, in ghtriage.Implementatio
 	return ghtriage.ImplementationOutput{Summary: "Apply bounded change", Edits: []repoworkspace.Edit{{Path: m.path, Content: "package test\n// implemented\n"}}}, nil
 }
 
+// sizedEditModel edits one path to exactly size bytes.
+type sizedEditModel struct {
+	path string
+	size int
+}
+
+func (m sizedEditModel) Implement(ctx context.Context, in ghtriage.ImplementationInput) (ghtriage.ImplementationOutput, error) {
+	return ghtriage.ImplementationOutput{Summary: "Apply bounded change", Edits: []repoworkspace.Edit{{Path: m.path, Content: strings.Repeat("x", m.size)}}}, nil
+}
+
 // newImplementer wires the validator the way production does: validation
 // commands run through the model launcher (a fake sudo here).
 func newImplementer(t *testing.T, f *driverFixture, m ghtriage.ImplementationModel) *ghtriage.Implementer {
@@ -156,6 +166,29 @@ func TestImplementationRefusesEditInPlanButOutsideManifest(t *testing.T) {
 	got, err := impl.Prepare(f.ctx, id, cfg.Source.LocalPath, t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "owner scope") {
 		t.Fatalf("expected a scope refusal at collection, got result=%+v err=%v", got, err)
+	}
+	if got.Record != nil {
+		t.Fatalf("refused candidate must not store a record, got %+v", got.Record)
+	}
+}
+
+// TestImplementationJSONStageRefusesCandidateOverReviewMeasure
+// (F26-O1): the JSON stage applies the one review-byte measure
+// through Prepare, before validation. The manifest caps review
+// bytes at 2048; the model replaces the 13-byte code.go with 3000
+// bytes, 3013 review bytes, so Prepare refuses and stores no
+// record. Mode is unset, so the run takes the JSON path while
+// i.agentic carries the manifest limit.
+func TestImplementationJSONStageRefusesCandidateOverReviewMeasure(t *testing.T) {
+	f, cfg, id := readyImplementation(t)
+	impl := newImplementer(t, f, sizedEditModel{path: "code.go", size: 3000}).WithAgentic(ghtriage.AgenticConfig{
+		ProviderRoutes: testProviderRoutes(),
+		AllowedPaths:   []string{"code.go"},
+		MaxDiffBytes:   2048,
+	})
+	got, err := impl.Prepare(f.ctx, id, cfg.Source.LocalPath, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "review projection exceeds byte cap") {
+		t.Fatalf("expected a review-measure refusal from Prepare, got result=%+v err=%v", got, err)
 	}
 	if got.Record != nil {
 		t.Fatalf("refused candidate must not store a record, got %+v", got.Record)
