@@ -346,6 +346,9 @@ func (i *Implementer) prepare(ctx context.Context, id domain.ID, sourceRepo, roo
 		}
 		candidate = cand
 		lastOutput = output
+		if err := i.checkReviewMeasure(runCtx, destination, candidate); err != nil {
+			return fail(err)
+		}
 
 		cmds, err := i.validator.ValidateCandidate(runCtx, destination, candidate, input.Plan.Source.ValidationCommands)
 		if err != nil {
