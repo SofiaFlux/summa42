@@ -9,13 +9,18 @@ import (
 	"github.com/SofiaFlux/summa42/internal/approvals"
 	"github.com/SofiaFlux/summa42/internal/casereport"
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/ghpublish"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
 	"github.com/SofiaFlux/summa42/internal/operations"
 	"github.com/SofiaFlux/summa42/internal/policy"
+	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	"github.com/SofiaFlux/summa42/internal/resources"
 	"github.com/SofiaFlux/summa42/internal/wake"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +121,90 @@ func TestPublicationAcceptedChainAndReceiptReplay(t *testing.T) {
 	task, err := f.execSvc.Task(f.ctx, got.Record.TaskID)
 	if err != nil || task.State != domain.TaskAwaitingVerification {
 		t.Fatal("publication must await independent verification", task.State, err)
+	}
+}
+
+// TestPublicationRefusesCandidateOverReviewCeiling (F26-O1):
+// publication rechecks the one review-byte measure at the code
+// ceilings through Publish, before any provider write. A candidate
+// over the ceiling cannot be produced by the current implement and
+// review gates, so the test rewrites the accepted implementation
+// record to a legacy oversized candidate (two 300 KiB files, over
+// 512 KiB of review bytes) and repoints the completion manifest
+// and acceptance at it.
+func TestPublicationRefusesCandidateOverReviewCeiling(t *testing.T) {
+	f, cfg, id, impl := implementedFixture(t)
+	if r, err := ghtriage.NewCodeReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, &codeReviewModel{verdict: "ACCEPT"}).Review(f.ctx, id, cfg.Source.LocalPath); err != nil || !r.Accepted {
+		t.Fatal(err)
+	}
+	grantPublication(t, f, id)
+	workspace := impl.Record.Workspace
+	base := impl.Record.BaseSHA
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", workspace}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("reset", "--hard", "-q", base)
+	for _, name := range []string{"code.go", "code_test.go"} {
+		if err := os.WriteFile(filepath.Join(workspace, name), []byte(strings.Repeat("x", 300*1024)), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "code.go", "code_test.go")
+	git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "legacy oversized candidate")
+	head := git("rev-parse", "HEAD")
+	diff, err := exec.Command("git", "-C", workspace, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--full-index", base, head, "--").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(diff)
+	record := *impl.Record
+	record.Candidate = repoworkspace.Candidate{
+		BaseSHA:      base,
+		CandidateSHA: head,
+		TreeSHA:      git("rev-parse", "HEAD^{tree}"),
+		DiffHash:     hex.EncodeToString(sum[:]),
+		ChangedPaths: []string{"code.go", "code_test.go"},
+	}
+	raw, _ := json.Marshal(record)
+	object, err := f.evidenceStore.Put(f.ctx, strings.NewReader(string(raw)), evidence.Metadata{Kind: ghtriage.KindImplementation, MediaType: "application/json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ := json.Marshal(struct {
+		Version     int         `json:"version"`
+		EvidenceIDs []domain.ID `json:"evidence_ids"`
+	}{Version: 1, EvidenceIDs: []domain.ID{object.ID}})
+	manifestSum := sha256.Sum256(manifest)
+	if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE attempt_completion_records SET manifest_json=?, manifest_hash=? WHERE task_id=? AND attempt_id=?`,
+		string(manifest), hex.EncodeToString(manifestSum[:]), impl.Record.TaskID, impl.Record.AttemptID); err != nil {
+		t.Fatal(err)
+	}
+	var acceptanceRaw string
+	if err := f.store.DB().QueryRowContext(f.ctx, `SELECT evidence_ids_json FROM acceptance_records WHERE task_id=?`, impl.Record.TaskID).Scan(&acceptanceRaw); err != nil {
+		t.Fatal(err)
+	}
+	var acceptanceIDs []domain.ID
+	if err := json.Unmarshal([]byte(acceptanceRaw), &acceptanceIDs); err != nil {
+		t.Fatal(err)
+	}
+	for i, evidenceID := range acceptanceIDs {
+		if evidenceID == impl.EvidenceID {
+			acceptanceIDs[i] = object.ID
+		}
+	}
+	acceptanceRawBytes, _ := json.Marshal(acceptanceIDs)
+	if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE acceptance_records SET evidence_ids_json=? WHERE task_id=?`,
+		string(acceptanceRawBytes), impl.Record.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	ops, b, p := publicationOps(t, f)
+	if _, err := ghtriage.NewPublisher(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, ops).Publish(f.ctx, id, cfg.Source.LocalPath, "main"); err == nil || !strings.Contains(err.Error(), "review projection exceeds byte cap") || b.writes != 0 || p.writes != 0 {
+		t.Fatalf("expected a review-ceiling refusal before any write, got err=%v writes=%d/%d", err, b.writes, p.writes)
 	}
 }
 func TestConfirmedPublicationMovesCaseToReadyForVerification(t *testing.T) {
