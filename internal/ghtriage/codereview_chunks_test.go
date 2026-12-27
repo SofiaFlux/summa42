@@ -2,6 +2,9 @@ package ghtriage_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -10,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
 	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 )
@@ -22,6 +26,11 @@ func chunkedFixture(t *testing.T) (*driverFixture, ghtriage.GroundingConfig, dom
 }
 
 func chunkedFixtureModel(t *testing.T, editModel ghtriage.ImplementationModel) (*driverFixture, ghtriage.GroundingConfig, domain.ID, ghtriage.AgenticConfig) {
+	f, cfg, id, agentic, _ := chunkedFixtureFull(t, editModel)
+	return f, cfg, id, agentic
+}
+
+func chunkedFixtureFull(t *testing.T, editModel ghtriage.ImplementationModel) (*driverFixture, ghtriage.GroundingConfig, domain.ID, ghtriage.AgenticConfig, ghtriage.ImplementationResult) {
 	t.Helper()
 	f, plannerModel := readyPlannerFixture(t)
 	cfg := groundingFixture(t)
@@ -77,7 +86,7 @@ func chunkedFixtureModel(t *testing.T, editModel ghtriage.ImplementationModel) (
 	if got.Record == nil || !got.Record.AllPassed {
 		t.Fatalf("implementation %+v", got)
 	}
-	return f, cfg, c.ID, agentic
+	return f, cfg, c.ID, agentic, got
 }
 
 type chunkedEditModel struct{}
@@ -97,13 +106,22 @@ type scriptedChunkModel struct {
 	integration ghtriage.PlanReviewOutput
 	errOnChunk  int // -1: never
 	inputs      []ghtriage.CodeReviewInput
+	checked     []ghtriage.CodeReviewInput
 	checkErr    error
+	onCall      func(ghtriage.CodeReviewInput)
+	failMode    string // "timeout" or "badjson" on errOnChunk
 }
 
-func (m *scriptedChunkModel) CheckReviewCode(ghtriage.CodeReviewInput) error { return m.checkErr }
+func (m *scriptedChunkModel) CheckReviewCode(in ghtriage.CodeReviewInput) error {
+	m.checked = append(m.checked, in)
+	return m.checkErr
+}
 
 func (m *scriptedChunkModel) ReviewCode(_ context.Context, in ghtriage.CodeReviewInput) (ghtriage.PlanReviewOutput, error) {
 	m.inputs = append(m.inputs, in)
+	if m.onCall != nil {
+		m.onCall(in)
+	}
 	if in.ChunkVerdicts != nil {
 		return m.integration, nil
 	}
@@ -111,6 +129,14 @@ func (m *scriptedChunkModel) ReviewCode(_ context.Context, in ghtriage.CodeRevie
 		return ghtriage.PlanReviewOutput{}, errors.New("chunked candidate reviewed in one call")
 	}
 	if in.Chunk.Index == m.errOnChunk {
+		switch m.failMode {
+		case "timeout":
+			return ghtriage.PlanReviewOutput{}, context.DeadlineExceeded
+		case "badjson":
+			// What the adapter surfaces after invalid JSON exhausts its
+			// full-prompt retries: no valid verdict object.
+			return ghtriage.PlanReviewOutput{Verdict: "MAYBE", Reason: "not a verdict"}, nil
+		}
 		return ghtriage.PlanReviewOutput{}, errors.New("model unavailable")
 	}
 	return m.chunks[in.Chunk.Index], nil
@@ -325,5 +351,209 @@ func TestChunkedReviewHygieneFindingsPerChunk(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("directive chunk lacks its finding: %+v", m.inputs[1].HygieneFindings)
+	}
+}
+
+// B3: below the threshold the review is exactly the one-call review:
+// one call, no chunk members in the input, and a record without the
+// chunked member (golden key set).
+func TestCandidateUnderThresholdReviewUnchanged(t *testing.T) {
+	f, cfg, id, _ := implementedFixture(t)
+	var seen []ghtriage.CodeReviewInput
+	m := &codeReviewModel{verdict: "ACCEPT", onCall: func(in ghtriage.CodeReviewInput) { seen = append(seen, in) }}
+	got, err := ghtriage.NewCodeReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, m).Review(f.ctx, id, cfg.Source.LocalPath)
+	if err != nil || !got.Accepted || got.Record == nil {
+		t.Fatalf("%+v %v", got, err)
+	}
+	if len(seen) != 1 || seen[0].Chunk != nil || seen[0].ChunkVerdicts != nil || seen[0].Question != ghtriage.CodeReviewQuestion {
+		t.Fatalf("one-call input changed: calls=%d chunk=%+v verdicts=%+v", len(seen), seen[0].Chunk, seen[0].ChunkVerdicts)
+	}
+	if got.Record.Chunked != nil {
+		t.Fatalf("chunked member below threshold: %+v", got.Record.Chunked)
+	}
+	raw, err := json.Marshal(got.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"schema", "case_id", "work_id", "implementation_evidence_id", "candidate_sha", "verdict", "reason"} {
+		if _, ok := keys[want]; !ok {
+			t.Fatalf("record lacks %s: %s", want, raw)
+		}
+	}
+	if _, ok := keys["chunked"]; ok {
+		t.Fatalf("one-call record carries chunked member: %s", raw)
+	}
+}
+
+// B3: a chunk call that times out or yields no valid verdict gives no
+// verdict and no record, like a plain model error.
+func TestChunkedReviewFailedChunkTimeoutAndBadJSON(t *testing.T) {
+	for _, mode := range []string{"timeout", "badjson"} {
+		t.Run(mode, func(t *testing.T) {
+			f, cfg, id, agentic := chunkedFixture(t)
+			m := &scriptedChunkModel{
+				chunks:     []ghtriage.PlanReviewOutput{accept("ok"), accept("ok")},
+				errOnChunk: 1,
+				failMode:   mode,
+			}
+			r := ghtriage.NewCodeReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, m).WithAgentic(agentic)
+			got, err := r.Review(f.ctx, id, cfg.Source.LocalPath)
+			if err == nil || got.Accepted || got.Record != nil {
+				t.Fatalf("%s chunk produced a verdict: %+v %v", mode, got, err)
+			}
+			if len(m.inputs) != 2 {
+				t.Fatalf("calls=%d want chunk 0 and the failed chunk 1", len(m.inputs))
+			}
+		})
+	}
+}
+
+// B2: lease loss or candidate drift between chunk calls stops the
+// review before the next call, without a record.
+func TestChunkedReviewStopsOnLeaseLossAndDrift(t *testing.T) {
+	run := func(t *testing.T, sabotage func(f *driverFixture, id domain.ID, impl ghtriage.ImplementationResult)) {
+		t.Helper()
+		f, cfg, id, agentic, impl := chunkedFixtureFull(t, chunkedEditModel{})
+		m := &scriptedChunkModel{
+			chunks:      []ghtriage.PlanReviewOutput{accept("ok"), accept("ok")},
+			integration: accept("ok"),
+			errOnChunk:  -1,
+			onCall: func(in ghtriage.CodeReviewInput) {
+				if in.Chunk != nil && in.Chunk.Index == 0 {
+					sabotage(f, id, impl)
+				}
+			},
+		}
+		r := ghtriage.NewCodeReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, m).WithAgentic(agentic)
+		got, err := r.Review(f.ctx, id, cfg.Source.LocalPath)
+		if err == nil || got.Accepted || got.Record != nil {
+			t.Fatalf("sabotaged review produced a verdict: %+v %v", got, err)
+		}
+		if len(m.inputs) != 1 {
+			t.Fatalf("calls=%d want only chunk 0 before the stop", len(m.inputs))
+		}
+	}
+	t.Run("lease loss", func(t *testing.T) {
+		run(t, func(f *driverFixture, id domain.ID, _ ghtriage.ImplementationResult) {
+			c, err := f.cases.Get(f.ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, found, err := f.execSvc.FindByIdempotencyKey(f.ctx, "code-review:"+string(c.CurrentWorkID))
+			if err != nil || !found {
+				t.Fatalf("review task found=%v %v", found, err)
+			}
+			if err := f.execSvc.RevokeLease(f.ctx, task.CurrentAttemptID); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("candidate drift", func(t *testing.T) {
+		run(t, func(_ *driverFixture, _ domain.ID, impl ghtriage.ImplementationResult) {
+			if err := os.WriteFile(filepath.Join(impl.Record.Workspace, "big1.go"), []byte("drifted\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+// B3: an accepted chunked review publishes; a tampered chunked record
+// (reordered chunks) is refused at publication before any write.
+func TestChunkedReviewPublicationAndTamperRefused(t *testing.T) {
+	publish := func(t *testing.T, tamper bool) (error, int, int) {
+		t.Helper()
+		f, cfg, id, agentic := chunkedFixture(t)
+		m := &scriptedChunkModel{
+			chunks:      []ghtriage.PlanReviewOutput{accept("one"), accept("two")},
+			integration: accept("together"),
+			errOnChunk:  -1,
+		}
+		r := ghtriage.NewCodeReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, m).WithAgentic(agentic)
+		got, err := r.Review(f.ctx, id, cfg.Source.LocalPath)
+		if err != nil || !got.Accepted || got.Record == nil || got.Record.Chunked == nil {
+			t.Fatalf("chunked review %+v %v", got, err)
+		}
+		if tamper {
+			record := *got.Record
+			chunked := *record.Chunked
+			chunked.Chunks = append([]ghtriage.ChunkVerdict(nil), chunked.Chunks...)
+			chunked.Chunks[0], chunked.Chunks[1] = chunked.Chunks[1], chunked.Chunks[0]
+			record.Chunked = &chunked
+			raw, _ := json.Marshal(record)
+			object, err := f.evidenceStore.Put(f.ctx, strings.NewReader(string(raw)), evidence.Metadata{Kind: ghtriage.KindCodeReview, MediaType: "application/json"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Repoint completion and both acceptances at the tampered
+			// record, as a swapped evidence object would appear.
+			manifest, _ := json.Marshal(struct {
+				Version     int         `json:"version"`
+				EvidenceIDs []domain.ID `json:"evidence_ids"`
+			}{Version: 1, EvidenceIDs: []domain.ID{object.ID}})
+			sum := sha256.Sum256(manifest)
+			if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE attempt_completion_records SET manifest_json=?, manifest_hash=? WHERE task_id=? AND attempt_id=?`,
+				string(manifest), hex.EncodeToString(sum[:]), record.TaskID, record.AttemptID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.store.DB().ExecContext(f.ctx, `UPDATE acceptance_records SET evidence_ids_json=replace(evidence_ids_json, ?, ?)`,
+				string(got.EvidenceID), string(object.ID)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		grantPublication(t, f, id)
+		ops, b, p := publicationOps(t, f)
+		apiAgentic := agentic
+		apiAgentic.PublishMode = "api"
+		pub := ghtriage.NewPublisher(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, ops).WithAgentic(apiAgentic)
+		_, err = pub.Publish(f.ctx, id, cfg.Source.LocalPath, "main")
+		return err, b.writes, p.writes
+	}
+	if err, bw, pw := publish(t, false); err != nil || bw != 1 || pw != 1 {
+		t.Fatalf("accepted chunked publication: err=%v writes=%d/%d", err, bw, pw)
+	}
+	if err, bw, pw := publish(t, true); err == nil || bw != 0 || pw != 0 {
+		t.Fatalf("tampered chunked record published: err=%v writes=%d/%d", err, bw, pw)
+	}
+}
+
+// m1: the integration prompt is size-checked at worst-case reasons:
+// 1000 runes that JSON-escape to six bytes each, not plain "x".
+func TestChunkedIntegrationPromptCheckedAtWorstCaseReasons(t *testing.T) {
+	f, cfg, id, agentic := chunkedFixture(t)
+	m := &scriptedChunkModel{
+		chunks:      []ghtriage.PlanReviewOutput{accept("ok"), accept("ok")},
+		integration: accept("ok"),
+		errOnChunk:  -1,
+	}
+	r := ghtriage.NewCodeReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, m).WithAgentic(agentic)
+	if _, err := r.Review(f.ctx, id, cfg.Source.LocalPath); err != nil {
+		t.Fatal(err)
+	}
+	var checked *ghtriage.CodeReviewInput
+	for i := range m.checked {
+		if m.checked[i].ChunkVerdicts != nil {
+			checked = &m.checked[i]
+		}
+	}
+	if checked == nil {
+		t.Fatal("integration prompt was not size-checked")
+	}
+	total := 0
+	for _, verdict := range checked.ChunkVerdicts.Verdicts {
+		if len([]rune(verdict.Reason)) != 1000 {
+			t.Fatalf("checked reason %d runes, want 1000", len([]rune(verdict.Reason)))
+		}
+		raw, _ := json.Marshal(verdict.Reason)
+		total += len(raw)
+	}
+	if total < 11000 {
+		t.Fatalf("checked reasons escape to %d bytes, want worst case >=11000", total)
+	}
+	if len(checked.HygieneFindings) != 8 {
+		t.Fatalf("checked integration findings=%d, want the bounded maximum 8", len(checked.HygieneFindings))
 	}
 }

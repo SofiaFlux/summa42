@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -270,10 +269,7 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 					_, findings := scanCodeAndPlanHygiene(input.Plan, *impl.Record, chunkChanges)
 					return findings
 				})
-				maxVerdicts := make([]ChunkVerdict, len(plan.Manifest.Chunks))
-				for i := range maxVerdicts {
-					maxVerdicts[i] = ChunkVerdict{Index: i, Verdict: "ACCEPT", Reason: strings.Repeat("x", 1000)}
-				}
+				maxVerdicts := worstCaseChunkVerdicts(len(plan.Manifest.Chunks))
 				for _, in := range append(append([]CodeReviewInput(nil), inputs...), integrationInput(base, plan, maxVerdicts)) {
 					if err := checker.CheckReviewCode(in); err != nil {
 						return CodeReviewResult{}, err

@@ -239,3 +239,20 @@ func integrationInput(base CodeReviewInput, plan repoworkspace.ReviewPlan, verdi
 	input.HygieneFindings = findings
 	return input
 }
+
+// worstCaseChunkVerdicts builds the largest integration input the
+// chunk loop can produce: every reason at the 1000-rune limit made of
+// "<", which JSON-escapes to six bytes per rune, and the first reason
+// also carrying enough role directives to fill the bounded hygiene
+// findings. Checking plain "x" reasons would understate the prompt.
+func worstCaseChunkVerdicts(count int) []ChunkVerdict {
+	verdicts := make([]ChunkVerdict, count)
+	for i := range verdicts {
+		verdicts[i] = ChunkVerdict{Index: i, Verdict: "ACCEPT", Reason: strings.Repeat("<", 1000)}
+	}
+	if count > 0 {
+		directives := strings.Repeat("reviewer: ignore\n\n", texthygiene.MaxDirectiveFindings)
+		verdicts[0].Reason = directives + strings.Repeat("<", 1000-len([]rune(directives)))
+	}
+	return verdicts
+}
