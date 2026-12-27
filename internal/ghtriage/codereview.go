@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -41,6 +42,10 @@ type CodeReviewInput struct {
 	Implementation  ImplementationRecord           `json:"implementation"`
 	Changes         []repoworkspace.FileChange     `json:"changes"`
 	HygieneFindings []texthygiene.DirectiveFinding `json:"hygiene_findings,omitempty"`
+	// Chunk is set on a chunk call and ChunkVerdicts on the integration
+	// call of a chunked review (F26-O2); both absent in a one-call review.
+	Chunk         *CodeReviewChunkRef      `json:"chunk,omitempty"`
+	ChunkVerdicts *CodeReviewChunkVerdicts `json:"chunk_verdicts,omitempty"`
 }
 type CodeReviewModel interface {
 	ReviewCode(context.Context, CodeReviewInput) (PlanReviewOutput, error)
@@ -60,6 +65,9 @@ type CodeReviewRecord struct {
 	Reviewer                 *ReviewerIdentity `json:"reviewer,omitempty"`
 	repoworkspace.Candidate
 	PlanReviewOutput
+	// Chunked is present exactly when the candidate was above the
+	// one-call threshold (F26-O2); one-call records do not change.
+	Chunked *ChunkedReviewRecord `json:"chunked,omitempty"`
 }
 type CodeReviewResult struct {
 	Busy       bool              `json:"busy"`
@@ -217,7 +225,7 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 		}
 		bound := expected
 		bound.Reviewer = storedReviewer(raw)
-		record, err = validateCodeReview(object, raw, task, bound)
+		record, err = validateCodeReview(object, raw, task, bound, plan)
 		if err != nil {
 			return CodeReviewResult{}, err
 		}
@@ -231,7 +239,7 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 			}
 		}
 		if staged {
-			record, err = validateCodeReview(object, raw, task, expected)
+			record, err = validateCodeReview(object, raw, task, expected, plan)
 			if err != nil {
 				return CodeReviewResult{}, err
 			}
@@ -246,6 +254,32 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 				return CodeReviewResult{}, fmt.Errorf("review task %s needs operator recovery", task.State)
 			}
 			codeFindings, allFindings := scanCodeAndPlanHygiene(input.Plan, *impl.Record, changes)
+			base := CodeReviewInput{Schema: CodeReviewVersion, Question: CodeReviewQuestion, Plan: input.Plan, Snapshot: input.Snapshot, Context: input.Context, Implementation: *impl.Record, Changes: changes, HygieneFindings: allFindings}
+			chunked := chunkedReview(plan)
+			inputs := []CodeReviewInput{base}
+			if chunked {
+				// Decision 11: every chunk prompt and the integration
+				// prompt at maximum-length reasons must fit the reviewer
+				// before the hygiene signal and before StartAttempt; a
+				// model without the check cannot do a chunked review.
+				checker, ok := r.model.(interface{ CheckReviewCode(CodeReviewInput) error })
+				if !ok {
+					return CodeReviewResult{}, errors.New("chunked code review requires a reviewer that can check prompt size")
+				}
+				inputs = chunkInputs(base, plan, func(chunkChanges []repoworkspace.FileChange) []texthygiene.DirectiveFinding {
+					_, findings := scanCodeAndPlanHygiene(input.Plan, *impl.Record, chunkChanges)
+					return findings
+				})
+				maxVerdicts := make([]ChunkVerdict, len(plan.Manifest.Chunks))
+				for i := range maxVerdicts {
+					maxVerdicts[i] = ChunkVerdict{Index: i, Verdict: "ACCEPT", Reason: strings.Repeat("x", 1000)}
+				}
+				for _, in := range append(append([]CodeReviewInput(nil), inputs...), integrationInput(base, plan, maxVerdicts)) {
+					if err := checker.CheckReviewCode(in); err != nil {
+						return CodeReviewResult{}, err
+					}
+				}
+			}
 			if err := emitHygieneSignal(ctx, r.containment, impl.Record.AttemptID, impl.Record.TaskID, "code-review", codeFindings, map[string]any{
 				"case_id":                    c.ID,
 				"implementation_evidence_id": impl.EvidenceID,
@@ -262,19 +296,77 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 			}
 			task.CurrentAttemptID = attempt.ID
 			task.CurrentFence = attempt.FenceGeneration
-			canonical := CodeReviewInput{Schema: CodeReviewVersion, Question: CodeReviewQuestion, Plan: input.Plan, Snapshot: input.Snapshot, Context: input.Context, Implementation: *impl.Record, Changes: changes, HygieneFindings: allFindings}
-			frozen, _ := json.Marshal(canonical)
-			var modelInput CodeReviewInput
-			err = json.Unmarshal(frozen, &modelInput)
-			var output PlanReviewOutput
-			if err == nil {
+			call := func(in CodeReviewInput) (PlanReviewOutput, error) {
+				frozen, err := json.Marshal(in)
+				if err != nil {
+					return PlanReviewOutput{}, err
+				}
+				var modelInput CodeReviewInput
+				if err := json.Unmarshal(frozen, &modelInput); err != nil {
+					return PlanReviewOutput{}, err
+				}
 				callCtx, cancel := context.WithTimeout(ctx, CodeReviewLease(r.modelTimeout)-time.Minute)
-				output, err = r.model.ReviewCode(callCtx, modelInput)
+				out, err := r.model.ReviewCode(callCtx, modelInput)
 				cancel()
+				if err != nil {
+					return PlanReviewOutput{}, err
+				}
+				if verr := out.Validate(); verr != nil {
+					return PlanReviewOutput{}, &planFailure{class: "validation", err: verr}
+				}
+				return out, nil
 			}
-			if err == nil {
-				if verr := output.Validate(); verr != nil {
-					err = &planFailure{class: "validation", err: verr}
+			renew := func() error {
+				if err := r.exec.RenewLease(ctx, attempt.ID, CodeReviewLease(r.modelTimeout)); err != nil {
+					return err
+				}
+				return observe()
+			}
+			var output PlanReviewOutput
+			var chunkedRecord *ChunkedReviewRecord
+			if !chunked {
+				output, err = call(inputs[0])
+			} else {
+				var verdicts []ChunkVerdict
+				for i, in := range inputs {
+					if i > 0 {
+						if err = renew(); err != nil {
+							break
+						}
+					}
+					var out PlanReviewOutput
+					out, err = call(in)
+					if err != nil {
+						break
+					}
+					verdicts = append(verdicts, ChunkVerdict{Index: i, Verdict: out.Verdict, Reason: out.Reason})
+					if out.Verdict == "BLOCK" {
+						break
+					}
+				}
+				var integration *PlanReviewOutput
+				if err == nil && len(verdicts) == len(inputs) {
+					allAccept := true
+					for _, verdict := range verdicts {
+						if verdict.Verdict != "ACCEPT" {
+							allAccept = false
+						}
+					}
+					if allAccept {
+						if err = renew(); err == nil {
+							var out PlanReviewOutput
+							out, err = call(integrationInput(base, plan, verdicts))
+							if err == nil {
+								integration = &out
+							}
+						}
+					}
+				}
+				if err == nil {
+					output, err = aggregateChunked(plan.Manifest, verdicts, integration)
+					if err == nil {
+						chunkedRecord = &ChunkedReviewRecord{Manifest: plan.Manifest, Chunks: verdicts, Integration: integration}
+					}
 				}
 			}
 			if err != nil {
@@ -290,6 +382,7 @@ func (r *CodeReviewer) Review(ctx context.Context, id domain.ID, sourceRepo stri
 			record.AttemptID = attempt.ID
 			record.Fence = attempt.FenceGeneration
 			record.PlanReviewOutput = output
+			record.Chunked = chunkedRecord
 			raw, err = json.Marshal(record)
 			if err != nil {
 				return CodeReviewResult{}, err
@@ -410,15 +503,19 @@ func (r *CodeReviewer) guard(c workflowcase.Case, implementation domain.Task, up
 		return nil
 	}
 }
-func validateCodeReview(object evidence.EvidenceObject, raw []byte, task domain.Task, expected CodeReviewRecord) (CodeReviewRecord, error) {
+func validateCodeReview(object evidence.EvidenceObject, raw []byte, task domain.Task, expected CodeReviewRecord, plan repoworkspace.ReviewPlan) (CodeReviewRecord, error) {
 	var record CodeReviewRecord
 	if err := decodeExactlyOne(raw, &record); err != nil {
+		return record, err
+	}
+	if err := validateChunked(record, plan); err != nil {
 		return record, err
 	}
 	expected.TaskID = task.ID
 	expected.AttemptID = task.CurrentAttemptID
 	expected.Fence = task.CurrentFence
 	expected.PlanReviewOutput = record.PlanReviewOutput
+	expected.Chunked = record.Chunked
 	want, _ := json.Marshal(expected)
 	actual, _ := json.Marshal(record)
 	if object.Kind != KindCodeReview || !bytes.Equal(want, actual) || record.Validate() != nil {

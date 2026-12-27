@@ -205,6 +205,21 @@ func runWithJSONRepair[T any](
 	schemaGuidance string,
 	parse func([]byte) (T, error),
 ) (T, error) {
+	return runWithJSONRepairMode(ctx, a, initialPrompt, schemaGuidance, parse, false)
+}
+
+// runWithJSONRepairMode retries invalid JSON. In full-prompt mode
+// (chunked code review, F26-O2 decision 12) it sends the same full
+// prompt again instead of the repair prompt that cuts the input at
+// 32000 bytes, so no verdict rests on a truncated input.
+func runWithJSONRepairMode[T any](
+	ctx context.Context,
+	a *Adapter,
+	initialPrompt []byte,
+	schemaGuidance string,
+	parse func([]byte) (T, error),
+	fullPromptRetry bool,
+) (T, error) {
 	prompt := initialPrompt
 	var zero T
 	var lastErr error
@@ -225,7 +240,11 @@ func runWithJSONRepair[T any](
 			break
 		}
 		log.Printf("model output failed JSON schema parsing (attempt %d/%d): %v; requesting repair", attempt+1, maxJSONRepairs+1, parseErr)
-		prompt = buildJSONRepairPrompt(initialPrompt, raw, parseErr, schemaGuidance)
+		if fullPromptRetry {
+			prompt = initialPrompt
+		} else {
+			prompt = buildJSONRepairPrompt(initialPrompt, raw, parseErr, schemaGuidance)
+		}
 	}
 	return zero, lastErr
 }
@@ -283,7 +302,27 @@ func (a *Adapter) ReviewCode(ctx context.Context, input ghtriage.CodeReviewInput
 	if err != nil {
 		return ghtriage.PlanReviewOutput{}, err
 	}
-	return runWithJSONRepair(ctx, a, prompt, `Single JSON object with: "verdict" ("ACCEPT"|"REVISE"|"BLOCK"), "reason" (string, 1-1000 chars). No other fields.`, ghtriage.ParsePlanReviewOutput)
+	chunked := input.Chunk != nil || input.ChunkVerdicts != nil
+	return runWithJSONRepairMode(ctx, a, prompt, `Single JSON object with: "verdict" ("ACCEPT"|"REVISE"|"BLOCK"), "reason" (string, 1-1000 chars). No other fields.`, ghtriage.ParsePlanReviewOutput, chunked)
+}
+
+// CheckReviewCode encodes the code-review prompt exactly as a call
+// would send it and refuses one that does not fit the profile's
+// limits (F26-O2 decision 11). Nothing is shortened to make it fit.
+// A plain stdin binary has no prompt limit to check.
+func (a *Adapter) CheckReviewCode(input ghtriage.CodeReviewInput) error {
+	if a == nil {
+		return errors.New("model adapter is not configured")
+	}
+	prompt, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	if a.profile == nil {
+		return nil
+	}
+	_, _, err = a.profile.encodePrompt(slices.Concat([]byte(profilePreamble), prompt, []byte(profilePostamble)))
+	return err
 }
 
 func (a *Adapter) run(ctx context.Context, prompt []byte) ([]byte, error) {

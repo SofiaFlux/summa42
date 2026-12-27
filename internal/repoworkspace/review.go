@@ -37,6 +37,11 @@ const ReviewChunkTargetBytes = 256 * 1024
 // MaxReviewChunks bounds the chunk count PlanReview may compute.
 const MaxReviewChunks = 15
 
+// MaxChunkedReviewBytes is the ceiling of max_diff_bytes: above
+// MaxCandidateBytes a candidate is reviewed in chunks (F26-O2), and no
+// manifest may raise the byte cap past this.
+const MaxChunkedReviewBytes = 2 * 1024 * 1024
+
 type ReviewFile struct {
 	Mode    string `json:"mode"`
 	Content string `json:"content"`

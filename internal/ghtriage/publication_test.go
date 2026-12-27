@@ -124,14 +124,15 @@ func TestPublicationAcceptedChainAndReceiptReplay(t *testing.T) {
 	}
 }
 
-// TestPublicationRefusesCandidateOverReviewCeiling (F26-O1):
+// TestPublicationRefusesCandidateOverReviewCeiling (F26-O1/O2):
 // publication rechecks the one review-byte measure at the code
 // ceilings through Publish, before any provider write. A candidate
-// over the ceiling cannot be produced by the current implement and
-// review gates, so the test rewrites the accepted implementation
-// record to a legacy oversized candidate (two 300 KiB files, over
-// 512 KiB of review bytes) and repoints the completion manifest
-// and acceptance at it.
+// above the one-call threshold without a chunked review record
+// cannot be produced by the current implement and review gates, so
+// the test rewrites the accepted implementation record to a legacy
+// oversized candidate (two 300 KiB files, over 512 KiB of review
+// bytes) and repoints the completion manifest and acceptance at it;
+// publication refuses it for the missing chunked member.
 func TestPublicationRefusesCandidateOverReviewCeiling(t *testing.T) {
 	f, cfg, id, impl := implementedFixture(t)
 	if r, err := ghtriage.NewCodeReviewer(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, &codeReviewModel{verdict: "ACCEPT"}).Review(f.ctx, id, cfg.Source.LocalPath); err != nil || !r.Accepted {
@@ -203,7 +204,7 @@ func TestPublicationRefusesCandidateOverReviewCeiling(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops, b, p := publicationOps(t, f)
-	if _, err := ghtriage.NewPublisher(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, ops).Publish(f.ctx, id, cfg.Source.LocalPath, "main"); err == nil || !strings.Contains(err.Error(), "review projection exceeds byte cap") || b.writes != 0 || p.writes != 0 {
+	if _, err := ghtriage.NewPublisher(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, ops).Publish(f.ctx, id, cfg.Source.LocalPath, "main"); err == nil || !strings.Contains(err.Error(), "chunked review member missing") || b.writes != 0 || p.writes != 0 {
 		t.Fatalf("expected a review-ceiling refusal before any write, got err=%v writes=%d/%d", err, b.writes, p.writes)
 	}
 }

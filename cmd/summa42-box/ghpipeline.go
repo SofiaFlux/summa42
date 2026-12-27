@@ -288,7 +288,7 @@ func parsePipelineFlags(args []string) (*pipeline, time.Duration, error) {
 		perCase: []pipelineStage{
 			{"implement", ghtriage.ImplementationLease(producer.Timeout, ghtriage.MaxValidationCommands, validation.Timeout) - time.Minute, runGHImplement, slices.Concat(
 				[]string{"--source-repo=" + source, "--workspace-root=" + root, "--validation-user=" + validation.User, "--validation-timeout=" + validation.Timeout.String()}, produce)},
-			{"code-review", ghtriage.CodeReviewLease(reviewer.Timeout) - time.Minute, runGHCodeReview, slices.Concat(
+			{"code-review", ghtriage.CodeReviewStageTimeout(reviewer.Timeout), runGHCodeReview, slices.Concat(
 				[]string{"--source-repo=" + source}, repairs, review)},
 			{"publish", ghtriage.PublicationLeaseDuration - time.Minute, runGHPublish, []string{
 				"--source-repo=" + source, "--base-branch=" + base, "--repository=" + repo, "--credential-file=" + credential}},
