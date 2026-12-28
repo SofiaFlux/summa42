@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	"github.com/SofiaFlux/summa42/internal/workflow"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
@@ -72,7 +73,11 @@ func (i *Implementer) loadInput(ctx context.Context, c workflowcase.Case) (Imple
 			if err := checkRepair(ctx, i.evidence, c, *producer, RepairOfCodeReview, ImplementationWorkKind); err != nil {
 				return fail(fmt.Errorf("implementation is not backed by an accepted review assessment: %w", err))
 			}
-			priorReviews = append([]PriorReview{{Stage: RepairOfCodeReview, Reason: reviewReason(req.Assessment.Reason)}}, priorReviews...)
+			reasons, err := repairReasons(ctx, i.evidence, req)
+			if err != nil {
+				return fail(err)
+			}
+			priorReviews = append(reasons, priorReviews...)
 			workID = string(req.WorkID)
 			continue
 		}
@@ -137,4 +142,39 @@ func planReviewAccepted(req workflowcase.AssessmentRequest) bool {
 		return req.PlanReviewVerdict == "ACCEPT"
 	}
 	return strings.HasPrefix(req.Assessment.Reason, "plan-review:ACCEPT: ")
+}
+
+// repairReasons gives an implementation repair the full reviewer
+// reasons: one PriorReview per REVISE chunk of a chunked review, or
+// the integration reason when that call lowered the result (F26-O2
+// decision 8); the aggregate reason alone for a one-call review.
+func repairReasons(ctx context.Context, store *evidence.Store, req workflowcase.AssessmentRequest) ([]PriorReview, error) {
+	fallback := []PriorReview{{Stage: RepairOfCodeReview, Reason: reviewReason(req.Assessment.Reason)}}
+	if len(req.Assessment.EvidenceIDs) != 1 {
+		return fallback, nil
+	}
+	object, raw, err := store.Get(ctx, domain.ID(req.Assessment.EvidenceIDs[0]))
+	if err != nil {
+		return nil, err
+	}
+	var record CodeReviewRecord
+	if err := decodeExactlyOne(raw, &record); err != nil {
+		return nil, err
+	}
+	if object.Kind != KindCodeReview || record.Chunked == nil {
+		return fallback, nil
+	}
+	var reasons []PriorReview
+	for _, chunk := range record.Chunked.Chunks {
+		if chunk.Verdict == "REVISE" {
+			reasons = append(reasons, PriorReview{Stage: RepairOfCodeReview, Reason: fmt.Sprintf("chunk %d of %d: %s", chunk.Index+1, len(record.Chunked.Manifest.Chunks), chunk.Reason)})
+		}
+	}
+	if len(reasons) == 0 && record.Chunked.Integration != nil && record.Chunked.Integration.Verdict == "REVISE" {
+		reasons = append(reasons, PriorReview{Stage: RepairOfCodeReview, Reason: "integration: " + record.Chunked.Integration.Reason})
+	}
+	if len(reasons) == 0 {
+		return fallback, nil
+	}
+	return reasons, nil
 }

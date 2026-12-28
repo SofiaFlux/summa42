@@ -28,6 +28,14 @@ func CodeReviewLease(modelTimeout time.Duration) time.Duration {
 	return leaseFor(modelTimeout, reviewLeaseMargin, CodeReviewLeaseDuration)
 }
 
+// CodeReviewStageTimeout is the outer bound of the code-review stage:
+// at most 15 chunk calls plus one integration call, each inside its
+// own lease (F26-O2). A one-call review is still stopped by its own
+// call context.
+func CodeReviewStageTimeout(modelTimeout time.Duration) time.Duration {
+	return 16 * CodeReviewLease(modelTimeout)
+}
+
 // validationKillGrace is the coreutils --kill-after grace on a validation command.
 const validationKillGrace = 5 * time.Second
 

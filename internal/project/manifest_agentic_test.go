@@ -73,13 +73,13 @@ func TestManifestRefusesLimitsAboveReview(t *testing.T) {
 			return strings.Replace(s, `"greenfield": false`, `"greenfield": false, `+extra, 1)
 		})
 	}
-	if _, err := ParseManifest(withSandbox(`"max_changed_paths": 64, "max_diff_bytes": 524288`)); err != nil {
-		t.Fatalf("limits at the review ceiling refused: %v", err)
+	if _, err := ParseManifest(withSandbox(`"max_changed_paths": 64, "max_diff_bytes": 2097152`)); err != nil {
+		t.Fatalf("limits at the chunked review ceiling refused: %v", err)
 	}
 	if _, err := ParseManifest(withSandbox(`"max_changed_paths": 65`)); err == nil {
 		t.Fatal("max_changed_paths above the review limit accepted")
 	}
-	if _, err := ParseManifest(withSandbox(`"max_diff_bytes": 524289`)); err == nil {
+	if _, err := ParseManifest(withSandbox(`"max_diff_bytes": 2097153`)); err == nil {
 		t.Fatal("max_diff_bytes above the review limit accepted")
 	}
 }

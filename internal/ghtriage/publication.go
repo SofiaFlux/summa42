@@ -218,10 +218,11 @@ func (p *Publisher) Publish(ctx context.Context, id domain.ID, source, baseBranc
 	if err != nil {
 		return PublicationResult{}, err
 	}
-	if _, err := repoworkspace.PlanReview(ctx, impl.Record.Workspace, impl.Record.Candidate, repoworkspace.MaxCandidatePaths, repoworkspace.MaxCandidateBytes); err != nil {
+	reviewPlan, err := repoworkspace.PlanReview(ctx, impl.Record.Workspace, impl.Record.Candidate, repoworkspace.MaxCandidatePaths, repoworkspace.MaxChunkedReviewBytes)
+	if err != nil {
 		return PublicationResult{}, err
 	}
-	review, err := validateCodeReview(reviewObject, reviewRaw, reviewTask, CodeReviewRecord{Schema: CodeReviewVersion, CaseID: c.ID, WorkID: c.CurrentWorkID, ImplementationEvidenceID: impl.EvidenceID, ImplementationHash: object.ContentHash, ImplementationTaskID: implTask.ID, ImplementationAttemptID: implTask.CurrentAttemptID, ImplementationFence: implTask.CurrentFence, Candidate: impl.Record.Candidate})
+	review, err := validateCodeReview(reviewObject, reviewRaw, reviewTask, CodeReviewRecord{Schema: CodeReviewVersion, CaseID: c.ID, WorkID: c.CurrentWorkID, ImplementationEvidenceID: impl.EvidenceID, ImplementationHash: object.ContentHash, ImplementationTaskID: implTask.ID, ImplementationAttemptID: implTask.CurrentAttemptID, ImplementationFence: implTask.CurrentFence, Candidate: impl.Record.Candidate}, reviewPlan)
 	if err != nil {
 		return PublicationResult{}, err
 	}

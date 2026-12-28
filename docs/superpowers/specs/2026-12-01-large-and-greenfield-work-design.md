@@ -109,8 +109,10 @@ carries these amendments. Where they conflict with the sections above, the amend
 2. **Sub-tasks.** Until F02 is merged, production refuses a plan that carries `sub_tasks` (fix card F49). After F02,
    sub-task paths must be a subset of the scope in item 1. Turning sub-tasks on in the planner prompt is a separate decision.
    Status 2026-12-21: F02 is merged (#207) and the F49 refusal is removed; the planner prompt still does not ask for sub-tasks.
-3. **Limits (fix card F26).** Implement and review share one default for path and byte limits. Until the chunked review
-   projection of §2.2 exists, manifest validation refuses limits above the review limits.
+3. **Limits (fix card F26).** Implement and review share one default for path and byte limits. The chunked review
+   projection of §2.2 exists (F26-O2): a signed manifest may raise `max_diff_bytes` to at most 2 MiB, and a candidate
+   above 512 KiB of review bytes is reviewed in whole-file chunks plus one integration call. Manifest validation
+   refuses limits above 64 paths or 2 MiB.
 4. **Greenfield (fix card F27).** Full greenfield grounding (§3.1 empty or scaffold-only repositories, §3.2.3 `Capture`
    and planner pinning) is required and is built as card F27.
 5. **Registry and fetch budget (fix card F21).** Registry and mediated-fetch requests are not charged to the model
