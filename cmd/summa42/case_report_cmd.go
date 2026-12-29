@@ -27,7 +27,8 @@ func newCaseCommand(jsonOutput *bool) *cobra.Command {
 }
 
 // newCaseReportCommand prints what one case cost: stages, model calls and
-// tokens, wall time and Owner interventions. It only reads the local database.
+// tokens, wall time, Owner interventions and the shadow large-work
+// estimate. It reads the local database and the evidence store.
 func newCaseReportCommand(jsonOutput *bool) *cobra.Command {
 	var home string
 	command := &cobra.Command{

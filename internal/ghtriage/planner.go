@@ -54,6 +54,11 @@ type PlannerConfig struct {
 	TickBudget      time.Duration // default 5m; no case starts with less than ModelTimeout left
 	ModelTimeout    time.Duration // default 60s; the adapter enforces its own timeout, this only reserves budget
 	MaxPlanFailures int           // default 3; the case is held after this many failures
+	// EstimateTimeout bounds the whole shadow estimate (manifest
+	// resolve, tree listing, lockfile read) so it can never eat the
+	// planning budget: default 10s. On timeout the record is unknown
+	// and planning continues with the parent context.
+	EstimateTimeout time.Duration
 }
 
 // planCaseReserve is the budget one case needs before it may start: one model
@@ -462,7 +467,23 @@ func (p *Planner) estimateCase(ctx context.Context, c workflowcase.Case, repo st
 	if p.grounding != nil {
 		commit = p.grounding.Source.Commit
 	}
+	// The estimator gets its own short budget (F58a review minor 2):
+	// the tree listing and lockfile reads each carry a 30s git limit,
+	// and shadow work must not spend planning time. Everything the
+	// estimator touches runs under estCtx; storing the record and all
+	// of planning keep the parent context, so a timeout records
+	// unknown and planning continues unaffected.
+	timeout := p.cfg.EstimateTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	estCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	unknown := func(failedSignal string, err error) EstimateRecord {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			failedSignal = "timeout"
+			err = fmt.Errorf("shadow estimate exceeded its %s budget: %w", timeout, err)
+		}
 		return UnknownEstimateRecord(c.ID, c.CurrentWorkID, c.RevisionID, repo, commit, failedSignal, err)
 	}
 	var record EstimateRecord
@@ -475,13 +496,13 @@ func (p *Planner) estimateCase(ctx context.Context, c workflowcase.Case, repo st
 		var manifest *AgenticConfig
 		var err error
 		if p.manifestResolver != nil {
-			manifest, err = p.manifestResolver(ctx, repo)
+			manifest, err = p.manifestResolver(estCtx, repo)
 		}
 		if err != nil {
 			record = unknown("manifest_scope", fmt.Errorf("resolve verified manifest for %s: %w", repo, err))
 			break
 		}
-		tree, err := repoworkspace.TreeListing(ctx, p.grounding.Source.LocalPath, p.grounding.Source.Commit)
+		tree, err := repoworkspace.TreeListing(estCtx, p.grounding.Source.LocalPath, p.grounding.Source.Commit)
 		if err != nil {
 			record = unknown("tree", err)
 			break
@@ -504,16 +525,19 @@ func (p *Planner) estimateCase(ctx context.Context, c workflowcase.Case, repo st
 			input.Greenfield = manifest.Greenfield
 			input.MaxChangedPaths = manifest.MaxChangedPaths
 			input.MaxDiffBytes = manifest.MaxDiffBytes
-			if manifest.Registry != nil {
-				input.RegistryMode = manifest.Registry.Mode
-			}
+			// Record the effective registry mode production enforces,
+			// not the raw signed one: a private repository is none
+			// whatever was signed, and an empty mode defaults to
+			// lockfile only when not private (F58a review minor 4).
+			input.RegistryMode = manifest.Registry.EffectiveMode()
 			// The module names signal 6 records come from the lockfiles
 			// at the pinned commit, loaded by the caller so estimate.go
-			// stays free of teb. An empty mode is the proxy's lockfile
-			// default; a load failure is recorded, never unknown: the
-			// lockfile sizes already came from the tree listing.
-			if input.RegistryMode == "lockfile" || input.RegistryMode == "" {
-				modules, loadErr := teb.LoadLockfileAllowlist(ctx, func(fCtx context.Context, relPath string) ([]byte, error) {
+			// stays free of teb. A load failure is recorded, never
+			// unknown: the lockfile sizes already came from the tree
+			// listing. A timeout is the exception: the estimator budget
+			// is spent, so the whole record is unknown.
+			if input.RegistryMode == "lockfile" {
+				modules, loadErr := teb.LoadLockfileAllowlist(estCtx, func(fCtx context.Context, relPath string) ([]byte, error) {
 					file, readErr := repoworkspace.ReadFile(fCtx, p.grounding.Source.LocalPath, commit, relPath, repoworkspace.MaxLockfileBytes)
 					if errors.Is(readErr, repoworkspace.ErrNotTrackedFile) {
 						return nil, teb.ErrLockfileMissing
@@ -523,6 +547,10 @@ func (p *Planner) estimateCase(ctx context.Context, c workflowcase.Case, repo st
 					}
 					return []byte(file.Content), nil
 				})
+				if loadErr != nil && errors.Is(loadErr, context.DeadlineExceeded) && ctx.Err() == nil {
+					record = unknown("timeout", loadErr)
+					break
+				}
 				if loadErr != nil {
 					input.ModulesError = loadErr.Error()
 				} else {
@@ -542,11 +570,17 @@ func (p *Planner) estimateCase(ctx context.Context, c workflowcase.Case, repo st
 	result.Estimates = append(result.Estimates, summary)
 }
 
-// storeEstimate stores one estimate record under its work ID subject,
-// reusing an identical record by content hash the way captureGrounding
-// reuses KindSourceContext, so plan repair over the same inputs does
-// not duplicate it. A subject already pointing at a different record is
-// an error the caller reports; the old record is never overwritten.
+// storeEstimate stores one estimate record for its work ID. The first
+// record goes under the work ID subject; a later record that differs
+// from the latest stored one (a retry with a new commit, or after a
+// transient error left an unknown) goes under the next numbered
+// subject, "<workID>#<n>", the way recordFailure numbers plan
+// failures, so readers that take the highest number see the retry,
+// not a stale first attempt (F58a review B2). A record identical to
+// the latest stored one reuses it by content hash, so plan repair
+// over the same inputs does not duplicate it. The set is bounded by
+// MaxEstimateRecordsPerWork; a full set is an error the caller
+// reports, and no stored record is ever overwritten.
 func (p *Planner) storeEstimate(ctx context.Context, record EstimateRecord) (domain.ID, error) {
 	raw, err := record.Canonical()
 	if err != nil {
@@ -554,24 +588,30 @@ func (p *Planner) storeEstimate(ctx context.Context, record EstimateRecord) (dom
 	}
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
-	if object, _, found, err := p.evidence.FindBySubject(ctx, KindPlanEstimate, string(record.WorkID)); err != nil {
-		return "", err
-	} else if found {
-		if object.ContentHash == hash {
-			return object.ID, nil
-		}
-		return "", fmt.Errorf("estimate record for work %s already exists with different inputs", record.WorkID)
-	}
-	if object, found, err := p.evidence.FindByContentHash(ctx, hash, KindPlanEstimate); err != nil {
-		return "", err
-	} else if found {
-		if err := p.evidence.LinkSubject(ctx, KindPlanEstimate, string(record.WorkID), object.ID); err != nil {
+	latest := 0
+	var latestID domain.ID
+	latestHash := ""
+	for n := 1; n <= MaxEstimateRecordsPerWork; n++ {
+		object, _, found, err := p.evidence.FindBySubject(ctx, KindPlanEstimate, EstimateSubject(string(record.WorkID), n))
+		if err != nil {
 			return "", err
 		}
-		return object.ID, nil
+		if !found {
+			continue
+		}
+		latest, latestID, latestHash = n, object.ID, object.ContentHash
+	}
+	// Reuse only an identical latest record: an older identical record
+	// must not shadow a different record stored after it.
+	if latest > 0 && latestHash == hash {
+		return latestID, nil
+	}
+	if latest >= MaxEstimateRecordsPerWork {
+		return "", fmt.Errorf("work %s already has %d different estimate records; refusing another", record.WorkID, MaxEstimateRecordsPerWork)
 	}
 	object, err := p.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
-		MediaType: "application/json", Kind: KindPlanEstimate, Subject: string(record.WorkID),
+		MediaType: "application/json", Kind: KindPlanEstimate,
+		Subject: EstimateSubject(string(record.WorkID), latest+1),
 	})
 	if err != nil {
 		return "", err

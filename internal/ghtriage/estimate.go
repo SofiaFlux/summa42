@@ -7,6 +7,7 @@ import (
 	"errors"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -14,16 +15,39 @@ import (
 )
 
 // KindPlanEstimate is the shadow large-work estimate record (F58a Part
-// 1), subject the planning work ID. It is never projected into a model
-// prompt; only the case report and the large-work report read it.
+// 1). The first record for a work ID is linked under the work ID
+// itself; a later, different record (a retry with new inputs) goes
+// under "<workID>#<n>", the way KindPlanFailure numbers its records, so
+// the latest record is the retry's, never a stale first attempt. It is
+// never projected into a model prompt; only the case report and the
+// large-work report read it.
 const KindPlanEstimate = "github.issue.plan.estimate"
+
+// MaxEstimateRecordsPerWork bounds the numbered estimate records one
+// work ID can accumulate. Planning attempts are already capped well
+// below this; the bound keeps evidence growth finite when a case is
+// retried with ever-changing inputs, and hitting it is reported in
+// EstimateFailures instead of silently dropping the record. Readers
+// that cannot import this package (casereport) mirror the number.
+const MaxEstimateRecordsPerWork = 16
+
+// EstimateSubject is the subject link of the n-th estimate record for
+// a work ID (n from 1).
+func EstimateSubject(workID string, n int) string {
+	if n <= 1 {
+		return workID
+	}
+	return workID + "#" + strconv.Itoa(n)
+}
 
 // EstimateSchema is the canonical JSON schema of an estimate record.
 const EstimateSchema = "large_work.estimate.v1"
 
 // EstimatorVersion identifies the signal definitions a record used, so
 // shadow data from different definitions is never mixed silently.
-const EstimatorVersion = "1"
+// Version 2: signals 1 and 3 measure the manifest scope only, and the
+// greenfield scaffold measurement applies only inside the F27 bounds.
+const EstimatorVersion = "2"
 
 // EstimateInput is everything the estimator may look at. It is loaded by
 // the planner before any model call; nothing is fetched here. The
@@ -271,27 +295,41 @@ func EstimateLargeWork(input EstimateInput) EstimateRecord {
 	signals.ModulesKnown = input.Modules != nil && input.ModulesError == ""
 	signals.ModulesCount = len(input.Modules)
 
-	greenfield := input.Greenfield || input.GroundingGreenfield
-	inScope := func(p string) bool {
+	// Signals 1 and 3 measure the manifest scope: allowed_prefixes
+	// union allowed_paths, minus pipeline paths (a greenfield manifest
+	// replaces that part, spec §7 item 1, so every non-pipeline path
+	// is in scope). The grounding flags narrow signal 4 only; they
+	// must not shrink the manifest scope, or a file the manifest
+	// allows reads as outside scope merely because this run's
+	// grounding contract did not pin it.
+	manifestScope := func(p string) bool {
 		if repoworkspace.IsProtectedPipelinePath(p, input.PipelinePaths) {
 			return false
 		}
-		if input.ManifestPresent && !input.Greenfield {
-			manifest := &AgenticConfig{AllowedPaths: input.ManifestAllowedPaths, AllowedPrefixes: input.ManifestAllowedPrefixes}
-			if !inManifestScope(p, manifest) {
-				return false
-			}
+		if !input.ManifestPresent {
+			return true
 		}
-		if !input.GroundingGreenfield {
-			if len(input.GroundingAllowedPrefixes) > 0 {
-				if !slices.ContainsFunc(input.GroundingAllowedPrefixes, func(prefix string) bool { return prefixCovers(prefix, p) }) {
-					return false
-				}
-			} else if len(input.GroundingAllowedPaths) > 0 && !slices.Contains(input.GroundingAllowedPaths, p) {
-				return false
-			}
+		manifest := &AgenticConfig{
+			AllowedPaths: input.ManifestAllowedPaths, AllowedPrefixes: input.ManifestAllowedPrefixes,
+			Greenfield: input.Greenfield,
 		}
-		return true
+		return inManifestScope(p, manifest)
+	}
+	// Signal 4 measures the grounding selection planning will really
+	// capture: the grounding prefixes or exact paths when configured,
+	// else the manifest scope (the outgrown-greenfield fallback picks
+	// from the manifest lists the same way).
+	groundingScope := func(p string) bool {
+		if repoworkspace.IsProtectedPipelinePath(p, input.PipelinePaths) {
+			return false
+		}
+		if len(input.GroundingAllowedPrefixes) > 0 {
+			return slices.ContainsFunc(input.GroundingAllowedPrefixes, func(prefix string) bool { return prefixCovers(prefix, p) })
+		}
+		if len(input.GroundingAllowedPaths) > 0 {
+			return slices.Contains(input.GroundingAllowedPaths, p)
+		}
+		return manifestScope(p)
 	}
 
 	byPath := map[string]repoworkspace.TreeEntry{}
@@ -301,7 +339,7 @@ func EstimateLargeWork(input EstimateInput) EstimateRecord {
 		for dir := path.Dir(entry.Path); dir != "." && dir != "/"; dir = path.Dir(dir) {
 			directories[dir] = true
 		}
-		if entry.Regular && inScope(entry.Path) {
+		if entry.Regular && manifestScope(entry.Path) {
 			signals.ScopeFiles++
 			if entry.Size > 0 {
 				signals.ScopeBytes += entry.Size
@@ -353,10 +391,10 @@ func EstimateLargeWork(input EstimateInput) EstimateRecord {
 		}
 	}
 
-	if !greenfield {
+	if !input.Greenfield {
 		inScopeDirs := map[string]bool{}
 		for _, entry := range input.Tree {
-			if entry.Regular && inScope(entry.Path) {
+			if entry.Regular && manifestScope(entry.Path) {
 				for dir := path.Dir(entry.Path); dir != "." && dir != "/"; dir = path.Dir(dir) {
 					inScopeDirs[dir] = true
 				}
@@ -365,7 +403,7 @@ func EstimateLargeWork(input EstimateInput) EstimateRecord {
 		var outside []string
 		for _, name := range named {
 			if _, isFile := byPath[name]; isFile {
-				if !inScope(name) {
+				if !manifestScope(name) {
 					outside = append(outside, name)
 				}
 				continue
@@ -387,15 +425,27 @@ func EstimateLargeWork(input EstimateInput) EstimateRecord {
 	if budget <= 0 || budget > repoworkspace.MaxContextBytes {
 		budget = repoworkspace.MaxContextBytes
 	}
-	if greenfield {
-		// Signals 1 and 4 measure the F27 contract: the whole scaffold
-		// tree against the entry and byte bounds Capture pins.
-		signals.GroundingFiles = len(input.Tree)
-		for _, entry := range input.Tree {
-			if entry.Regular && entry.Size > 0 {
-				signals.GroundingBytes += entry.Size
-			}
+	// The F27 scaffold measurement applies only while the greenfield
+	// grounding contract actually does: the manifest marks the
+	// repository greenfield, this run grounds greenfield, and the
+	// tree is still inside the scaffold bounds Capture pins (at most
+	// MaxFiles entries, regular contents within the byte budget). A
+	// greenfield repository that has outgrown the scaffold falls back
+	// to normal grounding in the planner, so signal 4 measures that
+	// normal selection instead of making every issue large by tree
+	// size alone; the same holds when normal grounding was configured
+	// for a greenfield manifest.
+	var treeBytes int64
+	for _, entry := range input.Tree {
+		if entry.Regular && entry.Size > 0 {
+			treeBytes += entry.Size
 		}
+	}
+	scaffold := input.Greenfield && input.GroundingGreenfield &&
+		len(input.Tree) <= repoworkspace.MaxFiles && treeBytes <= int64(budget)
+	if scaffold {
+		signals.GroundingFiles = len(input.Tree)
+		signals.GroundingBytes = treeBytes
 	} else {
 		grounding := map[string]bool{}
 		var missing []string
@@ -409,7 +459,7 @@ func EstimateLargeWork(input EstimateInput) EstimateRecord {
 		}
 		signals.MissingPinned = makePathList(missing)
 		for p := range namedFiles {
-			if inScope(p) {
+			if groundingScope(p) {
 				grounding[p] = true
 			}
 		}

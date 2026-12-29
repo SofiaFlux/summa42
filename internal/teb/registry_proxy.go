@@ -50,17 +50,30 @@ type RegistryConfig struct {
 	Transport   http.RoundTripper
 }
 
-// Enabled reports whether live registry access is on for this config:
-// a non-private data class and a mode other than "none" (empty mode
-// defaults to "none" for private and "lockfile" otherwise, mirroring
-// newRegistryProxy). Callers use it to decide whether to point the
-// container's GOPROXY / npm_config_registry at the proxy at all.
-func (c *RegistryConfig) Enabled() bool {
+// EffectiveMode is the registry mode production wiring enforces for
+// this config: a private data class is always "none" (cache-only,
+// whatever mode was signed), an empty mode defaults to "lockfile",
+// and any other mode is taken as written, lower-cased. Callers that
+// record or predict registry behaviour use this, never the raw Mode,
+// so a private repository does not read as lockfile-enabled.
+func (c *RegistryConfig) EffectiveMode() string {
 	if c == nil || strings.EqualFold(strings.TrimSpace(c.DataClass), "private") {
-		return false
+		return "none"
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Mode)) {
-	case "", "lockfile", "prefixes":
+	mode := strings.ToLower(strings.TrimSpace(c.Mode))
+	if mode == "" {
+		return "lockfile"
+	}
+	return mode
+}
+
+// Enabled reports whether live registry access is on for this config:
+// an effective mode of "lockfile" or "prefixes". Callers use it to
+// decide whether to point the container's GOPROXY /
+// npm_config_registry at the proxy at all.
+func (c *RegistryConfig) Enabled() bool {
+	switch c.EffectiveMode() {
+	case "lockfile", "prefixes":
 		return true
 	default:
 		return false
@@ -87,19 +100,14 @@ type registryProxy struct {
 }
 
 func newRegistryProxy(attemptID domain.ID, costCtrl string, sink ProxyUsageSink, cfg RegistryConfig) (*registryProxy, error) {
-	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
-	if mode == "" {
-		if strings.EqualFold(strings.TrimSpace(cfg.DataClass), "private") {
-			mode = "none"
-		} else {
-			mode = "lockfile"
-		}
-	}
-	switch mode {
-	case "none", "lockfile", "prefixes":
+	// Validate the signed mode as written, so an invalid mode refuses
+	// even for a private repository whose effective mode is none.
+	switch strings.ToLower(strings.TrimSpace(cfg.Mode)) {
+	case "", "none", "lockfile", "prefixes":
 	default:
 		return nil, errors.New("invalid registry_allowlist mode")
 	}
+	mode := cfg.EffectiveMode()
 	cfg.Mode = mode
 	if cfg.MaxRequests <= 0 {
 		cfg.MaxRequests = DefaultRegistryMaxRequests

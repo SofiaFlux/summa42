@@ -244,7 +244,8 @@ func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
 	}
 	if scope == nil || scope.Mode != "required" ||
 		!slices.Equal(scope.AllowedPrefixes, []string{"internal/"}) ||
-		!slices.Equal(scope.PipelinePaths, []string{"ci.yml"}) {
+		!slices.Equal(scope.PipelinePaths, []string{"ci.yml"}) ||
+		scope.Registry == nil || scope.Registry.DataClass != "public" {
 		t.Fatalf("resolved scope = %+v", scope)
 	}
 	// GitHub repository identity is case-insensitive: a lookup with
@@ -263,5 +264,41 @@ func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
 	}
 	if _, err := manifestScopeResolver(box, f.home)(ctx, "SofiaFlux/"+slug); err == nil {
 		t.Fatal("unverifiable manifest resolved without error; want fail closed")
+	}
+}
+
+// TestManifestScopeResolverDoesNotCacheContextError: the shadow
+// estimator resolves the manifest under its own short timeout (F58a
+// review minor 2); that timeout must not poison the resolver cache
+// for the planning call that follows on a live context.
+func TestManifestScopeResolverDoesNotCacheContextError(t *testing.T) {
+	cfg := initializedCollective(t)
+	ctx := context.Background()
+	home, err := localconfig.ResolveHome("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	material, err := loadStartupMaterial(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := openGHTriageDriverBox(ctx, summa42runtime.Config{
+		StatePath: cfg.DatabasePath, EvidencePath: cfg.EvidencePath,
+		CollectiveID: cfg.CollectiveID, OwnerPrincipalID: cfg.OwnerPrincipalID,
+		PolicyEngine: material.policyEngine,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer box.Close()
+	resolve := manifestScopeResolver(box, home)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := resolve(cancelled, "o/r"); err == nil {
+		t.Fatal("cancelled resolve succeeded, want a context error")
+	}
+	scope, err := resolve(ctx, "o/r")
+	if err != nil || scope != nil {
+		t.Fatalf("resolve after cancelled attempt = %+v, %v; want nil, nil (cache must not keep the context error)", scope, err)
 	}
 }

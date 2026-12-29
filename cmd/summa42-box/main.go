@@ -2046,8 +2046,15 @@ func manifestScopeResolver(box *summa42runtime.Box, home string) ghtriage.Manife
 		mu.Lock()
 		defer mu.Unlock()
 		if !loaded {
-			loaded = true
 			scopes, loadErr = loadManifestScopes(ctx, box, home)
+			// A context error is the caller's budget, not a manifest
+			// fact: the shadow estimator resolves under its own short
+			// timeout, and caching its deadline would poison every
+			// later planning resolve in this command. Retry the load
+			// on the next call instead.
+			if loadErr == nil || !(errors.Is(loadErr, context.DeadlineExceeded) || errors.Is(loadErr, context.Canceled)) {
+				loaded = true
+			}
 		}
 		if loadErr != nil {
 			return nil, loadErr
@@ -2097,8 +2104,13 @@ func loadManifestScopes(ctx context.Context, box *summa42runtime.Box, home strin
 				MaxChangedPaths: r.Sandbox.MaxChangedPaths,
 				MaxDiffBytes:    r.Sandbox.MaxDiffBytes,
 				Registry: &teb.RegistryConfig{
-					Mode:     r.Sandbox.RegistryAllowlist.Mode,
-					Prefixes: append([]string(nil), r.Sandbox.RegistryAllowlist.Prefixes...),
+					// The effective data class, as the implementation
+					// wiring passes it: a private repository's
+					// registry mode defaults to none, and the shadow
+					// estimator records the effective mode.
+					DataClass: r.EffectiveDataClass(m.DataClass),
+					Mode:      r.Sandbox.RegistryAllowlist.Mode,
+					Prefixes:  append([]string(nil), r.Sandbox.RegistryAllowlist.Prefixes...),
 				},
 			}
 		}

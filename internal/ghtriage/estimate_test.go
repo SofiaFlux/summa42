@@ -2,6 +2,7 @@ package ghtriage_test
 
 import (
 	"bytes"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"os"
@@ -99,4 +100,99 @@ func TestEstimatorImportsNoNetworkOrModelPackage(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestEstimatorManifestScopeIgnoresGroundingNarrowing (F58a review B1):
+// signals 1 and 3 measure the manifest scope (allowed_prefixes union
+// allowed_paths, minus pipeline paths); the grounding flags narrow
+// signal 4 only. A grounding flag allowing one file must not make a
+// second manifest-allowed file "outside scope".
+func TestEstimatorManifestScopeIgnoresGroundingNarrowing(t *testing.T) {
+	tree := []repoworkspace.TreeEntry{
+		{Path: "internal/a.go", Size: 10, Regular: true},
+		{Path: "internal/b.go", Size: 20, Regular: true},
+		{Path: "ci.yml", Size: 5, Regular: true},
+	}
+	record := ghtriage.EstimateLargeWork(ghtriage.EstimateInput{
+		CaseID: "case-1", WorkID: "work-1", Repository: "o/r",
+		Title: "Fix internal/b.go", Tree: tree,
+		ManifestPresent:         true,
+		ManifestAllowedPrefixes: []string{"internal/"},
+		PipelinePaths:           []string{"ci.yml"},
+		GroundingAllowedPaths:   []string{"internal/a.go"},
+		PinnedPaths:             []string{"internal/a.go"},
+		RegistryMode:            "none",
+	})
+	s := record.Signals
+	if s.ScopeFiles != 2 || s.ScopeBytes != 30 {
+		t.Fatalf("scope signals = %d files %d bytes, want both manifest-allowed files", s.ScopeFiles, s.ScopeBytes)
+	}
+	if s.NamedOutsideScope == nil || s.NamedOutsideScope.Total != 0 {
+		t.Fatalf("named outside scope = %+v, want none: internal/b.go is inside the manifest scope", s.NamedOutsideScope)
+	}
+	if record.Verdict != "small" || len(record.Reasons) != 0 {
+		t.Fatalf("record = %q %+v, want small with no reasons", record.Verdict, record.Reasons)
+	}
+	// Signal 4 still uses the grounding scope: the named file outside
+	// the grounding contract does not count toward grounding files.
+	if s.GroundingFiles != 1 {
+		t.Fatalf("grounding files = %d, want only the pinned grounding file", s.GroundingFiles)
+	}
+}
+
+// TestEstimatorOutgrownGreenfieldNotAutomaticallyLarge (F58a review
+// minor 1): the greenfield scaffold measurement of signal 4 applies
+// only while the F27 contract does. A greenfield repository that has
+// outgrown the scaffold, or is planned with normal grounding, is
+// measured by the normal grounding budget, not made large by its tree
+// size alone.
+func TestEstimatorOutgrownGreenfieldNotAutomaticallyLarge(t *testing.T) {
+	var tree []repoworkspace.TreeEntry
+	for i := 0; i < 40; i++ {
+		tree = append(tree, repoworkspace.TreeEntry{
+			Path: fmt.Sprintf("internal/pkg%02d/file.go", i), Size: 100, Regular: true,
+		})
+	}
+	base := ghtriage.EstimateInput{
+		CaseID: "case-1", WorkID: "work-1", Repository: "o/r",
+		Title: "Fix internal/pkg00/file.go", Tree: tree,
+		ManifestPresent: true, Greenfield: true, RegistryMode: "none",
+	}
+	t.Run("outgrown scaffold with prefix fallback", func(t *testing.T) {
+		input := base
+		input.GroundingGreenfield = true
+		input.GroundingAllowedPrefixes = []string{"internal/"}
+		input.PinnedPaths = []string{"internal/pkg00/file.go"}
+		record := ghtriage.EstimateLargeWork(input)
+		if record.Verdict != "small" || record.Signals.GroundingOverflow {
+			t.Fatalf("record = %q overflow=%v reasons=%+v, want small: 40-file tree alone is not large",
+				record.Verdict, record.Signals.GroundingOverflow, record.Reasons)
+		}
+		if record.Signals.GroundingFiles != 1 {
+			t.Fatalf("grounding files = %d, want the pinned+named set, not the whole tree", record.Signals.GroundingFiles)
+		}
+		if record.Signals.NamedOutsideScope != nil {
+			t.Fatalf("named outside scope = %+v, want not computed for greenfield", record.Signals.NamedOutsideScope)
+		}
+	})
+	t.Run("greenfield manifest with normal grounding", func(t *testing.T) {
+		input := base
+		input.GroundingAllowedPaths = []string{"internal/pkg00/file.go"}
+		input.PinnedPaths = []string{"internal/pkg00/file.go"}
+		record := ghtriage.EstimateLargeWork(input)
+		if record.Verdict != "small" || record.Signals.GroundingOverflow {
+			t.Fatalf("record = %q overflow=%v reasons=%+v, want small under normal grounding",
+				record.Verdict, record.Signals.GroundingOverflow, record.Reasons)
+		}
+	})
+	t.Run("scaffold still measured whole", func(t *testing.T) {
+		input := base
+		input.Tree = tree[:2]
+		input.GroundingGreenfield = true
+		record := ghtriage.EstimateLargeWork(input)
+		if record.Verdict != "small" || record.Signals.GroundingFiles != 2 || record.Signals.ScopeFiles != 2 {
+			t.Fatalf("record = %q grounding=%d scope=%d, want small scaffold measured whole",
+				record.Verdict, record.Signals.GroundingFiles, record.Signals.ScopeFiles)
+		}
+	})
 }

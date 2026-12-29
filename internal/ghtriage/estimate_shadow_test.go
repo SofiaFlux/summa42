@@ -4,16 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
+	"github.com/SofiaFlux/summa42/internal/teb"
 )
 
 // The shadow tests use the evidence kind as a literal and read
@@ -22,15 +25,19 @@ import (
 const estimateKindLiteral = "github.issue.plan.estimate"
 
 type estimateRecordForTest struct {
-	Schema  string `json:"schema"`
-	Mode    string `json:"mode"`
-	CaseID  string `json:"case_id"`
-	WorkID  string `json:"work_id"`
-	Verdict string `json:"verdict"`
-	Error   string `json:"error"`
-	Signals struct {
-		ScopeFiles int  `json:"scope_files"`
-		Greenfield bool `json:"greenfield"`
+	Schema       string `json:"schema"`
+	Mode         string `json:"mode"`
+	CaseID       string `json:"case_id"`
+	WorkID       string `json:"work_id"`
+	Verdict      string `json:"verdict"`
+	Commit       string `json:"commit"`
+	FailedSignal string `json:"failed_signal"`
+	Error        string `json:"error"`
+	Signals      struct {
+		ScopeFiles   int    `json:"scope_files"`
+		Greenfield   bool   `json:"greenfield"`
+		RegistryMode string `json:"registry_mode"`
+		ModulesError string `json:"modules_error"`
 	} `json:"signals"`
 	Reasons []struct {
 		Signal string `json:"signal"`
@@ -260,18 +267,25 @@ func TestShadowEstimateErrorRecordedAsUnknown(t *testing.T) {
 }
 
 // TestEstimateStoreFailureReportedNotSilent (F58a Part 1): when the
-// record cannot be stored (the work ID's subject already points at a
-// different record), EstimateFailures names the case and planning
-// continues.
+// record cannot be stored (every numbered subject for the work ID
+// already points at a different record, so the bounded record set is
+// full), EstimateFailures names the case and planning continues.
 func TestEstimateStoreFailureReportedNotSilent(t *testing.T) {
 	f, model := readyPlannerFixture(t)
 	c, err := f.cases.Get(f.ctx, f.casesByRev[fixtureRevision].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.evidenceStore.Put(f.ctx, strings.NewReader(`{"schema":"large_work.estimate.v1","verdict":"small"}`),
-		evidence.Metadata{MediaType: "application/json", Kind: estimateKindLiteral, Subject: string(c.CurrentWorkID)}); err != nil {
-		t.Fatal(err)
+	for n := 1; n <= 16; n++ {
+		subject := string(c.CurrentWorkID)
+		if n > 1 {
+			subject = fmt.Sprintf("%s#%d", c.CurrentWorkID, n)
+		}
+		body := fmt.Sprintf(`{"schema":"large_work.estimate.v1","verdict":"small","n":%d}`, n)
+		if _, err := f.evidenceStore.Put(f.ctx, strings.NewReader(body),
+			evidence.Metadata{MediaType: "application/json", Kind: estimateKindLiteral, Subject: subject}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
 	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
@@ -308,5 +322,198 @@ func TestEstimatorGreenfieldScaffoldOnly(t *testing.T) {
 	records := estimateRecords(t, f)
 	if len(records) != 1 || records[0].Verdict != "small" || !records[0].Signals.Greenfield || records[0].Signals.ScopeFiles != 2 {
 		t.Fatalf("estimate records = %+v, want one small greenfield record over 2 scope files", records)
+	}
+}
+
+// estimateRecordBySubject reads one estimate record through its subject
+// link: the work ID for the first record, "<workID>#<n>" for later
+// different records (F58a review B2, mirroring KindPlanFailure).
+func estimateRecordBySubject(t *testing.T, f *driverFixture, subject string) (estimateRecordForTest, bool) {
+	t.Helper()
+	_, raw, found, err := f.evidenceStore.FindBySubject(f.ctx, estimateKindLiteral, subject)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		return estimateRecordForTest{}, false
+	}
+	var rec estimateRecordForTest
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("decode estimate record %s: %v (%s)", subject, err, raw)
+	}
+	return rec, true
+}
+
+// TestEstimateRetryAfterUnknownStoresLatest (F58a review B2): a retry
+// after a transient manifest error stores the new verdict under a
+// numbered subject instead of leaving the stale unknown as the only
+// record; the numbered record is the latest.
+func TestEstimateRetryAfterUnknownStoresLatest(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	c, err := f.cases.Get(f.ctx, f.casesByRev[fixtureRevision].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workID := string(c.CurrentWorkID)
+	resolverCalls := 0
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	planner.WithManifestResolver(func(context.Context, string) (*ghtriage.AgenticConfig, error) {
+		resolverCalls++
+		if resolverCalls == 1 {
+			return nil, errors.New("manifest digest mismatch")
+		}
+		return nil, nil
+	})
+	model.err = errors.New("model unavailable")
+	first, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil || first.Planned != 0 || len(first.Failures) != 1 {
+		t.Fatalf("first tick: %+v %v", first, err)
+	}
+	if rec, found := estimateRecordBySubject(t, f, workID); !found || rec.Verdict != "unknown" {
+		t.Fatalf("first record = %+v found=%v, want unknown under the work ID", rec, found)
+	}
+	model.err = nil
+	second, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil || second.Planned != 1 || len(second.Failures) != 0 {
+		t.Fatalf("second tick: %+v %v", second, err)
+	}
+	if failures := estimateFailuresOf(t, second); len(failures) != 0 {
+		t.Fatalf("EstimateFailures = %v, want none: the retry record must store", failures)
+	}
+	latest, found := estimateRecordBySubject(t, f, workID+"#2")
+	if !found || latest.Verdict != "small" {
+		t.Fatalf("latest record = %+v found=%v, want small under %s#2", latest, found, workID)
+	}
+	if records := estimateRecords(t, f); len(records) != 2 {
+		t.Fatalf("estimate records = %+v, want the unknown and the retry", records)
+	}
+}
+
+// TestEstimateRetryWithNewCommitStoresLatest (F58a review B2): a retry
+// pinned to a new source commit stores a record carrying that commit,
+// not the first attempt's.
+func TestEstimateRetryWithNewCommitStoresLatest(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	c, err := f.cases.Get(f.ctx, f.casesByRev[fixtureRevision].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workID := string(c.CurrentWorkID)
+	cfg := groundingFixture(t)
+	oldCommit := cfg.Source.Commit
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(cfg); err != nil {
+		t.Fatal(err)
+	}
+	model.err = errors.New("model unavailable")
+	if first, err := planner.Tick(f.ctx, f.missionID); err != nil || first.Planned != 0 {
+		t.Fatalf("first tick: %+v %v", first, err)
+	}
+	// Advance the source repository and re-pin the planner to it.
+	dir := cfg.Source.LocalPath
+	if err := os.WriteFile(filepath.Join(dir, "extra.go"), []byte("package test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+		raw, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s %v", args, raw, err)
+		}
+		return strings.TrimSpace(string(raw))
+	}
+	run("add", "extra.go")
+	run("commit", "-qm", "extra")
+	cfg.Source.Commit = run("rev-parse", "HEAD")
+	if cfg.Source.Commit == oldCommit {
+		t.Fatal("commit did not advance")
+	}
+	if err := planner.SetGrounding(cfg); err != nil {
+		t.Fatal(err)
+	}
+	model.err = nil
+	second, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil || second.Planned != 1 || len(second.Failures) != 0 {
+		t.Fatalf("second tick: %+v %v", second, err)
+	}
+	if failures := estimateFailuresOf(t, second); len(failures) != 0 {
+		t.Fatalf("EstimateFailures = %v, want none", failures)
+	}
+	latest, found := estimateRecordBySubject(t, f, workID+"#2")
+	if !found || latest.Commit != cfg.Source.Commit {
+		t.Fatalf("latest record = %+v found=%v, want commit %s", latest, found, cfg.Source.Commit)
+	}
+}
+
+// TestEstimateIdenticalRetryReusesRecord: plan repair over the same
+// inputs reuses the stored record instead of numbering a duplicate.
+func TestEstimateIdenticalRetryReusesRecord(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	model.err = errors.New("model unavailable")
+	if first, err := planner.Tick(f.ctx, f.missionID); err != nil || first.Planned != 0 {
+		t.Fatalf("first tick: %+v %v", first, err)
+	}
+	model.err = nil
+	second, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil || second.Planned != 1 {
+		t.Fatalf("second tick: %+v %v", second, err)
+	}
+	if failures := estimateFailuresOf(t, second); len(failures) != 0 {
+		t.Fatalf("EstimateFailures = %v, want none", failures)
+	}
+	if records := estimateRecords(t, f); len(records) != 1 {
+		t.Fatalf("estimate records = %+v, want one reused record", records)
+	}
+}
+
+// TestEstimatePrivateRegistryModeRecordedNone (F58a review minor 4): a
+// private repository's empty registry mode defaults to none in the
+// proxy, so the record says none and no lockfile modules are loaded.
+func TestEstimatePrivateRegistryModeRecordedNone(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	planner.WithManifestResolver(manifestResolverForTest(&ghtriage.AgenticConfig{
+		Mode: "required", AllowedPaths: []string{"code.go"},
+		Registry: &teb.RegistryConfig{DataClass: "private"},
+	}, nil))
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil || result.Planned != 1 || len(result.Failures) != 0 {
+		t.Fatalf("tick: %+v %v", result, err)
+	}
+	records := estimateRecords(t, f)
+	if len(records) != 1 || records[0].Signals.RegistryMode != "none" || records[0].Signals.ModulesError != "" {
+		t.Fatalf("estimate records = %+v, want registry_mode none without a module load", records)
+	}
+}
+
+// TestEstimatorTimeoutRecordedAsUnknown (F58a review minor 2): the
+// estimator runs under its own short budget; blowing it records
+// unknown and planning continues on the parent context.
+func TestEstimatorTimeoutRecordedAsUnknown(t *testing.T) {
+	f, model := readyPlannerFixture(t)
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(groundingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	planner.SetConfig(ghtriage.PlannerConfig{EstimateTimeout: time.Nanosecond})
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil || result.Planned != 1 || len(result.Failures) != 0 {
+		t.Fatalf("tick: %+v %v, want planning to continue past the estimate timeout", result, err)
+	}
+	records := estimateRecords(t, f)
+	if len(records) != 1 || records[0].Verdict != "unknown" || records[0].FailedSignal != "timeout" {
+		t.Fatalf("estimate records = %+v, want one unknown timeout record", records)
 	}
 }

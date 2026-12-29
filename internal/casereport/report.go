@@ -261,9 +261,14 @@ func BuildWithEvidence(ctx context.Context, store *state.Store, cases *workflowc
 	return report, nil
 }
 
-// readEstimate finds the estimate record linked under any of the
-// case's work IDs. The kind is a literal here so casereport does not
-// import the planner package for one string.
+// readEstimate finds the latest estimate record linked under any of
+// the case's work IDs. The first record for a work ID sits under the
+// work ID itself, later different records under "<workID>#<n>" up to
+// 16 (ghtriage.MaxEstimateRecordsPerWork; the kind and bound are
+// literals here so casereport does not import the planner package).
+// The highest number for a work ID is its latest record; across work
+// IDs the newest by creation time wins. A record that does not decode
+// counts as no record (a gap), never as a report failure.
 func readEstimate(ctx context.Context, evidenceStore *evidence.Store, workIDs map[string]bool) (*EstimateSummary, error) {
 	ordered := make([]string, 0, len(workIDs))
 	for workID := range workIDs {
@@ -272,35 +277,47 @@ func readEstimate(ctx context.Context, evidenceStore *evidence.Store, workIDs ma
 	sort.Strings(ordered)
 	var latest *EstimateSummary
 	var latestAt time.Time
+	latestWork, latestN := "", 0
 	for _, workID := range ordered {
-		object, raw, found, err := evidenceStore.FindBySubject(ctx, "github.issue.plan.estimate", workID)
-		if err != nil {
-			return nil, fmt.Errorf("read estimate for work %s: %w", workID, err)
-		}
-		if !found {
-			continue
-		}
-		var record struct {
-			Mode    string `json:"mode"`
-			Verdict string `json:"verdict"`
-			Error   string `json:"error"`
-			Reasons []struct {
-				Signal string `json:"signal"`
-			} `json:"reasons"`
-		}
-		if err := json.Unmarshal(raw, &record); err != nil {
-			return nil, fmt.Errorf("decode estimate %s: %w", object.ID, err)
-		}
-		summary := &EstimateSummary{
-			EvidenceID: string(object.ID), WorkID: workID,
-			Mode: record.Mode, Verdict: record.Verdict, Error: record.Error,
-			Reasons: []string{},
-		}
-		for _, reason := range record.Reasons {
-			summary.Reasons = append(summary.Reasons, reason.Signal)
-		}
-		if latest == nil || object.CreatedAt.After(latestAt) {
-			latest, latestAt = summary, object.CreatedAt
+		for n := 1; n <= 16; n++ {
+			subject := workID
+			if n > 1 {
+				subject = fmt.Sprintf("%s#%d", workID, n)
+			}
+			object, raw, found, err := evidenceStore.FindBySubject(ctx, "github.issue.plan.estimate", subject)
+			if err != nil {
+				return nil, fmt.Errorf("read estimate for work %s: %w", workID, err)
+			}
+			if !found {
+				continue
+			}
+			var record struct {
+				Mode    string `json:"mode"`
+				Verdict string `json:"verdict"`
+				Error   string `json:"error"`
+				Reasons []struct {
+					Signal string `json:"signal"`
+				} `json:"reasons"`
+			}
+			if err := json.Unmarshal(raw, &record); err != nil {
+				continue // undecodable: a gap, not a report failure
+			}
+			if record.Verdict != "small" && record.Verdict != "large" && record.Verdict != "unknown" {
+				continue
+			}
+			summary := &EstimateSummary{
+				EvidenceID: string(object.ID), WorkID: workID,
+				Mode: record.Mode, Verdict: record.Verdict, Error: record.Error,
+				Reasons: []string{},
+			}
+			for _, reason := range record.Reasons {
+				summary.Reasons = append(summary.Reasons, reason.Signal)
+			}
+			newer := latest == nil || object.CreatedAt.After(latestAt) ||
+				(object.CreatedAt.Equal(latestAt) && workID == latestWork && n > latestN)
+			if newer {
+				latest, latestAt, latestWork, latestN = summary, object.CreatedAt, workID, n
+			}
 		}
 	}
 	return latest, nil

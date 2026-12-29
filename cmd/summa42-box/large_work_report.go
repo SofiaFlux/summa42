@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,7 +15,6 @@ import (
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
-	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 )
 
@@ -97,6 +97,91 @@ func evidenceByCase[T any](ctx context.Context, box *summa42runtime.Box, kind st
 	return out, nil
 }
 
+// latestEstimatesByCase reads the estimate records through their
+// subject links and keeps, per case, the latest one: the first record
+// for a work ID sits under the work ID, later different records under
+// "<workID>#<n>" (F58a review B2), so within a work ID the highest
+// number is the latest even when creation timestamps tie. Across work
+// IDs the newest by creation time wins. A record that does not decode
+// counts as no record (a gap), never as a report failure. The scan is
+// bounded and fails closed past the bound, like evidenceByCase.
+func latestEstimatesByCase(ctx context.Context, box *summa42runtime.Box) (map[string]ghtriage.EstimateRecord, error) {
+	const maxRecords = 100_000
+	rows, err := box.Store.DB().QueryContext(ctx,
+		`SELECT s.subject_id, o.evidence_id, o.created_at
+		 FROM evidence_subjects s
+		 JOIN evidence_objects o ON o.evidence_id = s.evidence_id
+		 WHERE s.kind = ?
+		 ORDER BY o.created_at, o.evidence_id LIMIT ?`,
+		ghtriage.KindPlanEstimate, maxRecords+1)
+	if err != nil {
+		return nil, fmt.Errorf("list %s evidence: %w", ghtriage.KindPlanEstimate, err)
+	}
+	defer rows.Close()
+	type linked struct {
+		subject   string
+		id        domain.ID
+		createdAt string
+	}
+	var links []linked
+	for rows.Next() {
+		var link linked
+		if err := rows.Scan(&link.subject, &link.id, &link.createdAt); err != nil {
+			return nil, err
+		}
+		links = append(links, link)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(links) > maxRecords {
+		return nil, fmt.Errorf("more than %d %s records; refusing a partial report", maxRecords, ghtriage.KindPlanEstimate)
+	}
+	type candidate struct {
+		record    ghtriage.EstimateRecord
+		createdAt time.Time
+		workID    string
+		n         int
+	}
+	best := map[string]candidate{}
+	for _, link := range links {
+		_, raw, err := box.Evidence.Get(ctx, link.id)
+		if err != nil {
+			return nil, err
+		}
+		var record ghtriage.EstimateRecord
+		if err := json.Unmarshal(raw, &record); err != nil {
+			continue // undecodable: a gap, not a report failure
+		}
+		if record.CaseID == "" ||
+			(record.Verdict != "small" && record.Verdict != "large" && record.Verdict != "unknown") {
+			continue
+		}
+		n := 1
+		if hash := strings.LastIndex(link.subject, "#"); hash >= 0 {
+			if parsed, err := strconv.Atoi(link.subject[hash+1:]); err == nil && parsed > 1 {
+				n = parsed
+			}
+		}
+		createdAt, err := time.Parse(time.RFC3339Nano, link.createdAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse estimate created_at %q: %w", link.createdAt, err)
+		}
+		caseID := string(record.CaseID)
+		current, ok := best[caseID]
+		newer := !ok || createdAt.After(current.createdAt) ||
+			(createdAt.Equal(current.createdAt) && string(record.WorkID) == current.workID && n > current.n)
+		if newer {
+			best[caseID] = candidate{record: record, createdAt: createdAt, workID: string(record.WorkID), n: n}
+		}
+	}
+	out := map[string]ghtriage.EstimateRecord{}
+	for caseID, c := range best {
+		out[caseID] = c.record
+	}
+	return out, nil
+}
+
 func runLargeWorkReport(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context is required")
@@ -141,8 +226,7 @@ func runLargeWorkReport(ctx context.Context, args []string) error {
 	type caseRecord struct {
 		CaseID string `json:"case_id"`
 	}
-	estimates, err := evidenceByCase(ctx, box, ghtriage.KindPlanEstimate,
-		func(r ghtriage.EstimateRecord) string { return string(r.CaseID) })
+	estimates, err := latestEstimatesByCase(ctx, box)
 	if err != nil {
 		return err
 	}
@@ -166,17 +250,11 @@ func runLargeWorkReport(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	implementations, err := evidenceByCase(ctx, box, ghtriage.KindImplementation,
-		func(r ghtriage.ImplementationRecord) string { return string(r.CaseID) })
-	if err != nil {
-		return err
-	}
-
 	report := largeWorkReport{
 		MissionID: string(missionID), Mode: "shadow", Cases: []largeWorkCaseRow{},
 		Notes: []string{
 			"Shadow mode: estimates hold nothing and label nothing. A case without an estimate record is a gap and counts against the exit criteria.",
-			"collection_oversized is derived from the implementation record's changed paths against the export path limit; the collection byte measure is not persisted, so a byte-only oversized collection reads false, and no implementation record reads null.",
+			"collection_oversized reads null: the collection Oversized flag is not persisted, and it cannot be derived from the implementation record, whose changed paths already passed the 64-path plan review cap, so a derived value could never be true.",
 		},
 	}
 	for _, c := range missionCases {
@@ -203,12 +281,8 @@ func runLargeWorkReport(ctx context.Context, args []string) error {
 		for _, review := range planReviews[string(c.ID)] {
 			row.Facts.PlanReviewVerdicts = append(row.Facts.PlanReviewVerdicts, review.Verdict)
 		}
-		if records := implementations[string(c.ID)]; len(records) > 0 {
-			oversized := len(records[len(records)-1].ChangedPaths) > repoworkspace.MaxExportPaths
-			row.Facts.CollectionOversized = &oversized
-		}
-		if records := estimates[string(c.ID)]; len(records) > 0 {
-			latest := records[len(records)-1]
+		// CollectionOversized stays nil (null in JSON): see the notes.
+		if latest, ok := estimates[string(c.ID)]; ok {
 			row.Estimate = &latest
 			row.Gap = false
 			report.Estimates++
