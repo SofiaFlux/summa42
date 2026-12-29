@@ -12,6 +12,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/casereport"
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/purpose"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
@@ -48,7 +49,11 @@ func newCaseReportCommand(jsonOutput *bool) *cobra.Command {
 			}
 			defer store.DB().Close()
 			cases := workflowcase.New(store, clock.System{}, purpose.New(store, clock.System{}))
-			report, err := casereport.Build(cmd.Context(), store, cases, domain.ID(strings.TrimSpace(args[0])), time.Now())
+			evidenceStore, err := evidence.New(store, cfg.EvidencePath, clock.System{})
+			if err != nil {
+				return err
+			}
+			report, err := casereport.BuildWithEvidence(cmd.Context(), store, cases, evidenceStore, domain.ID(strings.TrimSpace(args[0])), time.Now())
 			if err != nil {
 				return err
 			}
@@ -87,6 +92,17 @@ func writeCaseReport(out io.Writer, report casereport.Report) error {
 		for _, item := range stage.Evidence {
 			fmt.Fprintf(out, "     evidence %s  %s  %s\n", item.ID, item.Kind, item.ContentHash)
 		}
+	}
+
+	if report.Estimate != nil {
+		fmt.Fprintf(out, "\nLarge-work estimate (shadow, held nothing): %s", report.Estimate.Verdict)
+		if len(report.Estimate.Reasons) > 0 {
+			fmt.Fprintf(out, " (%s)", strings.Join(report.Estimate.Reasons, ", "))
+		}
+		if report.Estimate.Error != "" {
+			fmt.Fprintf(out, " error: %s", oneLine(report.Estimate.Error, 300))
+		}
+		fmt.Fprintf(out, "\n  evidence %s, work %s\n", report.Estimate.EvidenceID, report.Estimate.WorkID)
 	}
 
 	fmt.Fprintf(out, "\nModel calls (%d)\n", report.ModelTotal.Calls)

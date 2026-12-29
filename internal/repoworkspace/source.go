@@ -504,6 +504,106 @@ func TrackedFiles(ctx context.Context, localPath, commit string, prefixes []stri
 	return files, nil
 }
 
+// TreeEntry is one tracked entry at a pinned commit, with its blob size
+// (-1 when git reports none, for symlinks and submodules).
+type TreeEntry struct {
+	Path    string
+	Mode    string
+	Size    int64
+	Regular bool
+}
+
+// MaxTreeEntries bounds TreeListing. A tree above it fails closed instead
+// of being retained whole.
+const MaxTreeEntries = 200_000
+
+// treeListingWriter parses an ls-tree -r -l -z stream entry by entry, so
+// retained memory is the parsed entries, never the raw listing, and
+// cancels git once the entry cap is exceeded.
+type treeListingWriter struct {
+	partial []byte
+	entries []TreeEntry
+	excess  bool
+	cancel  context.CancelFunc
+	err     error
+}
+
+func (w *treeListingWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if w.excess || w.err != nil {
+		return n, nil
+	}
+	w.partial = append(w.partial, p...)
+	for {
+		i := bytes.IndexByte(w.partial, 0)
+		if i < 0 {
+			break
+		}
+		entry := string(w.partial[:i])
+		w.partial = w.partial[i+1:]
+		if entry == "" {
+			continue
+		}
+		meta, name, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 4 || name == "" {
+			w.err = errors.New("unexpected git ls-tree output")
+			w.cancel()
+			return n, nil
+		}
+		size := int64(-1)
+		if fields[3] != "-" {
+			parsed, err := strconv.ParseInt(fields[3], 10, 64)
+			if err != nil || parsed < 0 {
+				w.err = errors.New("unexpected git ls-tree output")
+				w.cancel()
+				return n, nil
+			}
+			size = parsed
+		}
+		w.entries = append(w.entries, TreeEntry{
+			Path: name, Mode: fields[0], Size: size,
+			Regular: (fields[0] == "100644" || fields[0] == "100755") && fields[1] == "blob",
+		})
+		if len(w.entries) > MaxTreeEntries {
+			w.excess = true
+			w.cancel()
+			return n, nil
+		}
+	}
+	if len(w.partial) > 1<<20 {
+		w.err = errors.New("git ls-tree entry exceeds size limit")
+		w.cancel()
+	}
+	return n, nil
+}
+
+// TreeListing lists every tracked entry at a full commit with sizes,
+// streamed through gitStream (F58a). Unlike TrackedFiles it does not
+// share the 256 KiB git() output cap; the entry cap fails closed.
+func TreeListing(ctx context.Context, localPath, commit string) ([]TreeEntry, error) {
+	if !FullCommit(commit) || !filepath.IsAbs(localPath) {
+		return nil, errors.New("explicit absolute local repository and full commit required")
+	}
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	writer := &treeListingWriter{cancel: cancel}
+	err := gitStream(listCtx, localPath, writer, "ls-tree", "--full-tree", "-r", "-l", "-z", commit)
+	if writer.err != nil {
+		return nil, writer.err
+	}
+	if writer.excess {
+		return nil, fmt.Errorf("tree at %s exceeds %d entries", commit, MaxTreeEntries)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(writer.partial) > 0 {
+		return nil, errors.New("unexpected git ls-tree output")
+	}
+	return writer.entries, nil
+}
+
 // FitContext returns paths in order without the ones that would push the
 // context past budget (MaxContextBytes when budget is 0), so a model's file selection never fails the
 // capture on size alone. The first keep paths (owner-pinned) are always kept;

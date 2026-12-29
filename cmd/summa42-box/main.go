@@ -44,6 +44,7 @@ import (
 	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 	"github.com/SofiaFlux/summa42/internal/scheduler"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
+	"github.com/SofiaFlux/summa42/internal/teb"
 	"github.com/SofiaFlux/summa42/internal/workflow"
 )
 
@@ -575,6 +576,7 @@ var subcommands = map[string]func(context.Context, []string) error{
 	"run-gh-pipeline":        runGHPipeline,
 	"run-repo-pipeline":      runGHPipeline,
 	"run-final-verifier":     runFinalVerifier,
+	"large-work-report":      runLargeWorkReport,
 }
 
 // registerIsolationProbe makes the first launch for each dedicated user (model
@@ -2089,6 +2091,15 @@ func loadManifestScopes(ctx context.Context, box *summa42runtime.Box, home strin
 				AllowedPrefixes: append([]string(nil), r.AllowedPrefixes...),
 				PipelinePaths:   append([]string(nil), r.PipelinePaths...),
 				Greenfield:      r.Sandbox.Greenfield,
+				// The shadow estimator (F58a) reads the same candidate
+				// limits and registry mode the implementation stage
+				// would enforce.
+				MaxChangedPaths: r.Sandbox.MaxChangedPaths,
+				MaxDiffBytes:    r.Sandbox.MaxDiffBytes,
+				Registry: &teb.RegistryConfig{
+					Mode:     r.Sandbox.RegistryAllowlist.Mode,
+					Prefixes: append([]string(nil), r.Sandbox.RegistryAllowlist.Prefixes...),
+				},
 			}
 		}
 	}
@@ -2178,6 +2189,11 @@ func runGHPlan(ctx context.Context, args []string) error {
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		return fmt.Errorf("encode planning result: %w", err)
+	}
+	// Shadow estimate store failures are reported but never change the
+	// exit code, so the pipeline behaves as before (F58a Part 1).
+	for _, failure := range result.EstimateFailures {
+		fmt.Fprintf(os.Stderr, "shadow estimate not stored: %s\n", failure)
 	}
 	if len(result.Failures) > 0 {
 		return fmt.Errorf("planning failed for %d case(s)", len(result.Failures))

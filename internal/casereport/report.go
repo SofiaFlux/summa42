@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/evidence"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
@@ -44,7 +45,23 @@ type Report struct {
 	// WaitingOn lists the Owner approvals of this case that are pending and
 	// not yet expired: the case cannot go on without them.
 	WaitingOn []PendingApproval `json:"waiting_on"`
-	Notes     []string          `json:"notes"`
+	// Estimate is the case's shadow large-work estimate (F58a Part 1),
+	// when the caller supplied the evidence store and a record exists.
+	// It held nothing; a missing record is a gap, shown by its absence.
+	Estimate *EstimateSummary `json:"estimate,omitempty"`
+	Notes    []string         `json:"notes"`
+}
+
+// EstimateSummary is the shadow estimate as the case report shows it:
+// the verdict, the fired signals and the evidence record to read for
+// the full signals.
+type EstimateSummary struct {
+	EvidenceID string   `json:"evidence_id"`
+	WorkID     string   `json:"work_id"`
+	Mode       string   `json:"mode"`
+	Verdict    string   `json:"verdict"`
+	Reasons    []string `json:"reasons"`
+	Error      string   `json:"error,omitempty"`
 }
 
 // PendingApproval is an Owner approval a held external operation of the case
@@ -106,6 +123,14 @@ type Interventions struct {
 // Build reads the report of one case. now decides which pending approvals have
 // expired.
 func Build(ctx context.Context, store *state.Store, cases *workflowcase.Service, caseID domain.ID, now time.Time) (Report, error) {
+	return BuildWithEvidence(ctx, store, cases, nil, caseID, now)
+}
+
+// BuildWithEvidence is Build plus the case's shadow large-work
+// estimate, read from the evidence store under the planning work ID
+// subject (F58a Part 1). A nil store, or no record, leaves Estimate
+// nil: the report shows the gap by absence and never invents a verdict.
+func BuildWithEvidence(ctx context.Context, store *state.Store, cases *workflowcase.Service, evidenceStore *evidence.Store, caseID domain.ID, now time.Time) (Report, error) {
 	if store == nil || cases == nil {
 		return Report{}, errors.New("case report needs the store and the case service")
 	}
@@ -221,12 +246,64 @@ func Build(ctx context.Context, store *state.Store, cases *workflowcase.Service,
 	if err := readModelCalls(ctx, store, &report); err != nil {
 		return Report{}, err
 	}
+	if evidenceStore != nil {
+		estimate, err := readEstimate(ctx, evidenceStore, workIDs)
+		if err != nil {
+			return Report{}, err
+		}
+		report.Estimate = estimate
+	}
 	report.Notes = []string{
 		"Owner interventions are the Owner's approvals and rejections of external operations of this case's Tasks, and evidence of kind " + OwnerEvidencePrefix + "* that an assessment of this case cites (for example a manual block). Cancels, restarts and anything the Owner did outside the Box are not counted.",
 		"Model calls come from the model call ledger for this case ID. Token sums cover only the calls that reported tokens.",
 		"Not in this report yet: plan hash, candidate commit and pull request reference as named fields (the evidence of each stage is listed with its kind and content hash), and wall time of Attempts.",
 	}
 	return report, nil
+}
+
+// readEstimate finds the estimate record linked under any of the
+// case's work IDs. The kind is a literal here so casereport does not
+// import the planner package for one string.
+func readEstimate(ctx context.Context, evidenceStore *evidence.Store, workIDs map[string]bool) (*EstimateSummary, error) {
+	ordered := make([]string, 0, len(workIDs))
+	for workID := range workIDs {
+		ordered = append(ordered, workID)
+	}
+	sort.Strings(ordered)
+	var latest *EstimateSummary
+	var latestAt time.Time
+	for _, workID := range ordered {
+		object, raw, found, err := evidenceStore.FindBySubject(ctx, "github.issue.plan.estimate", workID)
+		if err != nil {
+			return nil, fmt.Errorf("read estimate for work %s: %w", workID, err)
+		}
+		if !found {
+			continue
+		}
+		var record struct {
+			Mode    string `json:"mode"`
+			Verdict string `json:"verdict"`
+			Error   string `json:"error"`
+			Reasons []struct {
+				Signal string `json:"signal"`
+			} `json:"reasons"`
+		}
+		if err := json.Unmarshal(raw, &record); err != nil {
+			return nil, fmt.Errorf("decode estimate %s: %w", object.ID, err)
+		}
+		summary := &EstimateSummary{
+			EvidenceID: string(object.ID), WorkID: workID,
+			Mode: record.Mode, Verdict: record.Verdict, Error: record.Error,
+			Reasons: []string{},
+		}
+		for _, reason := range record.Reasons {
+			summary.Reasons = append(summary.Reasons, reason.Signal)
+		}
+		if latest == nil || object.CreatedAt.After(latestAt) {
+			latest, latestAt = summary, object.CreatedAt
+		}
+	}
+	return latest, nil
 }
 
 func readPending(ctx context.Context, store *state.Store, workID string, now time.Time, report *Report) error {
