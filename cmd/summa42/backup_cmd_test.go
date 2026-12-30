@@ -382,3 +382,19 @@ func TestFailedBackupQueuesEvent(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupWithoutOwnerKeyQueuesEvent(t *testing.T) {
+	home, cfg, directory, _, _ := backedUpCollective(t)
+	if _, err := runCLIOutput(t, "backup", "create", directory+"-2", "--home", home, "--owner-key", filepath.Join(home, "missing.key")); err == nil {
+		t.Fatal("a backup without the Owner key succeeded")
+	}
+	got := outboxStates(t, cfg.DatabasePath)
+	for key := range got {
+		if len(got) != 1 || !strings.HasSuffix(key, ":owner-key") {
+			t.Fatalf("events: %v", got)
+		}
+	}
+	if len(got) == 0 {
+		t.Fatal("the failure was not queued")
+	}
+}
