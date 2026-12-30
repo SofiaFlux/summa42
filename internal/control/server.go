@@ -207,6 +207,7 @@ type Dependencies struct {
 	FieldObserver FieldObserver
 	Experience    ExperienceService
 	Shutdown      ShutdownService
+	Notifications NotificationService
 }
 
 type ServerConfig struct {
@@ -293,6 +294,7 @@ func NewServer(config ServerConfig, deps Dependencies) (*Server, error) {
 	mux.HandleFunc("POST /experience/proposals/{id}/evaluate", s.handleExperienceEvaluate)
 	mux.HandleFunc("GET /experience", s.handleExperienceList)
 	mux.HandleFunc("GET /experience/{id}", s.handleExperienceGet)
+	mux.HandleFunc("POST /notifications/settle", s.handleSettleNotification)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
 	s.handler = s.authenticate(mux)
 	s.httpServer = &http.Server{Handler: s.handler}

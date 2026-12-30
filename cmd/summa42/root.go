@@ -49,6 +49,7 @@ func newRootCommandWithClient(api control.API) *cobra.Command {
 		newFeedbackCommand(api, &jsonOutput),
 		newExperienceCommand(api, &jsonOutput),
 		newInspectCommand(api, &jsonOutput),
+		newNotificationsCommand(api, &jsonOutput),
 	)
 	return command
 }

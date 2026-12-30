@@ -126,11 +126,12 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
   verdicts, enforcement levels and "runs" claims must come from a real call or
   test (R4/R7). SQLite records are the only truth; model prose is untrusted
   input. The two gaps the review found (`F01`, `F25`) are merged.
-- **Every effect goes through `internal/operations` (open exception `F44`).**
+- **Every effect goes through `internal/operations`, with one Owner exception.**
   Models never hold a credential and never call providers directly; the Box
   dispatches prepared operations after policy + approval. Open hardening cards
-  track env token scope checks (`F37`) and routing notifications through
-  `internal/operations` (`F44`).
+  track env token scope checks (`F37`). The exception (Owner, 2026-12-30,
+  `F44`): the notifications `frozen` and `safe-mode` are sent directly, because
+  a stopped Collective dispatches no operation. A third needs a new decision.
 - **Migrations are append-only.** Add the next numbered file; never edit an
   applied one. No schema outside `internal/state/sqlite/migrations`.
 - **Tests use the real kernel.** `internal/testutil` opens a real SQLite store;

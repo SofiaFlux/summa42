@@ -53,6 +53,7 @@ type API interface {
 	Reject(context.Context, domain.ID, identity.Signer) (ApprovalDTO, error)
 	Attempt(context.Context, domain.ID) (AttemptDTO, error)
 	Operation(context.Context, domain.ID) (OperationDTO, error)
+	SettleNotification(ctx context.Context, eventKey string, arrived bool) error
 	Shutdown(context.Context) error
 }
 
