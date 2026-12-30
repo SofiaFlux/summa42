@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,8 +135,13 @@ func TestUnknownOutcomeIsNotSentAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	sender := &recordingSender{outcomes: []Outcome{Unknown, Delivered}}
-	if result, err := outbox.Deliver(ctx, sender); err != nil || result.Unknown != 1 || result.Delivered != 1 {
+	// The channel is in doubt after an unknown outcome, so the pass ends there
+	// and the next message waits for the next pass.
+	if result, err := outbox.Deliver(ctx, sender); err != nil || result != (DeliveryResult{Unknown: 1}) {
 		t.Fatalf("deliver: %+v %v", result, err)
+	}
+	if result, err := outbox.Deliver(ctx, sender); err != nil || result != (DeliveryResult{Delivered: 1}) {
+		t.Fatalf("next pass: %+v %v", result, err)
 	}
 	// A send interrupted by a crash is in the same position.
 	if _, err := outbox.Enqueue(ctx, []Event{{Key: "frozen:t3", Kind: KindFrozen}}); err != nil {
@@ -352,20 +358,29 @@ func TestDiscordSenderReadsOnlyAPrivateDiscordAddress(t *testing.T) {
 
 func TestDiscordSenderOutcomes(t *testing.T) {
 	var body map[string]any
-	status := http.StatusNoContent
+	var query url.Values
+	status, answer := http.StatusOK, `{"id":"1234567890"}`
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		_ = json.Unmarshal(raw, &body)
+		query = r.URL.Query()
 		w.WriteHeader(status)
+		if status != http.StatusNoContent {
+			_, _ = io.WriteString(w, answer)
+		}
 	}))
 	defer server.Close()
-	secret := server.URL + "/api/webhooks/1/secret-token"
+	secret := server.URL + "/api/webhooks/1/secret-token?thread_id=77"
 	sender := &WebhookSender{url: secret, client: server.Client()}
 	ctx := context.Background()
 
 	outcome, err := sender.Send(ctx, "Summa42: hello @everyone")
 	if outcome != Delivered || err != nil {
-		t.Fatalf("204: %v %v", outcome, err)
+		t.Fatalf("200 with a message ID: %v %v", outcome, err)
+	}
+	// Without wait=true Discord does not report a message it did not save.
+	if query.Get("wait") != "true" || query.Get("thread_id") != "77" {
+		t.Fatalf("query: %v", query)
 	}
 	if body["content"] != "Summa42: hello @everyone" {
 		t.Fatalf("body: %+v", body)
@@ -375,7 +390,7 @@ func TestDiscordSenderOutcomes(t *testing.T) {
 		t.Fatalf("mentions are not switched off: %+v", body["allowed_mentions"])
 	}
 
-	for code, want := range map[int]Outcome{500: NotSent, 429: NotSent, 404: Unknown, 400: Unknown} {
+	for code, want := range map[int]Outcome{204: Unknown, 429: NotSent, 500: Unknown, 502: Unknown, 503: Unknown, 404: Refused, 400: Refused} {
 		status = code
 		outcome, err := sender.Send(ctx, "x")
 		if outcome != want || err == nil {
@@ -383,6 +398,14 @@ func TestDiscordSenderOutcomes(t *testing.T) {
 		}
 		if err != nil && strings.Contains(err.Error(), "secret-token") {
 			t.Errorf("status %d: the error repeats the webhook address: %v", code, err)
+		}
+	}
+
+	// A 200 that names no message proves nothing.
+	for _, answer = range []string{"", "{}", `{"id":""}`, "<html>"} {
+		status = http.StatusOK
+		if outcome, err := sender.Send(ctx, "x"); outcome != Unknown || err == nil {
+			t.Errorf("200 with body %q: %v %v, want Unknown", answer, outcome, err)
 		}
 	}
 
@@ -450,5 +473,54 @@ func TestDiscordSenderTimeoutAfterWriteIsUnknown(t *testing.T) {
 	case <-received:
 	default:
 		t.Fatal("the server never saw the request")
+	}
+}
+
+// The host check covers only the configured address, so a redirect is refused
+// and never followed.
+func TestDiscordSenderRefusesRedirect(t *testing.T) {
+	followed := false
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		followed = true
+		_, _ = io.WriteString(w, `{"id":"1"}`)
+	}))
+	defer target.Close()
+	for _, code := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL, code)
+		}))
+		outcome, err := (&WebhookSender{url: server.URL + "/api/webhooks/1/secret-token", client: server.Client()}).Send(context.Background(), "x")
+		server.Close()
+		if outcome != Refused || err == nil || strings.Contains(err.Error(), "secret-token") {
+			t.Errorf("redirect %d: %v %v, want Refused", code, outcome, err)
+		}
+	}
+	if followed {
+		t.Fatal("the redirect was followed")
+	}
+}
+
+func TestRefusedMessageIsKeptAndShown(t *testing.T) {
+	outbox, store, clk := newOutbox(t)
+	ctx := context.Background()
+	if _, err := outbox.Enqueue(ctx, []Event{{Key: "frozen:t1", Kind: KindFrozen}, {Key: "frozen:t2", Kind: KindFrozen}, {Key: "frozen:t3", Kind: KindFrozen}}); err != nil {
+		t.Fatal(err)
+	}
+	sender := &recordingSender{outcomes: []Outcome{Refused, Unknown, Delivered}}
+	for i, want := range []DeliveryResult{{Refused: 1}, {Unknown: 1}, {Delivered: 1}, {}} {
+		clk.Advance(time.Minute)
+		if result, err := outbox.Deliver(ctx, sender); err != nil || result != want {
+			t.Fatalf("pass %d: %+v %v, want %+v", i, result, err, want)
+		}
+	}
+	if len(sender.sent) != 3 {
+		t.Fatalf("%d sends, want one per message", len(sender.sent))
+	}
+	list, total, err := Undelivered(ctx, store)
+	if err != nil || total != 2 || len(list) != 2 {
+		t.Fatalf("undelivered: %+v total %d %v", list, total, err)
+	}
+	if list[0].Key != "frozen:t2" || list[0].State != "UNKNOWN" || list[1].Key != "frozen:t1" || list[1].State != "REFUSED" || list[1].Kind != KindFrozen || list[1].UpdatedAt == "" {
+		t.Fatalf("undelivered, newest first: %+v", list)
 	}
 }

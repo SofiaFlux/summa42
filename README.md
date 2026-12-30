@@ -278,7 +278,7 @@ On the autonomy ladder in the [Vision](docs/VISION.md#where-this-leads) the impl
 | Company OS: `internal/company`, `obligation`, `invariant`, `attention` | Library only: constructed or present, never called by a running path. See [Company OS](docs/COMPANY_OS.md) |
 | Mission/goal research, decision engine, digital twin, replay, learning, inter-Collective delegation, OpenShell and MAF adapters | Parked, not on `main`. See [parked spikes](docs/superpowers/research/2026-11-10-parked-spikes.md) |
 
-Owner notifications exist as an optional Discord webhook (`summa42-box run-notifier`, or the `--notify` section of `serve`): each event is queued once and delivered at most once, and a message carries identifiers and reason codes from a fixed list, never model text. Sending does not go through the external-operation boundary yet, and it was tested against a local HTTPS server, not against Discord.
+Owner notifications exist as an optional Discord webhook (`summa42-box run-notifier`, or the `--notify` section of `serve`): each event is queued once and delivered at most once, and a message carries identifiers and reason codes from a fixed list, never model text. A message counts as delivered only when Discord returns its ID. `summa42 status` lists the messages whose arrival is unknown (a timeout, a server error, a crash, a restored backup) or that Discord refused; they are not sent again. A failed `summa42 backup create` is reported too. Sending does not go through the external-operation boundary yet (`F44`, second part), and it was tested against a local HTTPS server, not against Discord.
 
 Backups are local only: nothing pushes one to another host or encrypts it, and nothing schedules one.
 

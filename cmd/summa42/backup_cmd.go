@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/identity"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
+	"github.com/SofiaFlux/summa42/internal/notify"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 	"github.com/spf13/cobra"
 )
@@ -75,6 +77,12 @@ func newBackupCommand(jsonOutput *bool) *cobra.Command {
 			}
 			manifest, err := backup.Create(cmd.Context(), store, cfg.EvidencePath, directory, signer, clock.System{})
 			if err != nil {
+				// Queue it for the Owner: a scheduled backup has nobody reading its output.
+				queueCtx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 10*time.Second)
+				defer cancel()
+				if _, queueErr := notify.NewOutbox(store, clock.System{}).Enqueue(queueCtx, []notify.Event{notify.BackupFailed("create", time.Now())}); queueErr != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "could not queue a notification about the failed backup: %v\n", queueErr)
+				}
 				return err
 			}
 			publicKey := hex.EncodeToString(signer.PublicKey())

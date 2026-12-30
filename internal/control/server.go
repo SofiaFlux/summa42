@@ -30,6 +30,20 @@ type StatusDTO struct {
 	ActiveTasks      int       `json:"active_tasks,omitempty"`
 	ActiveAttempts   int       `json:"active_attempts,omitempty"`
 	PendingApprovals int       `json:"pending_approvals,omitempty"`
+	// Undelivered holds the latest Owner notifications that may not have
+	// arrived; UndeliveredCount counts all of them.
+	UndeliveredCount int                          `json:"undelivered_notification_count,omitempty"`
+	Undelivered      []UndeliveredNotificationDTO `json:"undelivered_notifications,omitempty"`
+}
+
+// UndeliveredNotificationDTO is a notification whose arrival is not known
+// (UNKNOWN) or that the receiver refused (REFUSED). The Box sends neither again.
+type UndeliveredNotificationDTO struct {
+	EventKey  string `json:"event_key"`
+	Kind      string `json:"kind"`
+	State     string `json:"state"`
+	UpdatedAt string `json:"updated_at"`
+	LastError string `json:"last_error,omitempty"`
 }
 
 type CreateTaskRequest struct {

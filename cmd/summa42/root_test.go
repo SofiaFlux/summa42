@@ -314,6 +314,18 @@ func TestStatusHumanOutputAndShutdownRemainExplicit(t *testing.T) {
 	}
 }
 
+func TestStatusListsUndeliveredNotifications(t *testing.T) {
+	api := &fakeControlAPI{status: control.StatusDTO{CollectiveID: "collective-1", State: "DORMANT", UndeliveredCount: 25, Undelivered: []control.UndeliveredNotificationDTO{
+		{EventKey: "safe-mode:t", Kind: "safe-mode", State: "UNKNOWN", UpdatedAt: "2026-12-30T10:00:00Z", LastError: "webhook: receiver answered 502"},
+	}}}
+	output := executeCommand(t, newRootCommandWithClient(api), "status")
+	for _, want := range []string{"25", "safe-mode:t", "UNKNOWN", "2026-12-30T10:00:00Z", "receiver answered 502", "latest 1"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("status lacks %q:\n%s", want, output)
+		}
+	}
+}
+
 func executeCommand(t *testing.T, command *cobra.Command, args ...string) string {
 	t.Helper()
 	var out bytes.Buffer
