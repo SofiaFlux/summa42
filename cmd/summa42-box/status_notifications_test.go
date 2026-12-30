@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/SofiaFlux/summa42/internal/control"
@@ -25,6 +26,9 @@ func TestUnknownNotificationVisibleInStatus(t *testing.T) {
 	if status.UndeliveredCount != 0 || len(status.Undelivered) != 0 {
 		t.Fatalf("quiet Collective: %+v", status)
 	}
+	if _, err := store.DB().Exec(`INSERT INTO notification_outbox (event_key, kind, message, state, created_at, updated_at) VALUES ('key-new', 'frozen', 'm', 'PENDING', 'c', 'u')`); err != nil {
+		t.Fatal(err) // not tried yet, so not listed
+	}
 	for i, value := range []string{"PENDING", "DELIVERED", "UNKNOWN", "REFUSED"} {
 		if _, err := store.DB().Exec(`INSERT INTO notification_outbox (event_key, kind, message, state, last_error, created_at, updated_at) VALUES (?, 'frozen', 'm', ?, 'why', 'c', ?)`, "key-"+value, value, i); err != nil {
 			t.Fatal(err)
@@ -36,8 +40,9 @@ func TestUnknownNotificationVisibleInStatus(t *testing.T) {
 	want := []control.UndeliveredNotificationDTO{
 		{EventKey: "key-REFUSED", Kind: "frozen", State: "REFUSED", UpdatedAt: "3", LastError: "why"},
 		{EventKey: "key-UNKNOWN", Kind: "frozen", State: "UNKNOWN", UpdatedAt: "2", LastError: "why"},
+		{EventKey: "key-PENDING", Kind: "frozen", State: "PENDING", UpdatedAt: "0", LastError: "why"},
 	}
-	if status.UndeliveredCount != 2 || len(status.Undelivered) != 2 || status.Undelivered[0] != want[0] || status.Undelivered[1] != want[1] {
+	if status.UndeliveredCount != len(want) || !slices.Equal(status.Undelivered, want) {
 		t.Fatalf("status: %+v", status)
 	}
 }

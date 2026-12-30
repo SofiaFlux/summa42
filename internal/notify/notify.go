@@ -353,7 +353,8 @@ type DeliveryResult struct {
 	Delivered, NotSent, Unknown, Refused int
 }
 
-// UndeliveredMessage is an outbox row the Owner may never have received.
+// UndeliveredMessage is an outbox row the Owner may never have received: it is
+// UNKNOWN or REFUSED, or PENDING after a try that failed.
 type UndeliveredMessage struct {
 	Key, Kind, State, UpdatedAt, LastError string
 }
@@ -361,13 +362,14 @@ type UndeliveredMessage struct {
 // undeliveredShown bounds the rows Undelivered returns.
 const undeliveredShown = 20
 
-// Undelivered returns the latest messages in UNKNOWN or REFUSED, newest first,
-// and how many there are in all.
+// Undelivered returns the latest such messages, newest first, and how many
+// there are in all. A PENDING one says why nothing goes out, for example that
+// the budget for notifications is used up.
 func Undelivered(ctx context.Context, store *state.Store) (latest []UndeliveredMessage, total int, err error) {
 	if store == nil {
 		return nil, 0, errors.New("notify: store is required")
 	}
-	const from = ` FROM notification_outbox WHERE state IN ('UNKNOWN', 'REFUSED')`
+	const from = ` FROM notification_outbox WHERE state IN ('UNKNOWN', 'REFUSED') OR (state = 'PENDING' AND last_error <> '')`
 	if err := store.DB().QueryRowContext(ctx, `SELECT count(*)`+from).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("notify: count undelivered: %w", err)
 	}
@@ -443,14 +445,21 @@ func (o *Outbox) Deliver(ctx context.Context, sender Sender, boundary *Boundary)
 	if err != nil {
 		return result, err
 	}
+	// One that cannot be closed is reported, but does not hold up the others.
+	var closeErrs []error
 	for _, item := range unclosed {
 		if _, _, err := boundary.send(ctx, item, func() error { return errors.New("the message was delivered already") }); err != nil {
-			return result, fmt.Errorf("notify: close the Task of %s: %w", item.EventKey, err)
+			closeErrs = append(closeErrs, fmt.Errorf("notify: close the Task of %s: %w", item.EventKey, err))
 		}
 	}
+	return result, errors.Join(o.deliverQueue(ctx, queue, boundary, &result), errors.Join(closeErrs...))
+}
+
+// deliverQueue sends messages through the boundary until one is not delivered.
+func (o *Outbox) deliverQueue(ctx context.Context, queue []Intent, boundary *Boundary, result *DeliveryResult) error {
 	for _, item := range queue {
 		if ctx.Err() != nil {
-			return result, ctx.Err()
+			return ctx.Err()
 		}
 		from := "PENDING"
 		next, detail := "REFUSED", "the message is not from the closed list"
@@ -468,16 +477,16 @@ func (o *Outbox) Deliver(ctx context.Context, sender Sender, boundary *Boundary)
 			next, detail = "PENDING", oneLineError(sendErr)
 		}
 		if err := o.move(ctx, item.EventKey, from, next, detail); err != nil {
-			return result, err
+			return err
 		}
 		if result.count(next); sendErr != nil {
-			return result, fmt.Errorf("notify: send %s: %w", item.EventKey, sendErr)
+			return fmt.Errorf("notify: send %s: %w", item.EventKey, sendErr)
 		}
 		if next != "DELIVERED" {
-			return result, nil
+			return nil
 		}
 	}
-	return result, nil
+	return nil
 }
 
 // recoverInterrupted settles rows an earlier run left SENDING. With an

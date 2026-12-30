@@ -55,12 +55,18 @@ func (s Settler) Settle(ctx context.Context, eventKey string, arrived bool) erro
 			}
 		}
 	}
-	if arrived && found && (op.State == domain.OperationConfirmedNoEffect || op.State == domain.OperationCancelled || op.State == domain.OperationPrepared) {
+	if arrived && (!found || op.State == domain.OperationConfirmedNoEffect || op.State == domain.OperationCancelled || op.State == domain.OperationPrepared) {
 		// Only a restored backup gives this: the message arrived through an
 		// operation this database does not hold, so its Task has no result.
 		if task, ok, err := s.Execution.FindByIdempotencyKey(ctx, taskKey(eventKey)); err != nil {
 			return err
 		} else if ok {
+			// The backup may hold it in the middle of its Attempt.
+			if task.State == domain.TaskExecuting {
+				if err := s.Execution.RevokeLease(ctx, task.CurrentAttemptID); err != nil {
+					return err
+				}
+			}
 			if _, err := s.Execution.CancelEligibleTask(ctx, task.ID); err != nil {
 				return err
 			}

@@ -193,7 +193,7 @@ func (b *Boundary) send(ctx context.Context, intent Intent, claim func() error) 
 		if op.ApprovalID != "" {
 			// Waiting would ask the Owner to approve the message that asks
 			// the Owner to approve something.
-			return "REFUSED", "the active policy demands an approval for " + Capability, nil
+			return "REFUSED", "the active policy demands an approval for " + Capability + "; approving it changes nothing, allow it in the policy and send again", nil
 		}
 		if err := claim(); err != nil {
 			return "", "", err

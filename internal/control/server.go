@@ -37,7 +37,8 @@ type StatusDTO struct {
 }
 
 // UndeliveredNotificationDTO is a notification whose arrival is not known
-// (UNKNOWN) or that the receiver refused (REFUSED). The Box sends neither again.
+// (UNKNOWN) or that the receiver refused (REFUSED): the Box sends neither again.
+// One that is PENDING failed its last try and waits for the next.
 type UndeliveredNotificationDTO struct {
 	EventKey  string `json:"event_key"`
 	Kind      string `json:"kind"`
