@@ -13,13 +13,16 @@ import (
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/notify"
+	"github.com/SofiaFlux/summa42/internal/operations"
+	summa42runtime "github.com/SofiaFlux/summa42/internal/runtime"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 )
 
 // run-notifier tells the Owner what needs them (development plan, card
 // M3-T3): it polls the Collective's state, queues each event once and sends
-// the queue to a Discord webhook. It reads the state and writes only its own
-// outbox table. See internal/notify for what a message may contain.
+// the queue to a Discord webhook. Messages go through the external-operation
+// boundary, except the two that say the Collective is frozen or in safe mode.
+// See internal/notify for what a message may contain.
 
 func parseNotifierFlags(args []string) (webhookFile string, interval time.Duration, once bool, err error) {
 	flags := flag.NewFlagSet("run-notifier", flag.ContinueOnError)
@@ -40,7 +43,7 @@ func parseNotifierFlags(args []string) (webhookFile string, interval time.Durati
 }
 
 // notifierTick collects, queues and sends once, and reports in one line.
-func notifierTick(ctx context.Context, store *state.Store, outbox *notify.Outbox, sender notify.Sender, now time.Time, log io.Writer) error {
+func notifierTick(ctx context.Context, store *state.Store, outbox *notify.Outbox, sender notify.Sender, boundary *notify.Boundary, now time.Time, log io.Writer) error {
 	events, err := notify.Collect(ctx, store, now)
 	if err != nil {
 		return err
@@ -49,11 +52,36 @@ func notifierTick(ctx context.Context, store *state.Store, outbox *notify.Outbox
 	if err != nil {
 		return err
 	}
-	result, err := outbox.Deliver(ctx, sender)
+	result, err := outbox.Deliver(ctx, sender, boundary)
 	if queued > 0 || result != (notify.DeliveryResult{}) {
 		fmt.Fprintf(log, "notifier: queued=%d delivered=%d not_sent=%d unknown=%d refused=%d\n", queued, result.Delivered, result.NotSent, result.Unknown, result.Refused)
 	}
 	return err
+}
+
+// openNotifierBox opens the Box with the notification provider only, and
+// refuses to start without the budget the messages are charged to.
+func openNotifierBox(ctx context.Context, cfg localconfig.Config, sender notify.Sender) (*summa42runtime.Box, error) {
+	material, err := loadStartupMaterial(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	box, err := summa42runtime.Open(ctx, summa42runtime.Config{
+		StatePath: cfg.DatabasePath, EvidencePath: cfg.EvidencePath, CollectiveID: cfg.CollectiveID, OwnerPrincipalID: cfg.OwnerPrincipalID,
+		PolicyEngine: material.policyEngine, OperationProviders: []operations.Provider{notify.NewProvider(sender)},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := box.Resources.Envelope(ctx, notify.EnvelopeID); err != nil {
+		box.Close()
+		return nil, fmt.Errorf("notifications need their own budget, one unit a message; create it with: summa42 envelope create %s --limit 1000 --reason \"Owner notifications\" (%w)", notify.EnvelopeID, err)
+	}
+	return box, nil
+}
+
+func notifierBoundary(box *summa42runtime.Box) *notify.Boundary {
+	return &notify.Boundary{Emergency: box.Emergency, Execution: box.Execution, Operations: box.Operations, Verification: box.Verification, Evidence: box.Evidence}
 }
 
 func runNotifier(ctx context.Context, args []string) error {
@@ -76,14 +104,15 @@ func runNotifier(ctx context.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("load initialized Collective: %w", err)
 	}
-	store, err := state.Open(ctx, cfg.DatabasePath)
+	box, err := openNotifierBox(ctx, cfg, sender)
 	if err != nil {
 		return err
 	}
-	defer store.DB().Close()
+	defer box.Close()
+	store, boundary := box.Store, notifierBoundary(box)
 	outbox := notify.NewOutbox(store, clock.System{})
 	for {
-		if err := notifierTick(ctx, store, outbox, sender, time.Now().UTC(), os.Stderr); err != nil && ctx.Err() == nil {
+		if err := notifierTick(ctx, store, outbox, sender, boundary, time.Now().UTC(), os.Stderr); err != nil && ctx.Err() == nil {
 			if once {
 				return err
 			}
