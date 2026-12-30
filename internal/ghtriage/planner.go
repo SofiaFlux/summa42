@@ -3,6 +3,8 @@ package ghtriage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/execution"
 	"github.com/SofiaFlux/summa42/internal/repoworkspace"
+	"github.com/SofiaFlux/summa42/internal/teb"
 	"github.com/SofiaFlux/summa42/internal/verification"
 	"github.com/SofiaFlux/summa42/internal/workflow"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
@@ -24,6 +27,22 @@ type PlannerResult struct {
 	Planned  int
 	Deferred int // candidates not started because the tick budget ran out
 	Failures []string
+	// Estimates is the shadow large-work verdict per case the tick
+	// reached (F58a Part 1). It holds nothing and never changes the
+	// exit code.
+	Estimates []CaseEstimate
+	// EstimateFailures names cases whose estimate record could not be
+	// stored. Planning continued; the gap counts against the shadow
+	// exit criteria, so it is reported, never silent.
+	EstimateFailures []string
+}
+
+// CaseEstimate is one case's shadow verdict as run-gh-plan prints it.
+type CaseEstimate struct {
+	CaseID     domain.ID `json:"case_id"`
+	WorkID     domain.ID `json:"work_id"`
+	Verdict    string    `json:"verdict"`
+	EvidenceID domain.ID `json:"evidence_id,omitempty"`
 }
 
 // KindPlanFailure is a durable record of one failed planning attempt for a work ID.
@@ -35,6 +54,11 @@ type PlannerConfig struct {
 	TickBudget      time.Duration // default 5m; no case starts with less than ModelTimeout left
 	ModelTimeout    time.Duration // default 60s; the adapter enforces its own timeout, this only reserves budget
 	MaxPlanFailures int           // default 3; the case is held after this many failures
+	// EstimateTimeout bounds the whole shadow estimate (manifest
+	// resolve, tree listing, lockfile read) so it can never eat the
+	// planning budget: default 10s. On timeout the record is unknown
+	// and planning continues with the parent context.
+	EstimateTimeout time.Duration
 }
 
 // planCaseReserve is the budget one case needs before it may start: one model
@@ -185,7 +209,7 @@ func (p *Planner) Tick(ctx context.Context, missionID domain.ID) (PlannerResult,
 			}
 			continue
 		}
-		if err := p.planCase(ctx, candidate); err != nil {
+		if err := p.planCase(ctx, candidate, &result); err != nil {
 			fail(err)
 			// Only model-related failures count toward the cap; stale or internal errors do not.
 			if class := failureClass(err); ctx.Err() == nil && class != "internal" {
@@ -278,7 +302,7 @@ func (p *Planner) holdCase(ctx context.Context, c workflowcase.Case, failureID d
 	return err
 }
 
-func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) error {
+func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate, result *PlannerResult) error {
 	c := candidate.Case
 	ctx = capacity.WithCaseID(ctx, string(c.ID))
 	if c.CompletedSteps+1 >= c.MaxSteps || c.RemainingBudget <= 0 {
@@ -299,6 +323,11 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 	if err != nil {
 		return err
 	}
+	// F58a Part 1 (shadow): estimate before both the read-mode branch
+	// and captureGrounding, whose selectFiles is already a model call
+	// in prefix mode. The verdict is recorded and reported; it holds,
+	// fails and changes nothing.
+	p.estimateCase(ctx, c, repo, snap, result)
 	var output PlanOutput
 	var grounding *GroundedInput
 	var turnLogID domain.ID
@@ -426,6 +455,168 @@ func (p *Planner) planCase(ctx context.Context, candidate PlanningCandidate) err
 		return fmt.Errorf("planning handoff had unexpected outcome %s", assessment.Decision.Outcome)
 	}
 	return nil
+}
+
+// estimateCase runs the shadow large-work estimator (F58a Part 1) and
+// records its verdict as evidence. Every failure here is data, not a
+// planning failure: an estimator error becomes an unknown record, and a
+// record that cannot be stored goes into EstimateFailures. Planning
+// continues either way, exactly as it did before the estimator existed.
+func (p *Planner) estimateCase(ctx context.Context, c workflowcase.Case, repo string, snap Snapshot, result *PlannerResult) {
+	commit := ""
+	if p.grounding != nil {
+		commit = p.grounding.Source.Commit
+	}
+	// The estimator gets its own short budget (F58a review minor 2):
+	// the tree listing and lockfile reads each carry a 30s git limit,
+	// and shadow work must not spend planning time. Everything the
+	// estimator touches runs under estCtx; storing the record and all
+	// of planning keep the parent context, so a timeout records
+	// unknown and planning continues unaffected.
+	timeout := p.cfg.EstimateTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	estCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	unknown := func(failedSignal string, err error) EstimateRecord {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			failedSignal = "timeout"
+			err = fmt.Errorf("shadow estimate exceeded its %s budget: %w", timeout, err)
+		}
+		return UnknownEstimateRecord(c.ID, c.CurrentWorkID, c.RevisionID, repo, commit, failedSignal, err)
+	}
+	var record EstimateRecord
+	switch {
+	case p.grounding == nil:
+		record = unknown("grounding", errors.New("no pinned source is configured, so the tree cannot be measured"))
+	case p.grounding.Source.Repository != repo:
+		record = unknown("grounding", errors.New("configured source repository differs from issue repository"))
+	default:
+		var manifest *AgenticConfig
+		var err error
+		if p.manifestResolver != nil {
+			manifest, err = p.manifestResolver(estCtx, repo)
+		}
+		if err != nil {
+			record = unknown("manifest_scope", fmt.Errorf("resolve verified manifest for %s: %w", repo, err))
+			break
+		}
+		tree, err := repoworkspace.TreeListing(estCtx, p.grounding.Source.LocalPath, p.grounding.Source.Commit)
+		if err != nil {
+			record = unknown("tree", err)
+			break
+		}
+		input := EstimateInput{
+			CaseID: c.ID, WorkID: c.CurrentWorkID, Revision: c.RevisionID,
+			Repository: repo, Commit: commit, Title: snap.Title, Body: snap.Body, Tree: tree,
+			GroundingAllowedPaths:    p.grounding.AllowedPaths,
+			GroundingAllowedPrefixes: p.grounding.AllowedPrefixes,
+			GroundingGreenfield:      p.grounding.Greenfield,
+			PinnedPaths:              p.grounding.Source.Paths,
+			ContextBytes:             p.grounding.ContextBytes,
+			RegistryMode:             "none",
+		}
+		if manifest != nil {
+			input.ManifestPresent = true
+			input.ManifestAllowedPaths = manifest.AllowedPaths
+			input.ManifestAllowedPrefixes = manifest.AllowedPrefixes
+			input.PipelinePaths = manifest.PipelinePaths
+			input.Greenfield = manifest.Greenfield
+			input.MaxChangedPaths = manifest.MaxChangedPaths
+			input.MaxDiffBytes = manifest.MaxDiffBytes
+			// Record the effective registry mode production enforces,
+			// not the raw signed one: a private repository is none
+			// whatever was signed, and an empty mode defaults to
+			// lockfile only when not private (F58a review minor 4).
+			input.RegistryMode = manifest.Registry.EffectiveMode()
+			// The module names signal 6 records come from the lockfiles
+			// at the pinned commit, loaded by the caller so estimate.go
+			// stays free of teb. A load failure is recorded, never
+			// unknown: the lockfile sizes already came from the tree
+			// listing. A timeout is the exception: the estimator budget
+			// is spent, so the whole record is unknown.
+			if input.RegistryMode == "lockfile" {
+				modules, loadErr := teb.LoadLockfileAllowlist(estCtx, func(fCtx context.Context, relPath string) ([]byte, error) {
+					file, readErr := repoworkspace.ReadFile(fCtx, p.grounding.Source.LocalPath, commit, relPath, repoworkspace.MaxLockfileBytes)
+					if errors.Is(readErr, repoworkspace.ErrNotTrackedFile) {
+						return nil, teb.ErrLockfileMissing
+					}
+					if readErr != nil {
+						return nil, readErr
+					}
+					return []byte(file.Content), nil
+				})
+				if loadErr != nil && errors.Is(loadErr, context.DeadlineExceeded) && ctx.Err() == nil {
+					record = unknown("timeout", loadErr)
+					break
+				}
+				if loadErr != nil {
+					input.ModulesError = loadErr.Error()
+				} else {
+					input.Modules = modules
+				}
+			}
+		}
+		record = EstimateLargeWork(input)
+	}
+	summary := CaseEstimate{CaseID: c.ID, WorkID: c.CurrentWorkID, Verdict: record.Verdict}
+	if id, err := p.storeEstimate(ctx, record); err != nil {
+		result.EstimateFailures = append(result.EstimateFailures,
+			fmt.Sprintf("case %s: store shadow estimate: %v", c.ID, err))
+	} else {
+		summary.EvidenceID = id
+	}
+	result.Estimates = append(result.Estimates, summary)
+}
+
+// storeEstimate stores one estimate record for its work ID. The first
+// record goes under the work ID subject; a later record that differs
+// from the latest stored one (a retry with a new commit, or after a
+// transient error left an unknown) goes under the next numbered
+// subject, "<workID>#<n>", the way recordFailure numbers plan
+// failures, so readers that take the highest number see the retry,
+// not a stale first attempt (F58a review B2). A record identical to
+// the latest stored one reuses it by content hash, so plan repair
+// over the same inputs does not duplicate it. The set is bounded by
+// MaxEstimateRecordsPerWork; a full set is an error the caller
+// reports, and no stored record is ever overwritten.
+func (p *Planner) storeEstimate(ctx context.Context, record EstimateRecord) (domain.ID, error) {
+	raw, err := record.Canonical()
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
+	latest := 0
+	var latestID domain.ID
+	latestHash := ""
+	for n := 1; n <= MaxEstimateRecordsPerWork; n++ {
+		object, _, found, err := p.evidence.FindBySubject(ctx, KindPlanEstimate, EstimateSubject(string(record.WorkID), n))
+		if err != nil {
+			return "", err
+		}
+		if !found {
+			continue
+		}
+		latest, latestID, latestHash = n, object.ID, object.ContentHash
+	}
+	// Reuse only an identical latest record: an older identical record
+	// must not shadow a different record stored after it.
+	if latest > 0 && latestHash == hash {
+		return latestID, nil
+	}
+	if latest >= MaxEstimateRecordsPerWork {
+		return "", fmt.Errorf("work %s already has %d different estimate records; refusing another", record.WorkID, MaxEstimateRecordsPerWork)
+	}
+	object, err := p.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
+		MediaType: "application/json", Kind: KindPlanEstimate,
+		Subject: EstimateSubject(string(record.WorkID), latest+1),
+	})
+	if err != nil {
+		return "", err
+	}
+	return object.ID, nil
 }
 
 // planGreenfield grounds a plan on the whole scaffold tree (F27 decisions 3

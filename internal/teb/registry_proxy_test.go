@@ -509,3 +509,28 @@ func TestLoadLockfileAllowlistLargeAndErrors(t *testing.T) {
 		t.Fatal("unreadable lockfile: want error, got nil")
 	}
 }
+
+// TestRegistryEffectiveMode: the effective mode is the one production
+// enforces — private is always none, empty defaults to lockfile only
+// for a non-private data class (F58a review minor 4).
+func TestRegistryEffectiveMode(t *testing.T) {
+	for _, row := range []struct {
+		cfg  *teb.RegistryConfig
+		want string
+	}{
+		{nil, "none"},
+		{&teb.RegistryConfig{DataClass: "private"}, "none"},
+		{&teb.RegistryConfig{DataClass: "private", Mode: "lockfile"}, "none"},
+		{&teb.RegistryConfig{DataClass: "public"}, "lockfile"},
+		{&teb.RegistryConfig{DataClass: "public", Mode: "prefixes"}, "prefixes"},
+		{&teb.RegistryConfig{DataClass: "public", Mode: "none"}, "none"},
+		{&teb.RegistryConfig{Mode: " Lockfile "}, "lockfile"},
+	} {
+		if got := row.cfg.EffectiveMode(); got != row.want {
+			t.Errorf("EffectiveMode(%+v) = %q, want %q", row.cfg, got, row.want)
+		}
+		if enabled := row.cfg.Enabled(); enabled != (row.want == "lockfile" || row.want == "prefixes") {
+			t.Errorf("Enabled(%+v) = %v, want %v", row.cfg, enabled, row.want == "lockfile" || row.want == "prefixes")
+		}
+	}
+}

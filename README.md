@@ -72,7 +72,7 @@ The [self-development roadmap](docs/superpowers/plans/2026-10-07-self-developmen
 
 ### Grounded GitHub issue plans
 
-`run-gh-plan` without source flags keeps the v1 planning recipe. To create a v2 plan, supply an absolute local Git repository, its GitHub identity, a full commit SHA, exact context files and allowed paths, and validation commands as JSON argument arrays. For example, after configuring the existing model flags and mission:
+Before the first planning model call, a deterministic estimator records a shadow large-work verdict (`small`, `large` or `unknown`) as evidence for calibration; it runs in shadow mode and holds nothing, and `summa42-box large-work-report --mission <mission-id>` prints the estimates beside each case's recorded facts, with a case that has no record shown as a gap. `run-gh-plan` without source flags keeps the v1 planning recipe. To create a v2 plan, supply an absolute local Git repository, its GitHub identity, a full commit SHA, exact context files and allowed paths, and validation commands as JSON argument arrays. For example, after configuring the existing model flags and mission:
 
 ```bash
 ./bin/summa42-box run-gh-plan --mission <mission-id> \
