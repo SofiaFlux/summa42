@@ -1,18 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/project"
 	"github.com/SofiaFlux/summa42/internal/purpose"
+	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 )
 
@@ -57,6 +62,14 @@ func extractProjectFlag(args []string) (slug string, rest []string, err error) {
 // exactly the Project whose manifest was verified — no second, independent
 // lookup that could resolve the slug to a different Project.
 func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Config, slug string, once bool) (intake, pipeline, worker []string, projID domain.ID, err error) {
+	return manifestArgs(ctx, home, cfg, slug, once, true)
+}
+
+// manifestArgs is manifestArgsForProject with the base-commit resolution
+// switchable: intake and worker argv do not need the clone, so expanding
+// --project for those kinds must not fail on a missing base branch. Only
+// the pipeline argv carries --source-sha (F62).
+func manifestArgs(ctx context.Context, home string, cfg localconfig.Config, slug string, once, resolveBase bool) (intake, pipeline, worker []string, projID domain.ID, err error) {
 	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return nil, nil, nil, "", err
@@ -78,7 +91,94 @@ func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Co
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
+	if resolveBase {
+		// F62: the plan stage refuses without a pinned base commit, and
+		// the manifest names no commit, only a branch. Resolve the tip of
+		// base_branch in the local clone on every expansion, which is
+		// once per pass in every manifest loop; no fetch, no HEAD
+		// fallback. A missing branch or unreadable clone fails this
+		// Project's pass and no other.
+		gh := manifestGitHubRepo(m)
+		sha, err := resolveManifestBaseCommit(ctx, m.Project, gh)
+		if err != nil {
+			return nil, nil, nil, "", err
+		}
+		pipeline = append(pipeline, "--source-sha="+sha)
+	}
 	return intake, pipeline, worker, proj.ID, nil
+}
+
+// manifestGitHubRepo is the manifest's primary GitHub repository entry, the
+// one buildManifestArgs maps to the run-* flags, or nil when there is none.
+func manifestGitHubRepo(m project.Manifest) *project.RepositorySpec {
+	for i := range m.Repositories {
+		if m.Repositories[i].Host == project.HostGitHub {
+			return &m.Repositories[i]
+		}
+	}
+	return nil
+}
+
+// resolveManifestBaseCommit resolves refs/heads/<base_branch>^{commit} in
+// the repository's local_path. Keeping that clone's base_branch up to date
+// stays the Owner's job; this reads the local ref only.
+func resolveManifestBaseCommit(ctx context.Context, slug string, gh *project.RepositorySpec) (string, error) {
+	if gh == nil {
+		return "", fmt.Errorf("project %s manifest has no GitHub repository entry", slug)
+	}
+	branch := strings.TrimSpace(gh.BaseBranch)
+	ref := "refs/heads/" + branch
+	if branch == "" {
+		return "", fmt.Errorf("project %s manifest repository has no base_branch", slug)
+	}
+	if _, err := runManifestGit(ctx, gh.LocalPath, "check-ref-format", ref); err != nil {
+		return "", fmt.Errorf("project %s base_branch %q is not a valid branch name: %w", slug, branch, err)
+	}
+	out, err := runManifestGit(ctx, gh.LocalPath, "rev-parse", "--verify", ref+"^{commit}")
+	if err != nil {
+		return "", fmt.Errorf("project %s base branch %s in %s: %w", slug, branch, gh.LocalPath, err)
+	}
+	sha := strings.TrimSpace(out)
+	if !repoworkspace.FullCommit(sha) {
+		return "", fmt.Errorf("project %s base branch %s in %s resolved to %q, not a full commit", slug, branch, gh.LocalPath, sha)
+	}
+	return sha, nil
+}
+
+// runManifestGit runs one read-only git command in dir with the same
+// hardening as internal/repoworkspace's git calls: no hooks, no user or
+// system config, no replace objects, bounded time.
+func runManifestGit(ctx context.Context, dir string, args ...string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	full := append([]string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "gc.auto=0",
+		"-c", "maintenance.auto=false",
+		"-C", dir,
+	}, args...)
+	cmd := exec.CommandContext(runCtx, "git", full...)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if i := strings.IndexByte(detail, '\n'); i >= 0 {
+			detail = detail[:i]
+		}
+		if detail != "" {
+			return "", fmt.Errorf("git %s: %s", args[0], detail)
+		}
+		return "", fmt.Errorf("git %s: %w", args[0], err)
+	}
+	return stdout.String(), nil
 }
 
 // resolveManifestFlagArgs expands --project <slug> into the argv for kind
@@ -121,7 +221,7 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 	if err != nil {
 		return nil, fmt.Errorf("load initialized Collective: %w", err)
 	}
-	intake, pipeline, worker, projID, err := manifestArgsForProject(ctx, home, cfg, slug, once)
+	intake, pipeline, worker, projID, err := manifestArgs(ctx, home, cfg, slug, once, kind == "pipeline")
 	if err != nil {
 		return nil, err
 	}
@@ -177,13 +277,7 @@ func setFlagValue(argv []string, flagName, value string) []string {
 func buildManifestArgs(proj project.Project, m project.Manifest, missionID domain.ID, once bool) (intake, pipeline, worker []string, err error) {
 	// M2-T3 maps the primary GitHub repository entry to single-repo run-* flags;
 	// ADO worker wiring (M2-T4) and multi-repo serve loops (M2-T5) extend this.
-	var gh *project.RepositorySpec
-	for i := range m.Repositories {
-		if m.Repositories[i].Host == project.HostGitHub {
-			gh = &m.Repositories[i]
-			break
-		}
-	}
+	gh := manifestGitHubRepo(m)
 	if gh == nil {
 		return nil, nil, nil, fmt.Errorf("project %s manifest has no GitHub repository entry", m.Project)
 	}
