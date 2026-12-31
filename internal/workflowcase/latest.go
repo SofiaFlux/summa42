@@ -71,3 +71,49 @@ func requireLatestRevisionTx(ctx context.Context, tx *sql.Tx, c Case) error {
 	}
 	return rows.Err()
 }
+
+// OrphanedChildTasks lists the ELIGIBLE child Tasks, with idempotency keys that
+// start with keyPrefix, whose parent cannot run again: the parent has ended, or
+// it waits for work that is no longer the active work of a latest-revision case.
+// An empty parentTaskID or projectID does not filter; a projectID also admits
+// Tasks without a Project, as lease recovery does.
+func (s *Service) OrphanedChildTasks(ctx context.Context, keyPrefix string, parentTaskID, projectID domain.ID) ([]domain.ID, error) {
+	if s == nil || s.store == nil {
+		return nil, errors.New("workflow case service is not configured")
+	}
+	if keyPrefix == "" {
+		return nil, errors.New("child key prefix is required")
+	}
+	// A revision julianday cannot read compares as NULL, so its case stays live.
+	rows, err := s.store.DB().QueryContext(ctx, `
+		SELECT t.task_id FROM tasks t
+		JOIN tasks p ON p.task_id = t.parent_task_id
+		LEFT JOIN resource_envelopes e ON e.envelope_id = t.resource_envelope_id
+		WHERE t.state = ? AND substr(t.idempotency_key, 1, length(?)) = ?
+		  AND (? = '' OR p.task_id = ?)
+		  AND (? = '' OR COALESCE(NULLIF(t.project_id, ''), NULLIF(e.project_id, ''), '') IN ('', ?))
+		  AND p.state <> ?
+		  AND (p.state <> ? OR NOT EXISTS (
+			SELECT 1 FROM workflow_cases c
+			WHERE c.state = ? AND c.current_work_id = p.idempotency_key
+			  AND NOT EXISTS (
+				SELECT 1 FROM workflow_cases n
+				WHERE n.mission_id = c.mission_id AND n.source = c.source AND n.object_id = c.object_id
+				  AND julianday(n.revision_id) > julianday(c.revision_id))))
+		ORDER BY t.task_id`,
+		domain.TaskEligible, keyPrefix, keyPrefix, parentTaskID, parentTaskID, projectID, projectID,
+		domain.TaskExecuting, domain.TaskEligible, Active)
+	if err != nil {
+		return nil, fmt.Errorf("list orphaned child tasks: %w", err)
+	}
+	defer rows.Close()
+	var ids []domain.ID
+	for rows.Next() {
+		var id domain.ID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}

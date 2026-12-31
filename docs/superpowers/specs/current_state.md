@@ -45,8 +45,8 @@ beside structured case facts, counting a case without a record as a
 gap. Greenfield grounding (`F27`) pins the whole tree of an empty or
 scaffold-only repository under a separate snapshot schema, with the signed
 manifest's `sandbox.greenfield` mark as the authority and the pinned tree
-re-checked at implement, code review and publication. The C5 cards of the fix plan are merged except the follow-ups `F55` and `F56`; open
-for M1A are `F60` and `F61`
+re-checked at implement, code review and publication. The C5 cards of the fix plan are merged except the follow-up `F56`; open
+for M1A are `F60`, `F61` and `F63`
 (`docs/superpowers/review/fix-plan.md`).
 
 ```text
@@ -117,8 +117,8 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
   outside `internal` only when they are not part of the kernel.
 - **Fail closed (target rule; open fixes tracked in `fix-plan.md`).** Policy
   compile/evaluation errors, unreadable emergency state, unknown outcomes and
-  mismatched digests deny rather than default. Fail-open paths still open: config
-  errors ignored at review and publish (`F55`), a lost egress signal (`F59`), a
+  mismatched digests deny rather than default. Fail-open paths still open: a lost
+  egress signal (`F59`), a
   swallowed Project lookup at intake (`F30`) and board sync (`F33`). Errors are
   wrapped with `%w` (~1,000 sites); panics are limited to embedded data/ID
   invariants.
@@ -156,7 +156,8 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
    after trusted `git push` publication landed.
 2. **Projects partly wired (`F29`–`F33`, `F50`).** M2-T2…T5 shipped
    `summa42 project`, signed manifests, child envelopes and fair multi-Project
-   `serve`, and single-Project mode works. The worker is scoped to its Project and
+   `serve`, but in manifest mode the plan stage refuses for want of a base
+   commit, so no Project can plan (`F62`). The worker is scoped to its Project and
    private Projects never use fallback reviewers (`F05`–`F07`, merged). Still open:
    pipeline stages pick cases by Mission, not by Project (`F50`), long steps are cut
    by the pass timeout (`F32`), and `PAUSED` enforcement, legacy envelopes, the

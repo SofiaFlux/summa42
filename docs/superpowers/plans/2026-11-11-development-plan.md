@@ -792,6 +792,12 @@ Subscriptions (Q21): Gemini through `agy`, Claude, Copilot, Command Code on
 its Go plan, opencode on free models, Ollama locally; nothing is paid per token
 today, so every current profile is `PREPAID_QUOTA` and the price table, kept as
 data the Owner edits, starts with quota limits only.
+Follow-up work (Owner, 31 December 2026, [lessons](../research/2026-12-30-lessons-from-a-long-run.md)): a Task created by a schedule, a
+retry or an obligation names the case or Task that caused it, and its cost
+counts against that root as well. A bulk step states its largest follow-up
+cost before it starts. An alarm works on spend per hour. Tests to carry into
+M3-T2: `TestRetryCostCountsAgainstItsRootCase`,
+`TestSpendRateAlarmFiresWithinTheHour`.
 
 **M3-T2 `BUILD` `agent`: money ledger.** Depends: M3-T1 approved. Reservation
 before each model call in `internal/modelrun` callers, settlement from reported
@@ -1018,8 +1024,13 @@ issue is closed only after the merge commit is confirmed. If branch protection
 requires an approval from an identity other than the pull request's author, use
 an Owner-approved review identity or stay at A1; never weaken protection
 (roadmap stage 6).
+Measures (Owner, 31 December 2026, [lessons](../research/2026-12-30-lessons-from-a-long-run.md)): a Project manifest may name read-only
+measures. They are recorded before a merge or release and again after it, and
+the case closes only when they are compared. A measure that got worse reopens
+the case and suspends the delegation that allowed the merge.
 Tests: the five merge-gate tests of roadmap stage 6, plus
-`TestMergeWithoutDelegationWaitsForOwner`.
+`TestMergeWithoutDelegationWaitsForOwner` and
+`TestMergeThatLowersAMeasureReopensItsCase`.
 Done when (A2): three small changes in the Summa42 Project go from issue to
 merged without an Owner action, and one change to a protected path waits.
 
@@ -1044,6 +1055,11 @@ Detection rules for the first version (deterministic, over M4-T1 rows):
 | D3 | Cases of one class block at the same gate for the same reason, and the Owner unblocks them the same way | A manifest change (grant, limit or allowed path), shown as a diff. Proposal only |
 | D4 | An obligation was fulfilled by hand on time K times (needs M7-T3) | A Task template and the funding it would need. Proposal only |
 | D5 | Tasks of one class were completed by a model Attempt N times with passed verification, the same input shape and the same output shape (Q48) | A compiled script for that class: the script, a deterministic output contract and a regression suite built from those N Attempts' evidence. Proposal only (M6-T8) |
+
+An approval counts for D1 only when its effect survived a set time without a
+correction, a revert or a worse measure (M5-T4); a corrected one resets the
+count (Owner, 31 December 2026, [lessons](../research/2026-12-30-lessons-from-a-long-run.md)). The spec sets that time. Test to carry
+into M6-T2: `TestLaterCorrectedApprovalDoesNotCountForD1`.
 
 Only D2, and only for work that needs no approval today, can be adopted under
 a mandate. D1, D3, D4 and D5 always end as an Owner-signed packet: a
@@ -1186,6 +1202,8 @@ threshold in the Project manifest, and from then a breach raises a case in the
 `daas` Project. Remediation runs only inside granted authority. Wires
 `internal/invariant` and `internal/company`. Needs from the Owner: read access
 to the monitoring source and the list of datasets.
+These measures are also the ones a manifest may name for the comparison before
+and after a merge or release (M5-T4; Owner, 31 December 2026, [lessons](../research/2026-12-30-lessons-from-a-long-run.md)).
 
 **M7-T5 `DESIGN` then `BUILD`: support.** Intake reads the portal's request store (the
 contact form writes to the product database; a future API endpoint for data
