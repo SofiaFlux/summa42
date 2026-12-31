@@ -56,38 +56,55 @@ func (s *WebhookSender) Send(ctx context.Context, message string) (Outcome, erro
 	if err != nil {
 		return NotSent, err
 	}
+	// wait=true makes Discord confirm that the message was saved and return it;
+	// without it a message that was not saved is not reported as an error.
+	target, err := url.Parse(s.url)
+	if err != nil {
+		return NotSent, errors.New("build webhook request")
+	}
+	query := target.Query()
+	query.Set("wait", "true")
+	target.RawQuery = query.Encode()
 	var connected atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
-	request, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, s.url, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, target.String(), bytes.NewReader(body))
 	if err != nil {
 		return NotSent, errors.New("build webhook request")
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := s.client.Do(request)
+	// A redirect is refused: the host check covers only the configured address.
+	client := *s.client
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(request)
 	if err != nil {
 		// Until a connection is handed to the request (GotConn fires after
 		// dial, proxy and TLS setup), nothing of the request was written, so
 		// the failure carried nothing: a dial or DNS error, or a timeout or
-		// cancel while still connecting. The trace belongs to the request
-		// context, so a redirect inherits the flag: a failure after an earlier
-		// hop reached a connection stays Unknown. Anything later may have
-		// delivered the message before it failed.
+		// cancel while still connecting. Anything later may have delivered the
+		// message before it failed.
 		if !connected.Load() {
 			return NotSent, errors.New("webhook: could not connect")
 		}
 		return Unknown, errors.New("webhook: the request failed after it was sent")
 	}
 	defer response.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<16))
 	switch {
 	case response.StatusCode >= 200 && response.StatusCode < 300:
+		var saved struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&saved); err != nil || saved.ID == "" {
+			return Unknown, fmt.Errorf("webhook: receiver answered %d without a message ID", response.StatusCode)
+		}
 		return Delivered, nil
-	case response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500:
-		// The receiver answered that it did not take the message.
+	case response.StatusCode == http.StatusTooManyRequests:
 		return NotSent, fmt.Errorf("webhook: receiver answered %d", response.StatusCode)
+	case response.StatusCode >= 500:
+		// A gateway may answer this after it passed the request on.
+		return Unknown, fmt.Errorf("webhook: receiver answered %d", response.StatusCode)
 	default:
-		// A 4xx will not get better by itself (a deleted webhook, a bad
-		// request); it is not retried forever.
-		return Unknown, fmt.Errorf("webhook: receiver refused with %d", response.StatusCode)
+		// A redirect or a 4xx will not get better by itself (a deleted
+		// webhook, a bad request).
+		return Refused, fmt.Errorf("webhook: receiver refused with %d", response.StatusCode)
 	}
 }

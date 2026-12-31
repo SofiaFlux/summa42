@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/containment"
+	"github.com/SofiaFlux/summa42/internal/detection"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/execution"
 	"github.com/SofiaFlux/summa42/internal/resources"
@@ -228,5 +229,69 @@ func TestProxyUsageSinkSettleSurvivesCancelledContext(t *testing.T) {
 	}
 	if reservationState != string(domain.ReservationUnresolved) {
 		t.Fatalf("reservation state = %q, want UNRESOLVED for UNKNOWN settlement", reservationState)
+	}
+}
+
+// F59: a denied-egress containment signal must not be lost when the
+// client disconnects. The callers pass the request context; a cancelled
+// context used to fail the write while the dedup mark stayed, so every
+// later identical denial returned nil without writing.
+func TestEgressDeniedSignalSurvivesCancelledContext(t *testing.T) {
+	box, _, attempt, _ := openProxyUsageBox(t)
+	sink := box.ProxyUsageSink()
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sink.RecordEgressDenied(cancelled, attempt.ID, "evil.example.com", "disallowed route"); err != nil {
+		t.Fatalf("RecordEgressDenied on cancelled context: %v (signal would be lost)", err)
+	}
+	events, err := box.Containment.ListEvents(context.Background(), attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("containment events = %d, want 1 after cancelled-context denial", len(events))
+	}
+}
+
+// F59: when the signal write fails, the error is returned and the dedup
+// entry is taken back, so the next identical denial retries the write
+// instead of being swallowed as a duplicate.
+type failingContainmentApplier struct{ err error }
+
+func (f failingContainmentApplier) ApplySignal(context.Context, domain.ID, domain.ID, string, string, containment.LadderStep, map[string]any) error {
+	return f.err
+}
+
+func TestEgressDeniedFailedWriteIsRetried(t *testing.T) {
+	box, clk, attempt, _ := openProxyUsageBox(t)
+	sink := box.ProxyUsageSink()
+	ctx := context.Background()
+
+	realDetector := box.Detector
+	box.Detector = detection.NewDetector(box.Store, clk, failingContainmentApplier{err: errors.New("containment write failed")})
+	if err := sink.RecordEgressDenied(ctx, attempt.ID, "evil.example.com", "disallowed route"); err == nil {
+		t.Fatal("expected error when the signal write fails")
+	}
+	box.Detector = realDetector
+	if err := sink.RecordEgressDenied(ctx, attempt.ID, "evil.example.com", "disallowed route"); err != nil {
+		t.Fatalf("retry after failed write: %v", err)
+	}
+	events, err := box.Containment.ListEvents(ctx, attempt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("containment events = %d, want 1 after retried denial", len(events))
+	}
+}
+
+// F59: fail closed without a detector, as RecordFetchEvidence does
+// without a store. Returning nil would drop the escalation silently.
+func TestEgressDeniedWithoutDetectorIsAnError(t *testing.T) {
+	box, _, attempt, _ := openProxyUsageBox(t)
+	box.Detector = nil
+	if err := box.ProxyUsageSink().RecordEgressDenied(context.Background(), attempt.ID, "evil.example.com", "disallowed route"); err == nil {
+		t.Fatal("expected error when detector is not configured")
 	}
 }

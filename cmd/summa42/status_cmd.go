@@ -21,8 +21,15 @@ func newStatusCommand(api control.API, jsonOutput *bool) *cobra.Command {
 			if *jsonOutput {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(status)
 			}
-			_, err = fmt.Fprintf(cmd.OutOrStdout(), "Collective %s: %s\n", status.CollectiveID, status.State)
-			return err
+			out := cmd.OutOrStdout()
+			if _, err = fmt.Fprintf(out, "Collective %s: %s\n", status.CollectiveID, status.State); err != nil || status.UndeliveredCount == 0 {
+				return err
+			}
+			fmt.Fprintf(out, "%d notifications may not have reached you and are not sent again (latest %d):\n", status.UndeliveredCount, len(status.Undelivered))
+			for _, n := range status.Undelivered {
+				fmt.Fprintf(out, "  %s  %-7s  %s  %s\n", n.UpdatedAt, n.State, n.EventKey, n.LastError)
+			}
+			return nil
 		},
 	}
 }

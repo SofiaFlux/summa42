@@ -307,3 +307,94 @@ func TestBackupWhileBoxIsWriting(t *testing.T) {
 		t.Fatal("the writer wrote nothing; the test did not exercise a concurrent write")
 	}
 }
+
+func outboxStates(t *testing.T, databasePath string) map[string]string {
+	t.Helper()
+	store, err := state.Open(context.Background(), databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	rows, err := store.DB().Query(`SELECT event_key, state FROM notification_outbox`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	states := map[string]string{}
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			t.Fatal(err)
+		}
+		states[key] = value
+	}
+	return states
+}
+
+// A message that waited when the backup was taken may have been sent since, so
+// a restored Collective does not send it again.
+func TestRestoreDoesNotResendPendingNotifications(t *testing.T) {
+	home, cfg, _, publicKey, _ := backedUpCollective(t)
+	store, err := state.Open(context.Background(), cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"PENDING", "SENDING", "DELIVERED", "REFUSED"} {
+		if _, err := store.DB().Exec(`INSERT INTO notification_outbox (event_key, kind, message, state, created_at, updated_at) VALUES (?, 'frozen', 'm', ?, 't', 't')`, value, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.DB().Close()
+	directory := filepath.Join(t.TempDir(), "backup")
+	if output, err := runCLIOutput(t, "backup", "create", directory, "--home", home); err != nil {
+		t.Fatalf("backup create: %v\n%s", err, output)
+	}
+	target := filepath.Join(t.TempDir(), "restored")
+	if output, err := runCLIOutput(t, "backup", "restore", directory, "--into", target, "--owner-public-key", publicKey); err != nil {
+		t.Fatalf("backup restore: %v\n%s", err, output)
+	}
+	got := outboxStates(t, filepath.Join(target, "state", "summa42.db"))
+	for key, want := range map[string]string{"PENDING": "UNKNOWN", "SENDING": "UNKNOWN", "DELIVERED": "DELIVERED", "REFUSED": "REFUSED"} {
+		if got[key] != want {
+			t.Errorf("%s row after restore: %q, want %s", key, got[key], want)
+		}
+	}
+}
+
+func TestFailedBackupQueuesEvent(t *testing.T) {
+	home, cfg, directory, _, _ := backedUpCollective(t)
+	if got := outboxStates(t, cfg.DatabasePath); len(got) != 0 {
+		t.Fatalf("a successful backup queued an event: %v", got)
+	}
+	// The directory already holds a backup, so this one fails, twice.
+	for range 2 {
+		if _, err := runCLIOutput(t, "backup", "create", directory, "--home", home); err == nil {
+			t.Fatal("a backup into a used directory succeeded")
+		}
+	}
+	got := outboxStates(t, cfg.DatabasePath)
+	if len(got) != 1 {
+		t.Fatalf("events: %v, want one for the day", got)
+	}
+	for key, value := range got {
+		if !strings.HasPrefix(key, "backup-failed:") || !strings.HasSuffix(key, ":create") || value != "PENDING" {
+			t.Fatalf("event %s is %s", key, value)
+		}
+	}
+}
+
+func TestBackupWithoutOwnerKeyQueuesEvent(t *testing.T) {
+	home, cfg, directory, _, _ := backedUpCollective(t)
+	if _, err := runCLIOutput(t, "backup", "create", directory+"-2", "--home", home, "--owner-key", filepath.Join(home, "missing.key")); err == nil {
+		t.Fatal("a backup without the Owner key succeeded")
+	}
+	got := outboxStates(t, cfg.DatabasePath)
+	for key := range got {
+		if len(got) != 1 || !strings.HasSuffix(key, ":owner-key") {
+			t.Fatalf("events: %v", got)
+		}
+	}
+	if len(got) == 0 {
+		t.Fatal("the failure was not queued")
+	}
+}

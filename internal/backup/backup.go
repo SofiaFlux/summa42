@@ -411,6 +411,12 @@ func Restore(ctx context.Context, dir, home string, ownerPublicKey ed25519.Publi
 			_, err = tx.ExecContext(ctx, `INSERT INTO emergency_controls (singleton, break_glass_state, frozen_at, frozen_by_principal_id, freeze_reason, updated_at) VALUES (1, 'FROZEN', ?, ?, ?, ?)`,
 				stamp, manifest.OwnerPrincipalID, reason, stamp)
 		}
+		if err != nil {
+			return err
+		}
+		// A notification that waited at backup time may have been sent since.
+		// Nothing is sent again from restored state.
+		_, err = tx.ExecContext(ctx, `UPDATE notification_outbox SET state = 'UNKNOWN', last_error = 'restored from a backup; it may have been sent already', updated_at = ? WHERE state IN ('PENDING', 'SENDING')`, stamp)
 		return err
 	})
 	if err != nil {

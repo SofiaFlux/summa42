@@ -156,8 +156,10 @@ func (s *proxyUsageStore) SettleRequest(ctx context.Context, attemptID, reservat
 }
 
 func (s *proxyUsageStore) RecordEgressDenied(ctx context.Context, attemptID domain.ID, host, reason string) error {
-	if s == nil || s.box == nil || s.box.Detector == nil {
-		return nil
+	// F59: fail closed without a detector, as RecordFetchEvidence does
+	// without a store. Returning nil would drop the escalation silently.
+	if s == nil || s.box == nil || s.box.Detector == nil || s.box.Store == nil {
+		return errors.New("egress denial detector is not configured")
 	}
 	key := deniedKey{attemptID: attemptID, host: strings.ToLower(strings.TrimSpace(host)), reason: strings.TrimSpace(reason)}
 	s.mu.Lock()
@@ -165,14 +167,37 @@ func (s *proxyUsageStore) RecordEgressDenied(ctx context.Context, attemptID doma
 		s.mu.Unlock()
 		return nil
 	}
+	// Mark before the write, so two identical denials at the same time
+	// escalate containment once, not twice.
 	s.denied[key] = struct{}{}
 	s.mu.Unlock()
 
+	// F59: the signal must survive client disconnect. Callers pass the
+	// request context; writing on it lost the escalation when the
+	// client went away, and the dedup mark then swallowed every later
+	// identical denial. Detach from caller cancellation (values kept)
+	// and bound the write, as SettleRequest does.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
 	var taskID domain.ID
 	if err := s.box.Store.DB().QueryRowContext(ctx, `SELECT task_id FROM attempts WHERE attempt_id = ?`, attemptID).Scan(&taskID); err != nil {
+		s.forgetDenied(key)
 		return err
 	}
-	return s.box.Detector.ReportSandboxBoundaryViolation(ctx, attemptID, taskID, host, reason)
+	if err := s.box.Detector.ReportSandboxBoundaryViolation(ctx, attemptID, taskID, host, reason); err != nil {
+		// Take the dedup entry back so the next identical denial
+		// retries the write instead of being swallowed as a duplicate.
+		s.forgetDenied(key)
+		return err
+	}
+	return nil
+}
+
+func (s *proxyUsageStore) forgetDenied(key deniedKey) {
+	s.mu.Lock()
+	delete(s.denied, key)
+	s.mu.Unlock()
 }
 
 func (s *proxyUsageStore) RecordFetchEvidence(ctx context.Context, attemptID domain.ID, ev teb.FetchEvidence) error {
