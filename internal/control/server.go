@@ -37,7 +37,8 @@ type StatusDTO struct {
 }
 
 // UndeliveredNotificationDTO is a notification whose arrival is not known
-// (UNKNOWN) or that the receiver refused (REFUSED). The Box sends neither again.
+// (UNKNOWN) or that the receiver refused (REFUSED): the Box sends neither again.
+// One that is PENDING failed its last try and waits for the next.
 type UndeliveredNotificationDTO struct {
 	EventKey  string `json:"event_key"`
 	Kind      string `json:"kind"`
@@ -207,6 +208,7 @@ type Dependencies struct {
 	FieldObserver FieldObserver
 	Experience    ExperienceService
 	Shutdown      ShutdownService
+	Notifications NotificationService
 }
 
 type ServerConfig struct {
@@ -293,6 +295,7 @@ func NewServer(config ServerConfig, deps Dependencies) (*Server, error) {
 	mux.HandleFunc("POST /experience/proposals/{id}/evaluate", s.handleExperienceEvaluate)
 	mux.HandleFunc("GET /experience", s.handleExperienceList)
 	mux.HandleFunc("GET /experience/{id}", s.handleExperienceGet)
+	mux.HandleFunc("POST /notifications/settle", s.handleSettleNotification)
 	mux.HandleFunc("POST /shutdown", s.handleShutdown)
 	s.handler = s.authenticate(mux)
 	s.httpServer = &http.Server{Handler: s.handler}

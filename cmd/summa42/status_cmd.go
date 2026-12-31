@@ -25,7 +25,7 @@ func newStatusCommand(api control.API, jsonOutput *bool) *cobra.Command {
 			if _, err = fmt.Fprintf(out, "Collective %s: %s\n", status.CollectiveID, status.State); err != nil || status.UndeliveredCount == 0 {
 				return err
 			}
-			fmt.Fprintf(out, "%d notifications may not have reached you and are not sent again (latest %d):\n", status.UndeliveredCount, len(status.Undelivered))
+			fmt.Fprintf(out, "%d notifications may not have reached you; only the PENDING ones are tried again (latest %d):\n", status.UndeliveredCount, len(status.Undelivered))
 			for _, n := range status.Undelivered {
 				fmt.Fprintf(out, "  %s  %-7s  %s  %s\n", n.UpdatedAt, n.State, n.EventKey, n.LastError)
 			}

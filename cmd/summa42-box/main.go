@@ -209,6 +209,7 @@ func run(ctx context.Context) error {
 		Attempts:      box.Execution,
 		Operations:    box.Operations,
 		Shutdown:      box,
+		Notifications: notify.Settler{Store: box.Store, Clock: box.Clock, Execution: box.Execution, Operations: box.Operations},
 	})
 	if err != nil {
 		return fmt.Errorf("create control server: %w", err)

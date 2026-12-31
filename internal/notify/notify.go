@@ -10,6 +10,9 @@
 // controls. Message is the only place text is assembled, and it takes its
 // words from this file.
 //
+// Every message is an external operation (see boundary.go) except the two that
+// say the Collective stopped: it dispatches no operation then (directKinds).
+//
 // An event is delivered at most once. Events are queued under a key that names
 // what happened. A row is marked SENDING before the message leaves; if the
 // outcome of the send is not known (a timeout after the request went out, a
@@ -25,11 +28,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
+	"github.com/SofiaFlux/summa42/internal/emergency"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 )
 
@@ -82,30 +87,51 @@ func identifierText(value string) string {
 	return out.String()
 }
 
+// directKinds are the messages sent without an external operation. A frozen or
+// safe-mode Collective dispatches none, and these two say that it stopped. The
+// Owner allowed exactly these two on 2026-12-30 (F44 decision 9); their text is
+// fixed and names nothing. Adding a third needs a new Owner decision.
+var directKinds = map[string]bool{KindFrozen: true, KindSafeMode: true}
+
+// messageForms is the only source of message text. The words in braces are
+// replaced with identifiers.
+var messageForms = map[string]string{
+	KindApprovalWaiting: "Summa42: approval {subject} is waiting ({object}). Run: summa42 approvals",
+	KindCaseBlocked:     "Summa42: case {subject} for {object} is held ({code}). Run: summa42 case report {subject}",
+	KindCaseReady:       "Summa42: case {subject} for {object} has a draft pull request ready for your review.",
+	KindFrozen:          "Summa42: break glass is FROZEN. No work starts until: summa42 emergency resume",
+	KindSafeMode:        "Summa42: the dead man switch is in SAFE MODE. New work waits for: summa42 emergency heartbeat",
+	KindSafeModeSoon:    "Summa42: safe mode begins at {code} unless you run: summa42 emergency heartbeat",
+	KindBudgetLow:       "Summa42: envelope {subject} has used {code} percent of its limit. Run: summa42 envelope list",
+	KindContained:       "Summa42: attempt {subject} was contained ({code}).",
+	KindBackupFailed:    "Summa42: a backup failed ({code}). Run it again to see the error: summa42 backup create <directory>",
+}
+
 // Message is the text sent for an event.
 func (e Event) Message() string {
-	subject, object := identifierText(e.Subject), identifierText(e.Object)
-	switch e.Kind {
-	case KindApprovalWaiting:
-		return fmt.Sprintf("Summa42: approval %s is waiting (%s). Run: summa42 approvals", subject, object)
-	case KindCaseBlocked:
-		return fmt.Sprintf("Summa42: case %s for %s is held (%s). Run: summa42 case report %s", subject, object, identifierText(e.Code), subject)
-	case KindCaseReady:
-		return fmt.Sprintf("Summa42: case %s for %s has a draft pull request ready for your review.", subject, object)
-	case KindFrozen:
-		return "Summa42: break glass is FROZEN. No work starts until: summa42 emergency resume"
-	case KindSafeMode:
-		return "Summa42: the dead man switch is in SAFE MODE. New work waits for: summa42 emergency heartbeat"
-	case KindSafeModeSoon:
-		return fmt.Sprintf("Summa42: safe mode begins at %s unless you run: summa42 emergency heartbeat", identifierText(e.Code))
-	case KindBudgetLow:
-		return fmt.Sprintf("Summa42: envelope %s has used %s percent of its limit. Run: summa42 envelope list", subject, identifierText(e.Code))
-	case KindContained:
-		return fmt.Sprintf("Summa42: attempt %s was contained (%s).", subject, identifierText(e.Code))
-	case KindBackupFailed:
-		return fmt.Sprintf("Summa42: a backup failed (%s). Run it again to see the error: summa42 backup create <directory>", identifierText(e.Code))
+	form, known := messageForms[e.Kind]
+	if !known {
+		return "Summa42: an event of an unknown kind was recorded."
 	}
-	return "Summa42: an event of an unknown kind was recorded."
+	return strings.NewReplacer("{subject}", identifierText(e.Subject), "{object}", identifierText(e.Object), "{code}", identifierText(e.Code)).Replace(form)
+}
+
+var messagePatterns = func() map[string]*regexp.Regexp {
+	patterns := map[string]*regexp.Regexp{}
+	for kind, form := range messageForms {
+		pattern := regexp.QuoteMeta(form)
+		for _, word := range []string{"{subject}", "{object}", "{code}"} {
+			pattern = strings.ReplaceAll(pattern, regexp.QuoteMeta(word), `[A-Za-z0-9_./#:-]{0,120}`)
+		}
+		patterns[kind] = regexp.MustCompile(`\A` + pattern + `\z`)
+	}
+	return patterns
+}()
+
+// fromClosedList reports whether Message could have built this text.
+func fromClosedList(kind, message string) bool {
+	pattern := messagePatterns[kind]
+	return pattern != nil && pattern.MatchString(message)
 }
 
 // BackupFailed is the event for a failed backup step, once per UTC day. It is
@@ -151,7 +177,11 @@ func Collect(ctx context.Context, store *state.Store, now time.Time) ([]Event, e
 	db := store.DB()
 	var events []Event
 
-	rows, err := db.QueryContext(ctx, `SELECT approval_id, subject_kind FROM approval_requests WHERE state = 'PENDING' ORDER BY created_at`)
+	rows, err := db.QueryContext(ctx, `
+		SELECT approval_id, subject_kind FROM approval_requests r
+		WHERE state = 'PENDING' AND NOT EXISTS (
+			SELECT 1 FROM external_operations o WHERE o.approval_id = r.approval_id AND o.provider = ?)
+		ORDER BY created_at`, ProviderName) // a message about a message would never end
 	if err != nil {
 		return nil, fmt.Errorf("notify: pending approvals: %w", err)
 	}
@@ -281,9 +311,10 @@ const (
 	Refused
 )
 
-// Sender delivers one message to the Owner.
+// Sender delivers one message to the Owner. The text it returns is the
+// receiver's ID of a delivered message.
 type Sender interface {
-	Send(ctx context.Context, message string) (Outcome, error)
+	Send(ctx context.Context, message string) (Outcome, string, error)
 }
 
 // Outbox is the durable queue of notifications.
@@ -322,7 +353,8 @@ type DeliveryResult struct {
 	Delivered, NotSent, Unknown, Refused int
 }
 
-// UndeliveredMessage is an outbox row the Owner may never have received.
+// UndeliveredMessage is an outbox row the Owner may never have received: it is
+// UNKNOWN or REFUSED, or PENDING after a try that failed.
 type UndeliveredMessage struct {
 	Key, Kind, State, UpdatedAt, LastError string
 }
@@ -330,13 +362,14 @@ type UndeliveredMessage struct {
 // undeliveredShown bounds the rows Undelivered returns.
 const undeliveredShown = 20
 
-// Undelivered returns the latest messages in UNKNOWN or REFUSED, newest first,
-// and how many there are in all.
+// Undelivered returns the latest such messages, newest first, and how many
+// there are in all. A PENDING one says why nothing goes out, for example that
+// the budget for notifications is used up.
 func Undelivered(ctx context.Context, store *state.Store) (latest []UndeliveredMessage, total int, err error) {
 	if store == nil {
 		return nil, 0, errors.New("notify: store is required")
 	}
-	const from = ` FROM notification_outbox WHERE state IN ('UNKNOWN', 'REFUSED')`
+	const from = ` FROM notification_outbox WHERE state IN ('UNKNOWN', 'REFUSED') OR (state = 'PENDING' AND last_error <> '')`
 	if err := store.DB().QueryRowContext(ctx, `SELECT count(*)`+from).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("notify: count undelivered: %w", err)
 	}
@@ -355,79 +388,190 @@ func Undelivered(ctx context.Context, store *state.Store) (latest []UndeliveredM
 	return latest, total, rows.Err()
 }
 
-// Deliver sends the pending messages, oldest first. A row left SENDING by an
-// earlier run that did not finish is settled as UNKNOWN first: whether that
-// message arrived is not known, so it is not sent again.
-func (o *Outbox) Deliver(ctx context.Context, sender Sender) (DeliveryResult, error) {
+// Deliver sends the pending messages: first the two direct kinds, then the
+// others through the boundary, oldest first. It stops at the first message that
+// is not delivered: the channel is in trouble, and the others are not spent on
+// it. While the emergency controls refuse external operations the others wait.
+func (o *Outbox) Deliver(ctx context.Context, sender Sender, boundary *Boundary) (DeliveryResult, error) {
 	var result DeliveryResult
-	if sender == nil {
-		return result, errors.New("notify: sender is required")
+	if sender == nil || boundary == nil {
+		return result, errors.New("notify: sender and boundary are required")
 	}
-	db := o.store.DB()
-	stamp := func() string { return domain.FormatTime(o.clock.Now()) }
-	if _, err := db.ExecContext(ctx, `UPDATE notification_outbox SET state = 'UNKNOWN', last_error = 'interrupted while sending', updated_at = ? WHERE state = 'SENDING'`, stamp()); err != nil {
-		return result, fmt.Errorf("notify: settle interrupted sends: %w", err)
-	}
-	type pending struct{ key, message string }
-	rows, err := db.QueryContext(ctx, `SELECT event_key, message FROM notification_outbox WHERE state = 'PENDING' ORDER BY created_at, event_key LIMIT 50`)
-	if err != nil {
-		return result, fmt.Errorf("notify: read outbox: %w", err)
-	}
-	var queue []pending
-	for rows.Next() {
-		var item pending
-		if err := rows.Scan(&item.key, &item.message); err != nil {
-			rows.Close()
-			return result, err
-		}
-		queue = append(queue, item)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
+	if err := o.recoverInterrupted(ctx); err != nil {
 		return result, err
 	}
-	for _, item := range queue {
+	direct, err := o.read(ctx, `state = 'PENDING' AND kind IN (?, ?)`, KindFrozen, KindSafeMode)
+	if err != nil {
+		return result, err
+	}
+	for _, item := range direct {
 		if ctx.Err() != nil {
 			return result, ctx.Err()
 		}
-		claimed, err := db.ExecContext(ctx, `UPDATE notification_outbox SET state = 'SENDING', attempts = attempts + 1, updated_at = ? WHERE event_key = ? AND state = 'PENDING'`, stamp(), item.key)
-		if err != nil {
-			return result, fmt.Errorf("notify: claim %s: %w", item.key, err)
+		if err := o.move(ctx, item.EventKey, "PENDING", "SENDING", ""); err != nil {
+			return result, err
 		}
-		if n, _ := claimed.RowsAffected(); n == 0 {
-			continue // another process took it
+		next, detail := "REFUSED", "the message is not from the closed list"
+		if directKinds[item.Kind] && fromClosedList(item.Kind, item.Message) {
+			outcome, _, sendErr := sender.Send(ctx, item.Message)
+			if next, detail = outcome.rowState(), ""; sendErr != nil {
+				detail = oneLineError(sendErr)
+			}
 		}
-		outcome, sendErr := sender.Send(ctx, item.message)
-		next, detail := "DELIVERED", ""
-		switch outcome {
-		case Delivered:
-			result.Delivered++
-		case NotSent:
-			next = "PENDING"
-			result.NotSent++
-		case Refused:
-			next = "REFUSED"
-			result.Refused++
-		default:
-			next = "UNKNOWN"
-			result.Unknown++
+		if err := o.move(ctx, item.EventKey, "SENDING", next, detail); err != nil {
+			return result, err
 		}
-		if sendErr != nil {
-			detail = oneLineError(sendErr)
-		}
-		// The settle must not be lost to a cancelled context: the send happened.
-		settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		_, err = db.ExecContext(settleCtx, `UPDATE notification_outbox SET state = ?, last_error = ?, updated_at = ? WHERE event_key = ? AND state = 'SENDING'`, next, detail, stamp(), item.key)
-		cancel()
-		if err != nil {
-			return result, fmt.Errorf("notify: settle %s: %w", item.key, err)
-		}
-		if outcome != Delivered {
-			// The channel is in trouble; do not spend the other messages on it.
+		if result.count(next); next != "DELIVERED" {
 			return result, nil
 		}
 	}
-	return result, nil
+
+	err = boundary.Emergency.CheckExecutionAllowed(ctx, "external_operation")
+	if errors.Is(err, emergency.ErrBreakGlassFrozen) || errors.Is(err, emergency.ErrSafeModeRestricted) {
+		return result, nil
+	}
+	if err != nil {
+		return result, fmt.Errorf("notify: emergency state: %w", err)
+	}
+	queue, err := o.read(ctx, `state = 'PENDING' AND kind NOT IN (?, ?)`, KindFrozen, KindSafeMode)
+	if err != nil {
+		return result, err
+	}
+	// A delivered message whose Task was not closed: a crash, a freeze right
+	// after the send, or the Owner's answer. Nothing is sent for these.
+	unclosed, err := o.read(ctx, `state = 'DELIVERED' AND EXISTS (SELECT 1 FROM tasks t
+		JOIN external_operations e ON e.task_id = t.task_id AND e.state = 'CONFIRMED_EFFECT'
+		WHERE t.idempotency_key = 'notify:' || event_key AND t.state IN ('ELIGIBLE', 'EXECUTING', 'AWAITING_VERIFICATION'))`)
+	if err != nil {
+		return result, err
+	}
+	// One that cannot be closed is reported, but does not hold up the others.
+	var closeErrs []error
+	for _, item := range unclosed {
+		if _, _, err := boundary.send(ctx, item, func() error { return errors.New("the message was delivered already") }); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("notify: close the Task of %s: %w", item.EventKey, err))
+		}
+	}
+	return result, errors.Join(o.deliverQueue(ctx, queue, boundary, &result), errors.Join(closeErrs...))
+}
+
+// deliverQueue sends messages through the boundary until one is not delivered.
+func (o *Outbox) deliverQueue(ctx context.Context, queue []Intent, boundary *Boundary, result *DeliveryResult) error {
+	for _, item := range queue {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		from := "PENDING"
+		next, detail := "REFUSED", "the message is not from the closed list"
+		var sendErr error
+		if fromClosedList(item.Kind, item.Message) {
+			next, detail, sendErr = boundary.send(ctx, item, func() error {
+				err := o.move(ctx, item.EventKey, "PENDING", "SENDING", "")
+				if err == nil {
+					from = "SENDING"
+				}
+				return err
+			})
+		}
+		if next == "" {
+			next, detail = "PENDING", oneLineError(sendErr)
+		}
+		if err := o.move(ctx, item.EventKey, from, next, detail); err != nil {
+			return err
+		}
+		if result.count(next); sendErr != nil {
+			return fmt.Errorf("notify: send %s: %w", item.EventKey, sendErr)
+		}
+		if next != "DELIVERED" {
+			return nil
+		}
+	}
+	return nil
+}
+
+// recoverInterrupted settles rows an earlier run left SENDING. With an
+// operation the row takes its state. Without one the message went the direct
+// way: whether it arrived is not known, so it is not sent again.
+func (o *Outbox) recoverInterrupted(ctx context.Context) error {
+	rows, err := o.read(ctx, `state = 'SENDING'`)
+	if err != nil {
+		return err
+	}
+	for _, item := range rows {
+		op, found, err := latestOperation(ctx, o.store, item.EventKey)
+		if err != nil {
+			return fmt.Errorf("notify: operation of %s: %w", item.EventKey, err)
+		}
+		next, detail := "UNKNOWN", "interrupted while sending"
+		if found {
+			next, detail = rowFor(op)
+		}
+		if err := o.move(ctx, item.EventKey, "SENDING", next, detail); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// read returns the oldest rows that match a condition written in this file.
+func (o *Outbox) read(ctx context.Context, where string, args ...any) ([]Intent, error) {
+	rows, err := o.store.DB().QueryContext(ctx, `SELECT event_key, kind, message FROM notification_outbox WHERE `+where+` ORDER BY created_at, event_key LIMIT 50`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("notify: read outbox: %w", err)
+	}
+	defer rows.Close()
+	var items []Intent
+	for rows.Next() {
+		var item Intent
+		if err := rows.Scan(&item.EventKey, &item.Kind, &item.Message); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+// move changes the state of one row, and fails if another process already did.
+// Entering SENDING counts as an attempt. The write must not be lost to a
+// cancelled context: the message may have left.
+func (o *Outbox) move(ctx context.Context, eventKey, from, to, detail string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	result, err := o.store.DB().ExecContext(ctx, `UPDATE notification_outbox
+		SET state = ?, last_error = ?, updated_at = ?, attempts = attempts + (? = 'SENDING')
+		WHERE event_key = ? AND state = ?`, to, detail, domain.FormatTime(o.clock.Now()), to, eventKey, from)
+	if err != nil {
+		return fmt.Errorf("notify: mark %s %s: %w", eventKey, to, err)
+	}
+	if changed, _ := result.RowsAffected(); changed != 1 {
+		return fmt.Errorf("notify: %s is no longer %s; is a second notifier running?", eventKey, from)
+	}
+	return nil
+}
+
+func (outcome Outcome) rowState() string {
+	switch outcome {
+	case Delivered:
+		return "DELIVERED"
+	case NotSent:
+		return "PENDING"
+	case Refused:
+		return "REFUSED"
+	}
+	return "UNKNOWN"
+}
+
+func (r *DeliveryResult) count(rowState string) {
+	switch rowState {
+	case "DELIVERED":
+		r.Delivered++
+	case "PENDING":
+		r.NotSent++
+	case "REFUSED":
+		r.Refused++
+	default:
+		r.Unknown++
+	}
 }
 
 func oneLineError(err error) string {

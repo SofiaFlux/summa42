@@ -31,7 +31,7 @@ type recordingSender struct {
 	sent     []string
 }
 
-func (s *recordingSender) Send(_ context.Context, message string) (Outcome, error) {
+func (s *recordingSender) Send(_ context.Context, message string) (Outcome, string, error) {
 	s.sent = append(s.sent, message)
 	outcome := Delivered
 	if len(s.outcomes) > 0 {
@@ -41,9 +41,19 @@ func (s *recordingSender) Send(_ context.Context, message string) (Outcome, erro
 		}
 	}
 	if outcome != Delivered {
-		return outcome, errors.New("send failed")
+		return outcome, "", errors.New("send failed")
 	}
-	return outcome, nil
+	return outcome, "id", nil
+}
+
+// stopped is the boundary of a frozen Collective: only the direct messages
+// leave. cmd/summa42-box tests the boundary with the real services.
+var stopped = &Boundary{Emergency: frozenGate{}}
+
+type frozenGate struct{}
+
+func (frozenGate) CheckExecutionAllowed(context.Context, string) error {
+	return emergency.ErrBreakGlassFrozen
 }
 
 func newOutbox(t *testing.T) (*Outbox, *state.Store, *testutil.Clock) {
@@ -66,7 +76,7 @@ func rowState(t *testing.T, store *state.Store, key string) (string, int) {
 func TestEventIsDeliveredOnce(t *testing.T) {
 	outbox, store, _ := newOutbox(t)
 	ctx := context.Background()
-	event := Event{Key: "approval:approval_1", Kind: KindApprovalWaiting, Subject: "approval_1", Object: "external_operation"}
+	event := Event{Key: "frozen:t1", Kind: KindFrozen}
 	if added, err := outbox.Enqueue(ctx, []Event{event}); err != nil || added != 1 {
 		t.Fatalf("first enqueue: %d %v", added, err)
 	}
@@ -75,19 +85,19 @@ func TestEventIsDeliveredOnce(t *testing.T) {
 		t.Fatalf("repeated enqueue: %d %v", added, err)
 	}
 	sender := &recordingSender{}
-	if result, err := outbox.Deliver(ctx, sender); err != nil || result.Delivered != 1 {
+	if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result.Delivered != 1 {
 		t.Fatalf("deliver: %+v %v", result, err)
 	}
-	if result, err := outbox.Deliver(ctx, sender); err != nil || result != (DeliveryResult{}) {
+	if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result != (DeliveryResult{}) {
 		t.Fatalf("second deliver: %+v %v", result, err)
 	}
 	if _, err := outbox.Enqueue(ctx, []Event{event}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := outbox.Deliver(ctx, sender); err != nil {
+	if _, err := outbox.Deliver(ctx, sender, stopped); err != nil {
 		t.Fatal(err)
 	}
-	if len(sender.sent) != 1 || !strings.Contains(sender.sent[0], "approval_1") {
+	if len(sender.sent) != 1 || !strings.Contains(sender.sent[0], "FROZEN") {
 		t.Fatalf("sent %d messages: %q", len(sender.sent), sender.sent)
 	}
 	if got, attempts := rowState(t, store, event.Key); got != "DELIVERED" || attempts != 1 {
@@ -106,7 +116,7 @@ func TestSenderFailureKeepsOutboxRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	sender := &recordingSender{outcomes: []Outcome{NotSent}}
-	result, err := outbox.Deliver(ctx, sender)
+	result, err := outbox.Deliver(ctx, sender, stopped)
 	if err != nil || result.NotSent != 1 || result.Delivered != 0 {
 		t.Fatalf("deliver while the channel is down: %+v %v", result, err)
 	}
@@ -123,7 +133,7 @@ func TestSenderFailureKeepsOutboxRow(t *testing.T) {
 		t.Fatalf("the failure was not recorded: %q %v", lastError, err)
 	}
 	sender.outcomes = nil
-	if result, err := outbox.Deliver(ctx, sender); err != nil || result.Delivered != 2 {
+	if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result.Delivered != 2 {
 		t.Fatalf("deliver after the channel recovered: %+v %v", result, err)
 	}
 }
@@ -137,10 +147,10 @@ func TestUnknownOutcomeIsNotSentAgain(t *testing.T) {
 	sender := &recordingSender{outcomes: []Outcome{Unknown, Delivered}}
 	// The channel is in doubt after an unknown outcome, so the pass ends there
 	// and the next message waits for the next pass.
-	if result, err := outbox.Deliver(ctx, sender); err != nil || result != (DeliveryResult{Unknown: 1}) {
+	if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result != (DeliveryResult{Unknown: 1}) {
 		t.Fatalf("deliver: %+v %v", result, err)
 	}
-	if result, err := outbox.Deliver(ctx, sender); err != nil || result != (DeliveryResult{Delivered: 1}) {
+	if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result != (DeliveryResult{Delivered: 1}) {
 		t.Fatalf("next pass: %+v %v", result, err)
 	}
 	// A send interrupted by a crash is in the same position.
@@ -151,7 +161,7 @@ func TestUnknownOutcomeIsNotSentAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := len(sender.sent)
-	if result, err := outbox.Deliver(ctx, sender); err != nil || result != (DeliveryResult{}) {
+	if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result != (DeliveryResult{}) {
 		t.Fatalf("deliver after an unknown outcome: %+v %v", result, err)
 	}
 	if len(sender.sent) != before {
@@ -374,7 +384,7 @@ func TestDiscordSenderOutcomes(t *testing.T) {
 	sender := &WebhookSender{url: secret, client: server.Client()}
 	ctx := context.Background()
 
-	outcome, err := sender.Send(ctx, "Summa42: hello @everyone")
+	outcome, _, err := sender.Send(ctx, "Summa42: hello @everyone")
 	if outcome != Delivered || err != nil {
 		t.Fatalf("200 with a message ID: %v %v", outcome, err)
 	}
@@ -392,7 +402,7 @@ func TestDiscordSenderOutcomes(t *testing.T) {
 
 	for code, want := range map[int]Outcome{204: Unknown, 429: NotSent, 500: Unknown, 502: Unknown, 503: Unknown, 404: Refused, 400: Refused} {
 		status = code
-		outcome, err := sender.Send(ctx, "x")
+		outcome, _, err := sender.Send(ctx, "x")
 		if outcome != want || err == nil {
 			t.Errorf("status %d: outcome %v err %v, want %v", code, outcome, err, want)
 		}
@@ -404,7 +414,7 @@ func TestDiscordSenderOutcomes(t *testing.T) {
 	// A 200 that names no message proves nothing.
 	for _, answer = range []string{"", "{}", `{"id":""}`, "<html>"} {
 		status = http.StatusOK
-		if outcome, err := sender.Send(ctx, "x"); outcome != Unknown || err == nil {
+		if outcome, _, err := sender.Send(ctx, "x"); outcome != Unknown || err == nil {
 			t.Errorf("200 with body %q: %v %v, want Unknown", answer, outcome, err)
 		}
 	}
@@ -417,14 +427,14 @@ func TestDiscordSenderOutcomes(t *testing.T) {
 		connection.Close()
 	}))
 	defer dropping.Close()
-	outcome, err = (&WebhookSender{url: dropping.URL + "/api/webhooks/1/secret-token", client: dropping.Client()}).Send(ctx, "x")
+	outcome, _, err = (&WebhookSender{url: dropping.URL + "/api/webhooks/1/secret-token", client: dropping.Client()}).Send(ctx, "x")
 	if outcome != Unknown || err == nil || strings.Contains(err.Error(), "secret-token") {
 		t.Fatalf("dropped connection: %v %v", outcome, err)
 	}
 
 	// Nothing listens: the message cannot have arrived.
 	server.Close()
-	outcome, err = sender.Send(ctx, "x")
+	outcome, _, err = sender.Send(ctx, "x")
 	if outcome != NotSent || err == nil || strings.Contains(err.Error(), "secret-token") {
 		t.Fatalf("no listener: %v %v", outcome, err)
 	}
@@ -437,7 +447,7 @@ func TestDiscordSenderTimeoutWhileDialingIsNotSent(t *testing.T) {
 		return nil, ctx.Err()
 	}}
 	sender := &WebhookSender{url: "https://discord.com/api/webhooks/1/secret-token", client: &http.Client{Transport: blackhole, Timeout: 100 * time.Millisecond}}
-	outcome, err := sender.Send(context.Background(), "x")
+	outcome, _, err := sender.Send(context.Background(), "x")
 	if outcome != NotSent || err == nil || strings.Contains(err.Error(), "secret-token") {
 		t.Fatalf("client timeout while dialing: %v %v", outcome, err)
 	}
@@ -445,7 +455,7 @@ func TestDiscordSenderTimeoutWhileDialingIsNotSent(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
 	sender.client.Timeout = 0
-	outcome, err = sender.Send(ctx, "x")
+	outcome, _, err = sender.Send(ctx, "x")
 	if outcome != NotSent || err == nil {
 		t.Fatalf("cancel while dialing: %v %v", outcome, err)
 	}
@@ -465,7 +475,7 @@ func TestDiscordSenderTimeoutAfterWriteIsUnknown(t *testing.T) {
 	client := server.Client()
 	client.Timeout = 300 * time.Millisecond
 	sender := &WebhookSender{url: server.URL + "/api/webhooks/1/secret-token", client: client}
-	outcome, err := sender.Send(context.Background(), "x")
+	outcome, _, err := sender.Send(context.Background(), "x")
 	if outcome != Unknown || err == nil || strings.Contains(err.Error(), "secret-token") {
 		t.Fatalf("timeout after the request was written: %v %v", outcome, err)
 	}
@@ -489,7 +499,7 @@ func TestDiscordSenderRefusesRedirect(t *testing.T) {
 		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, target.URL, code)
 		}))
-		outcome, err := (&WebhookSender{url: server.URL + "/api/webhooks/1/secret-token", client: server.Client()}).Send(context.Background(), "x")
+		outcome, _, err := (&WebhookSender{url: server.URL + "/api/webhooks/1/secret-token", client: server.Client()}).Send(context.Background(), "x")
 		server.Close()
 		if outcome != Refused || err == nil || strings.Contains(err.Error(), "secret-token") {
 			t.Errorf("redirect %d: %v %v, want Refused", code, outcome, err)
@@ -509,7 +519,7 @@ func TestRefusedMessageIsKeptAndShown(t *testing.T) {
 	sender := &recordingSender{outcomes: []Outcome{Refused, Unknown, Delivered}}
 	for i, want := range []DeliveryResult{{Refused: 1}, {Unknown: 1}, {Delivered: 1}, {}} {
 		clk.Advance(time.Minute)
-		if result, err := outbox.Deliver(ctx, sender); err != nil || result != want {
+		if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result != want {
 			t.Fatalf("pass %d: %+v %v, want %+v", i, result, err, want)
 		}
 	}
@@ -522,5 +532,64 @@ func TestRefusedMessageIsKeptAndShown(t *testing.T) {
 	}
 	if list[0].Key != "frozen:t2" || list[0].State != "UNKNOWN" || list[1].Key != "frozen:t1" || list[1].State != "REFUSED" || list[1].Kind != KindFrozen || list[1].UpdatedAt == "" {
 		t.Fatalf("undelivered, newest first: %+v", list)
+	}
+}
+
+func TestProviderRefusesTextOutsideClosedList(t *testing.T) {
+	provider := NewProvider(&recordingSender{})
+	for kind := range messageForms {
+		event := Event{Kind: kind, Subject: "case_1", Object: "o/r#1", Code: "80"}
+		if _, err := provider.CanonicalIntent(Intent{EventKey: "k", Kind: kind, Message: event.Message()}); err != nil {
+			t.Errorf("%s: its own message was refused: %v", kind, err)
+		}
+	}
+	good := Event{Kind: KindContained, Subject: "attempt_1", Code: "RESTRICTED"}.Message()
+	for name, intent := range map[string]Intent{
+		"free text":       {EventKey: "k", Kind: KindContained, Message: modelText},
+		"text after":      {EventKey: "k", Kind: KindContained, Message: good + " " + modelText},
+		"line after":      {EventKey: "k", Kind: KindContained, Message: good + "\n"},
+		"text inside":     {EventKey: "k", Kind: KindContained, Message: strings.Replace(good, "attempt_1", "a b", 1)},
+		"another kind":    {EventKey: "k", Kind: KindFrozen, Message: good},
+		"unknown kind":    {EventKey: "k", Kind: "x", Message: Event{Kind: "x"}.Message()},
+		"without its key": {Kind: KindContained, Message: good},
+	} {
+		if _, err := provider.CanonicalIntent(intent); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// The Owner allowed two messages past the boundary. This test fails when
+// somebody adds a third.
+func TestOnlyFrozenAndSafeModeGoDirect(t *testing.T) {
+	if len(directKinds) != 2 || !directKinds[KindFrozen] || !directKinds[KindSafeMode] {
+		t.Fatalf("direct kinds: %v; a third needs a new Owner decision (F44)", directKinds)
+	}
+	for kind := range directKinds {
+		if strings.Contains(messageForms[kind], "{") {
+			t.Errorf("%s: a direct message must be fixed text: %q", kind, messageForms[kind])
+		}
+	}
+	outbox, store, _ := newOutbox(t)
+	ctx := context.Background()
+	var events []Event
+	for kind := range messageForms {
+		events = append(events, Event{Key: kind, Kind: kind, Subject: "s", Object: "o", Code: "c"})
+	}
+	if _, err := outbox.Enqueue(ctx, events); err != nil {
+		t.Fatal(err)
+	}
+	sender := &recordingSender{}
+	if result, err := outbox.Deliver(ctx, sender, stopped); err != nil || result != (DeliveryResult{Delivered: 2}) {
+		t.Fatalf("deliver while frozen: %+v %v", result, err)
+	}
+	for kind := range messageForms {
+		want := "PENDING"
+		if directKinds[kind] {
+			want = "DELIVERED"
+		}
+		if got, _ := rowState(t, store, kind); got != want {
+			t.Errorf("%s: %s, want %s", kind, got, want)
+		}
 	}
 }

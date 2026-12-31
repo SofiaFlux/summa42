@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ type fakeControlAPI struct {
 	approveDigest           string
 	rejectCalls             int
 	feedbackEmitCalls       int
+	settled                 []string
 	feedbackObserveCalls    int
 	feedbackScanCalls       int
 	feedbackCandidateCalls  int
@@ -146,6 +148,10 @@ func (f *fakeControlAPI) FeedbackInspect(context.Context, domain.ID) (control.Fe
 	local := control.FeedbackCandidateDTO{ID: "feedback-1", State: domain.FeedbackStateSanitized, Category: "TEST", ObservedBehavior: "local-only"}
 	exported := control.SanitizedFeedbackDTO{ID: "sanitized-1", CandidateID: "feedback-1", ContentJSON: "{\"category\":\"TEST\"}", Fingerprint: "fp"}
 	return control.FeedbackInspectDTO{LocalCandidate: &local, ExportArtifact: &exported}, nil
+}
+func (f *fakeControlAPI) SettleNotification(_ context.Context, eventKey string, arrived bool) error {
+	f.settled = append(f.settled, fmt.Sprintf("%s %t", eventKey, arrived))
+	return nil
 }
 func (f *fakeControlAPI) FeedbackEmit(context.Context, domain.ID) (control.FeedbackEmitDTO, error) {
 	f.feedbackEmitCalls++
