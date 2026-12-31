@@ -79,7 +79,7 @@ outdated entries came back into the product. The approval did not catch it, and 
 - A narrow exception is better than a wide one: see decision 9 in the `F44` note (`docs/superpowers/review/handover/F44.md`, #253).
 - Producer and tester as different agents with one narrow channel worked well. It supports M9-T6.
 
-## Question for the Owner
+## Owner decision
 
-May changes 1 to 3 go into the development plan (a protected file) as additions to M3-T1, M5-T4, M6-T1 and M7-T4? **Recommended: yes.** The
-smaller changes can wait until their cards are designed.
+31 December 2026: yes. Changes 1 to 3 are in the development plan (M3-T1, M5-T4, M6-T1 and M7-T4). The smaller changes wait until their
+cards are designed.
