@@ -123,6 +123,11 @@ A review of the whole repository on 2026-12-21 checked the cards that are left a
 in wave order. "2026-12-21 review" in a card's Findings line means that review; it has no C*.md file, so each card states
 its evidence itself.
 
+**Update 2026-12-30, `main` @ `923215c`** ([review](2026-12-30-review-since-ef729c6.md)): chain 1 is merged and F59 is in review.
+Next, in this order: **F62, F63**, then F30 and F50 (chain 3), then the table below. F62 comes first because without it no
+Project can plan. Large-work and ADO code waits until one real issue has gone through one Project. This order is a proposal
+until the Owner confirms it.
+
 | Order | Chain | Why |
 |---|---|---|
 | 1 | F55 → F28 → F26 (`S` part) → F58a (Part 1, also after F27) | Publish cannot know its mode while the config error is swallowed (F55). F28 fixes when the size limit may select push, and F26 then changes the limits. F58a reads F26's shared constant. |
@@ -134,7 +139,7 @@ its evidence itself.
 | 7 | F29, F31, F33, F36, F37, F39, F40, F43, F46, F47 | No dependency on an unmerged card. |
 
 - Need the Owner to merge (protected path, R5): F34, F35, F38, F41, F42.
-- Need a decision note before any code (S1): F26 (`O` part), F27, F44, F50, F61, and F58a Part 2 and F58b. None is recorded yet.
+- Need a decision note before any code (S1): F44, F61, and F58a Part 2 and F58b. The notes of F26, F27 and F50 are in `handover/`.
 - Not in parallel, because they change the same file: F29 with F32 (`serve.go`); F35 with F36 (`cmd/summa42-box/main.go`);
   F39 with F40 (`approval_gate.go`); F38 with F45 and F58a (`casereport/report.go`); F27, F29 and F58a (`planner.go`).
 - F30 and F50 each add a migration with the next free number, and F44 may need one: take the number when the branch is rebased.
@@ -760,6 +765,7 @@ its evidence itself.
 - After: F05 (merged in #204), F30. The backfill below reads the envelope's Project, which F30 corrects, and both cards change `observe.go`.
 - Priority: after F30, before the rest of Wave 5. F05 and F06 closed the scheduler half of C8.md:17; until this card is merged, a multi-Project `serve` can still mix cases of Projects that share a Mission.
 - Findings: PR #204 (F05) review, threads 14 and 25. No C8.md line: found while reviewing F05.
+- Decision note: `handover/F50.md` (2026-12-30). It wins over the text below: `workflow_cases.project_id` already exists (migration `00040`), so the migration only backfills it.
 - Problem: a pipeline scoped with `--project-id` scopes only its recover and worker stages. Triage-review, plan, plan-review, implement, code-review and publish pick cases by Mission (`workflowcase.Service.ListActive` and the other list methods), and `workflow_cases` has no `project_id`. Projects share the collective Mission, so Project A's pass can process Project B's cases, send B's issue text to A's model, and publish B's change with A's `--repository` and `--credential-file`. This is the same leak class as F05, outside the scheduler.
 - Decision needed (Opus or Owner), before any code:
   - Where a case's Project comes from. Recommended: record it at intake from the observing Project (`internal/ghissue/observe.go:303`, `EnsureAndMaterialize`) and store it on the case. Existing rows are backfilled from their task's Project or envelope, else `project_default`.
@@ -1050,6 +1056,38 @@ These cards depend on cards in Waves 4 and 9 and on data that F58a collects, so 
   - `TestDelegationCannotApproveSplit`
 - Done when: all After conditions hold and are cited in the PR; the decision note is approved by the Owner; the tests pass through `cmd/`; no fan-out starts without an approved split.
 
+### Wave 11: from the 2026-12-30 review
+
+**F62 `S`: manifest mode supplies the base commit.**
+- Findings: `handover/F27.md` decision 8; 2026-12-30 review, finding 1.
+- Problem: `buildManifestArgs` (`cmd/summa42-box/project_manifest.go:177`) emits no `--source-sha`, so the plan stage of `run-gh-pipeline --project` and `serve` refuses with "explicit repository, full commit and context selection required".
+- Files: `cmd/summa42-box/project_manifest.go` (and `serve.go` only if the pass does not go through it), README, `docs/superpowers/specs/current_state.md`.
+- Test first:
+  - `TestManifestPlanStageParses`: an applied manifest over a real repository; the plan stage's own arguments pass `parseGHPlanFlags`, and the commit is the tip of `base_branch`.
+  - `TestManifestBaseCommitResolvedPerPass`: after a new commit on `base_branch` the next pass uses it.
+  - `TestManifestMissingBaseBranchFailsOnlyThatProject`
+- Change: resolve `refs/heads/<base_branch>^{commit}` in the repository's `local_path`, once per pass, and emit `--source-sha`. No fetch and no fallback to `HEAD`. A missing branch or an unreadable clone fails that Project's pass, not the others.
+- Watch for: `run-gh-pipeline --project --interval` expands the manifest once at start (`parsePipelineFlags`), so resolving there would pin a commit for the life of the process. Keeping the clone's `base_branch` up to date stays the Owner's job; say so in README.
+- Done when: the tests pass, `TestPipelineFlagsAndManifestAreEquivalent` also compares the stage arguments, and README says what manifest mode does.
+
+**F63 `S+`: an agentic repair receives the reviewer's reasons.**
+- After: none. Before `sub_tasks` are turned on.
+- Findings: 2026-12-30 review, finding 2.
+- Problem: `runAgenticAttempt` mounts only the accepted plan (`internal/ghtriage/agentic_implement.go:215-235`). `ImplementationInput.PriorReviews` reaches only the JSON stage, so an agentic Attempt after REVISE starts blind.
+- Files: `internal/ghtriage/agentic_implement.go`, `internal/ghtriage/agentic_fanout.go`.
+- Test first:
+  - `TestAgenticRepairReceivesPriorReviews`: through `Implementer.Prepare`, a REVISE with two chunk reasons; the mounted file holds both in full.
+  - `TestAgenticFirstAttemptPlanFileUnchanged`: without prior reviews the mounted bytes are the canonical plan, as today.
+- Change: when `PriorReviews` is not empty, write one JSON document `{"plan": <canonical plan>, "note": PriorReviewsNote, "prior_reviews": [...]}` to the existing read-only plan mount. No new mount, no new environment variable and no writable path. Fan-out children get the same document.
+- R12: the reasons are evidence the Box stored and chose to project, marked untrusted by the existing `PriorReviewsNote`. Stop (S8) if anything else from the review would have to go in.
+
+**F64 `S`: the shadow estimate says when the manifest scope was not used.**
+- Findings: 2026-12-30 review, finding 4.
+- Problem: `loadManifestScopes` (`cmd/summa42-box/main.go:2084`) skips `agentic: off` Projects, so their estimates look like "no manifest": every path in scope and registry mode `none`.
+- Files: `cmd/summa42-box/main.go`, `internal/ghtriage/{planner,estimate}.go`.
+- Test first: `TestEstimateUsesManifestScopeWhenAgenticOff`.
+- Change: give the estimator the manifest scope of an `agentic: off` Project without changing what the planner, plan review or implement receive (S8: those keep today's rule). Raise `EstimatorVersion`, so old and new records are not mixed.
+
 ### L findings
 
 The L findings in C1.md to C8.md are not cards. After Waves 1 to 9 (they do not wait for Wave 10), give one session per cluster with the instruction:
@@ -1058,7 +1096,7 @@ Tier `S`.
 
 ## 4. Status
 
-Checked against `git log` and the merged pull requests on 2026-12-21, `main` @ `ef729c6`. There is no card F17.
+Checked against `git log` and the merged pull requests on 2026-12-30, `main` @ `923215c`. There is no card F17.
 
 | Card | Tier | Status |
 |---|---|---|
@@ -1089,9 +1127,9 @@ Checked against `git log` and the merged pull requests on 2026-12-21, `main` @ `
 | F24a | S+ | done (#239) |
 | F24b | S+ | done (#240) |
 | F25 | S | done (#235) |
-| F26 | S / O | todo (after F28) |
-| F27 | O→S+ | todo |
-| F28 | S | todo (after F55) |
+| F26 | S / O | done (`S` #244, note #245, F26-O1 #247, F26-O2 #248) |
+| F27 | O→S+ | done (note #245, #246); in manifest mode only after F62 |
+| F28 | S | done (#243) |
 | F29 | S | todo |
 | F30 | S | todo |
 | F31 | S | todo |
@@ -1113,25 +1151,28 @@ Checked against `git log` and the merged pull requests on 2026-12-21, `main` @ `
 | F47 | S | todo |
 | F48 | S | done (#198) |
 | F49 | S | done (#201) |
-| F50 | O→S+ | todo (after F30) |
+| F50 | O→S+ | todo (after F30); note in `handover/F50.md` |
 | F51 | S+ | done (#225) |
 | F52 | S | done (#236) |
 | F53 | OWNER | done (#217) |
 | F54 | S | done (#232) |
-| F55 | S | todo |
+| F55 | S | done (#242) |
 | F56 | S | todo |
 | F57 | OWNER | done (#218) |
 | F58 | parent | split into F58a, F58b, F58c (2026-12-17); text kept as history (#230) |
-| F58a | S+ (Part 1) / O→S+, OWNER (Part 2) | todo |
+| F58a | S+ (Part 1) / O→S+, OWNER (Part 2) | Part 1 done (#250), shadow; Part 2 todo, needs shadow data (F62 first) |
 | F58b | O→S+, OWNER | todo |
 | F58c | O, OWNER | deferred |
-| F59 | S | todo |
+| F59 | S | in review (#251) |
 | F60 | S+ | todo |
 | F61 | O→S+ | todo |
+| F62 | S | todo |
+| F63 | S+ | todo |
+| F64 | S | todo |
 
 Status `split` marks a parent card whose work moved to its child cards. Status `deferred` marks a card that is planned
 but must not be started until the conditions in its `After:` line hold (F58c).
 
-Recommended start for cheap models: F55, F59, F30, F39, F56 (no design needed).
-Opus time is best spent on the decision notes of F50, F27, F44, F61 and the `O` part of F26, the F58a calibration note and the F58b
+Recommended start for cheap models: F62, F30, F64, F39, F56 (no design needed).
+Opus time is best spent on the decision notes of F44 and F61, the F58a calibration note and the F58b
 decision note, and on reviewing the `S+` diffs.
