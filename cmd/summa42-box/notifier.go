@@ -51,7 +51,7 @@ func notifierTick(ctx context.Context, store *state.Store, outbox *notify.Outbox
 	}
 	result, err := outbox.Deliver(ctx, sender)
 	if queued > 0 || result != (notify.DeliveryResult{}) {
-		fmt.Fprintf(log, "notifier: queued=%d delivered=%d not_sent=%d unknown=%d\n", queued, result.Delivered, result.NotSent, result.Unknown)
+		fmt.Fprintf(log, "notifier: queued=%d delivered=%d not_sent=%d unknown=%d refused=%d\n", queued, result.Delivered, result.NotSent, result.Unknown, result.Refused)
 	}
 	return err
 }

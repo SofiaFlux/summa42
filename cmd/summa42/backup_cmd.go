@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/identity"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
+	"github.com/SofiaFlux/summa42/internal/notify"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 	"github.com/spf13/cobra"
 )
@@ -44,7 +46,7 @@ func newBackupCommand(jsonOutput *bool) *cobra.Command {
 	var createHome, createKey string
 	create := &cobra.Command{
 		Use: "create <directory>", Short: "Write a signed backup into an empty directory; the Box may keep running", Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (err error) {
 			resolvedHome, err := localconfig.ResolveHome(createHome)
 			if err != nil {
 				return err
@@ -53,6 +55,25 @@ func newBackupCommand(jsonOutput *bool) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load local config: %w", err)
 			}
+			store, err := state.Open(cmd.Context(), cfg.DatabasePath)
+			if err != nil {
+				return err
+			}
+			defer store.DB().Close()
+			// Queue a failure for the Owner: a scheduled backup has nobody
+			// reading its output. Without a config or a database there is no
+			// queue, and the error below is all there is.
+			step := "owner-key"
+			defer func() {
+				if err == nil || step == "" {
+					return
+				}
+				queueCtx, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 10*time.Second)
+				defer cancel()
+				if _, queueErr := notify.NewOutbox(store, clock.System{}).Enqueue(queueCtx, []notify.Event{notify.BackupFailed(step, time.Now())}); queueErr != nil {
+					fmt.Fprintf(cmd.ErrOrStderr(), "could not queue a notification about the failed backup: %v\n", queueErr)
+				}
+			}()
 			keyPath := strings.TrimSpace(createKey)
 			if keyPath == "" {
 				keyPath = filepath.Join(resolvedHome, "keys", "owner.key")
@@ -64,11 +85,7 @@ func newBackupCommand(jsonOutput *bool) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load Owner key: %w", err)
 			}
-			store, err := state.Open(cmd.Context(), cfg.DatabasePath)
-			if err != nil {
-				return err
-			}
-			defer store.DB().Close()
+			step = "create"
 			directory, err := filepath.Abs(args[0])
 			if err != nil {
 				return err
@@ -77,6 +94,7 @@ func newBackupCommand(jsonOutput *bool) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			step = "" // the backup is written; only printing can fail now
 			publicKey := hex.EncodeToString(signer.PublicKey())
 			return print(cmd, map[string]any{"directory": directory, "files": len(manifest.Files), "created_at": manifest.CreatedAt, "owner_public_key": publicKey}, func() {
 				out := cmd.OutOrStdout()

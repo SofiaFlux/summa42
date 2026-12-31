@@ -38,6 +38,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/ghtriage/climodel"
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/modelrun"
+	"github.com/SofiaFlux/summa42/internal/notify"
 	"github.com/SofiaFlux/summa42/internal/operations"
 	"github.com/SofiaFlux/summa42/internal/policy"
 	"github.com/SofiaFlux/summa42/internal/project"
@@ -89,11 +90,21 @@ func (p boxStatusProvider) Status(ctx context.Context) (control.StatusDTO, error
 	if activeTasks != 0 || activeAttempts != 0 {
 		stateName = "ACTIVE"
 	}
+	messages, undeliveredCount, err := notify.Undelivered(ctx, p.box.Store)
+	if err != nil {
+		return control.StatusDTO{}, err
+	}
+	var undelivered []control.UndeliveredNotificationDTO
+	for _, m := range messages {
+		undelivered = append(undelivered, control.UndeliveredNotificationDTO{EventKey: m.Key, Kind: m.Kind, State: m.State, UpdatedAt: m.UpdatedAt, LastError: m.LastError})
+	}
 	return control.StatusDTO{
-		CollectiveID:   p.box.CollectiveID,
-		State:          stateName,
-		ActiveTasks:    activeTasks,
-		ActiveAttempts: activeAttempts,
+		CollectiveID:     p.box.CollectiveID,
+		State:            stateName,
+		ActiveTasks:      activeTasks,
+		ActiveAttempts:   activeAttempts,
+		UndeliveredCount: undeliveredCount,
+		Undelivered:      undelivered,
 	}, nil
 }
 

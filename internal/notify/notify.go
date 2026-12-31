@@ -1,6 +1,6 @@
 // Package notify tells the Owner that something needs them: an approval
 // waits, a case is held, a pull request is ready, the Collective is frozen or
-// in safe mode, a budget is nearly used (development plan, card M3-T3).
+// in safe mode, a budget is nearly used, a backup failed (development plan, card M3-T3).
 //
 // Two rules shape it.
 //
@@ -13,8 +13,10 @@
 // An event is delivered at most once. Events are queued under a key that names
 // what happened. A row is marked SENDING before the message leaves; if the
 // outcome of the send is not known (a timeout after the request went out, a
-// crash), the row becomes UNKNOWN and is not sent again. Only a send that
-// definitely did not arrive is retried.
+// crash, a server error), the row becomes UNKNOWN and is not sent again. A
+// message the receiver rejects for good becomes REFUSED. Only a send that
+// definitely did not arrive and may still succeed is retried. `summa42 status`
+// shows the UNKNOWN and REFUSED rows.
 package notify
 
 import (
@@ -41,6 +43,7 @@ const (
 	KindSafeModeSoon    = "safe-mode-soon"
 	KindBudgetLow       = "budget-low"
 	KindContained       = "attempt-contained"
+	KindBackupFailed    = "backup-failed"
 )
 
 // SafeModeWarning is how long before the Owner's horizon the warning fires.
@@ -99,8 +102,16 @@ func (e Event) Message() string {
 		return fmt.Sprintf("Summa42: envelope %s has used %s percent of its limit. Run: summa42 envelope list", subject, identifierText(e.Code))
 	case KindContained:
 		return fmt.Sprintf("Summa42: attempt %s was contained (%s).", subject, identifierText(e.Code))
+	case KindBackupFailed:
+		return fmt.Sprintf("Summa42: a backup failed (%s). Run it again to see the error: summa42 backup create <directory>", identifierText(e.Code))
 	}
 	return "Summa42: an event of an unknown kind was recorded."
+}
+
+// BackupFailed is the event for a failed backup step, once per UTC day. It is
+// queued by the backup command itself: nothing in the state shows the failure.
+func BackupFailed(step string, now time.Time) Event {
+	return Event{Key: "backup-failed:" + now.UTC().Format(time.DateOnly) + ":" + step, Kind: KindBackupFailed, Code: step}
 }
 
 // blockCodes maps the head of a recorded hold reason to a word. The reason's
@@ -266,6 +277,8 @@ const (
 	NotSent
 	// Unknown: it may or may not have arrived; it is not sent again.
 	Unknown
+	// Refused: the receiver rejected it for good; it is not sent again.
+	Refused
 )
 
 // Sender delivers one message to the Owner.
@@ -306,7 +319,40 @@ func (o *Outbox) Enqueue(ctx context.Context, events []Event) (int, error) {
 
 // DeliveryResult counts what one Deliver did.
 type DeliveryResult struct {
-	Delivered, NotSent, Unknown int
+	Delivered, NotSent, Unknown, Refused int
+}
+
+// UndeliveredMessage is an outbox row the Owner may never have received.
+type UndeliveredMessage struct {
+	Key, Kind, State, UpdatedAt, LastError string
+}
+
+// undeliveredShown bounds the rows Undelivered returns.
+const undeliveredShown = 20
+
+// Undelivered returns the latest messages in UNKNOWN or REFUSED, newest first,
+// and how many there are in all.
+func Undelivered(ctx context.Context, store *state.Store) (latest []UndeliveredMessage, total int, err error) {
+	if store == nil {
+		return nil, 0, errors.New("notify: store is required")
+	}
+	const from = ` FROM notification_outbox WHERE state IN ('UNKNOWN', 'REFUSED')`
+	if err := store.DB().QueryRowContext(ctx, `SELECT count(*)`+from).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("notify: count undelivered: %w", err)
+	}
+	rows, err := store.DB().QueryContext(ctx, `SELECT event_key, kind, state, updated_at, last_error`+from+` ORDER BY updated_at DESC, event_key LIMIT ?`, undeliveredShown)
+	if err != nil {
+		return nil, 0, fmt.Errorf("notify: read undelivered: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m UndeliveredMessage
+		if err := rows.Scan(&m.Key, &m.Kind, &m.State, &m.UpdatedAt, &m.LastError); err != nil {
+			return nil, 0, err
+		}
+		latest = append(latest, m)
+	}
+	return latest, total, rows.Err()
 }
 
 // Deliver sends the pending messages, oldest first. A row left SENDING by an
@@ -359,6 +405,9 @@ func (o *Outbox) Deliver(ctx context.Context, sender Sender) (DeliveryResult, er
 		case NotSent:
 			next = "PENDING"
 			result.NotSent++
+		case Refused:
+			next = "REFUSED"
+			result.Refused++
 		default:
 			next = "UNKNOWN"
 			result.Unknown++
@@ -373,8 +422,8 @@ func (o *Outbox) Deliver(ctx context.Context, sender Sender) (DeliveryResult, er
 		if err != nil {
 			return result, fmt.Errorf("notify: settle %s: %w", item.key, err)
 		}
-		if outcome == NotSent {
-			// The channel is not taking messages now; try the rest next time.
+		if outcome != Delivered {
+			// The channel is in trouble; do not spend the other messages on it.
 			return result, nil
 		}
 	}
