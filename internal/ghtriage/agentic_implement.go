@@ -158,6 +158,34 @@ func (i *Implementer) agenticWallTime() time.Duration {
 	return 2 * time.Hour
 }
 
+// agenticPlanDocument is the document mounted read-only at
+// teb.PlanMountPath for an agentic Attempt. Without prior reviews it is
+// the canonical accepted plan, byte for byte (F10). A repair Attempt
+// (F63) gets one JSON document holding the canonical plan, the
+// PriorReviewsNote marking the reasons untrusted, and the reasons
+// themselves: the JSON stage already receives them in its input, and an
+// agentic repair that cannot see why the earlier candidate was sent back
+// starts blind. Nothing else from the review goes in (R12): the reasons
+// are evidence the Box stored and chose to project, never instructions.
+func agenticPlanDocument(input ImplementationInput) ([]byte, error) {
+	planBytes, err := input.Plan.Canonical()
+	if err != nil {
+		return nil, err
+	}
+	if len(input.PriorReviews) == 0 {
+		return planBytes, nil
+	}
+	return json.Marshal(struct {
+		Plan         json.RawMessage `json:"plan"`
+		Note         string          `json:"note"`
+		PriorReviews []PriorReview   `json:"prior_reviews"`
+	}{
+		Plan:         planBytes,
+		Note:         PriorReviewsNote,
+		PriorReviews: input.PriorReviews,
+	})
+}
+
 func (i *Implementer) runAgenticAttempt(
 	ctx context.Context,
 	prov *teb.DockerProvider,
@@ -211,8 +239,9 @@ func (i *Implementer) runAgenticAttempt(
 
 	// F10: the agent receives the accepted plan. Serialize the accepted
 	// plan (JSON, already validated); a serialization failure fails the
-	// attempt — there is no silent run without a plan.
-	planBytes, err := input.Plan.Canonical()
+	// attempt — there is no silent run without a plan. F63: a repair
+	// Attempt also receives the reviewer's reasons (agenticPlanDocument).
+	planBytes, err := agenticPlanDocument(input)
 	if err != nil {
 		return fail(fmt.Errorf("agentic implementation refused: accepted plan cannot be serialized: %w", err))
 	}
@@ -369,11 +398,11 @@ type sandboxBundleParams struct {
 	extraEnv          map[string]string
 	enableCheckpoints bool
 	wallTime          time.Duration
-	// planText, when non-empty, is the accepted plan (JSON from
-	// Plan.Canonical()) the agent container receives as a read-only
-	// file mounted at teb.PlanMountPath (F10). Only the non-fan-out
-	// path sets it; fan-out children keep it empty and receive no
-	// mounted plan.
+	// planText, when non-empty, is the agenticPlanDocument the agent
+	// container receives as a read-only file mounted at
+	// teb.PlanMountPath (F10, F54, F63): the canonical accepted plan,
+	// or on a repair the plan with the reviewer's reasons beside it.
+	// The single-sandbox path and every fan-out child set it.
 	planText []byte
 }
 
@@ -714,7 +743,7 @@ func (i *Implementer) executeSandboxBundleAttempt(runCtx context.Context, p sand
 	}
 
 	// F10: the agent receives the accepted plan. When the caller passes
-	// the accepted plan text (non-fan-out path only), write it to a
+	// the plan document (agenticPlanDocument), write it to a
 	// Box-owned file the agent UID (65532) can read (0444, with an
 	// explicit chmod so the host umask cannot narrow it), mount it
 	// read-only at /task/plan.md, and tell the harness to implement it.
