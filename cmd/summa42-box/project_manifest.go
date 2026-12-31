@@ -1,16 +1,12 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
@@ -119,66 +115,19 @@ func manifestGitHubRepo(m project.Manifest) *project.RepositorySpec {
 	return nil
 }
 
-// resolveManifestBaseCommit resolves refs/heads/<base_branch>^{commit} in
-// the repository's local_path. Keeping that clone's base_branch up to date
-// stays the Owner's job; this reads the local ref only.
+// resolveManifestBaseCommit resolves the tip of the manifest repository's
+// base_branch in its local_path (F62). Keeping that clone's base_branch up
+// to date stays the Owner's job; this reads the local ref only, through
+// internal/repoworkspace, where process starts are allowlisted.
 func resolveManifestBaseCommit(ctx context.Context, slug string, gh *project.RepositorySpec) (string, error) {
 	if gh == nil {
 		return "", fmt.Errorf("project %s manifest has no GitHub repository entry", slug)
 	}
-	branch := strings.TrimSpace(gh.BaseBranch)
-	ref := "refs/heads/" + branch
-	if branch == "" {
-		return "", fmt.Errorf("project %s manifest repository has no base_branch", slug)
-	}
-	if _, err := runManifestGit(ctx, gh.LocalPath, "check-ref-format", ref); err != nil {
-		return "", fmt.Errorf("project %s base_branch %q is not a valid branch name: %w", slug, branch, err)
-	}
-	out, err := runManifestGit(ctx, gh.LocalPath, "rev-parse", "--verify", ref+"^{commit}")
+	sha, err := repoworkspace.ResolveBranchCommit(ctx, gh.LocalPath, gh.BaseBranch)
 	if err != nil {
-		return "", fmt.Errorf("project %s base branch %s in %s: %w", slug, branch, gh.LocalPath, err)
-	}
-	sha := strings.TrimSpace(out)
-	if !repoworkspace.FullCommit(sha) {
-		return "", fmt.Errorf("project %s base branch %s in %s resolved to %q, not a full commit", slug, branch, gh.LocalPath, sha)
+		return "", fmt.Errorf("project %s base branch %s in %s: %w", slug, strings.TrimSpace(gh.BaseBranch), gh.LocalPath, err)
 	}
 	return sha, nil
-}
-
-// runManifestGit runs one read-only git command in dir with the same
-// hardening as internal/repoworkspace's git calls: no hooks, no user or
-// system config, no replace objects, bounded time.
-func runManifestGit(ctx context.Context, dir string, args ...string) (string, error) {
-	runCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	full := append([]string{
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "gc.auto=0",
-		"-c", "maintenance.auto=false",
-		"-C", dir,
-	}, args...)
-	cmd := exec.CommandContext(runCtx, "git", full...)
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_CONFIG_GLOBAL=/dev/null",
-		"GIT_TERMINAL_PROMPT=0",
-		"GIT_NO_REPLACE_OBJECTS=1",
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if i := strings.IndexByte(detail, '\n'); i >= 0 {
-			detail = detail[:i]
-		}
-		if detail != "" {
-			return "", fmt.Errorf("git %s: %s", args[0], detail)
-		}
-		return "", fmt.Errorf("git %s: %w", args[0], err)
-	}
-	return stdout.String(), nil
 }
 
 // resolveManifestFlagArgs expands --project <slug> into the argv for kind
