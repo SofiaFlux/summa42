@@ -573,15 +573,47 @@ func runGHPipeline(ctx context.Context, args []string) error {
 	if interval == 0 {
 		return p.pass(ctx)
 	}
+	// F62: in manifest mode the argv was expanded once, above, so its
+	// --source-sha would pin the base commit for the life of the process.
+	// Re-expand the manifest before every pass instead, so each pass
+	// resolves the current tip of base_branch. A failed re-expansion
+	// (the branch went away, the clone broke) fails that pass: the stale
+	// pipeline is dropped, never run again, and the next interval
+	// retries.
+	slug, _, _ := extractProjectFlag(args)
 	for {
-		if err := p.pass(ctx); err != nil && ctx.Err() == nil {
-			fmt.Fprintln(p.stderr, err)
+		if p != nil {
+			if err := p.pass(ctx); err != nil && ctx.Err() == nil {
+				fmt.Fprintln(p.stderr, err)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-time.After(interval):
 		}
+		if slug == "" {
+			continue
+		}
+		next, _, err := parsePipelineFlags(args)
+		if err == nil && next.projectID != "" {
+			err = validatePipelineProjectID(ctx, next.projectID)
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "pipeline pass skipped: %v\n", err)
+			}
+			p = nil
+			continue
+		}
+		next.ledger = ledger
+		if p != nil {
+			// Keep the capacity log's once-per-transition state
+			// across the re-expansion.
+			next.exhausted = p.exhausted
+		}
+		modelrun.RegisterRoleHomes(next.producerHome, next.reviewerHome)
+		p = next
 	}
 }
 

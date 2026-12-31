@@ -13,6 +13,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/localconfig"
 	"github.com/SofiaFlux/summa42/internal/project"
 	"github.com/SofiaFlux/summa42/internal/purpose"
+	"github.com/SofiaFlux/summa42/internal/repoworkspace"
 	state "github.com/SofiaFlux/summa42/internal/state/sqlite"
 )
 
@@ -57,6 +58,14 @@ func extractProjectFlag(args []string) (slug string, rest []string, err error) {
 // exactly the Project whose manifest was verified — no second, independent
 // lookup that could resolve the slug to a different Project.
 func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Config, slug string, once bool) (intake, pipeline, worker []string, projID domain.ID, err error) {
+	return manifestArgs(ctx, home, cfg, slug, once, true)
+}
+
+// manifestArgs is manifestArgsForProject with the base-commit resolution
+// switchable: intake and worker argv do not need the clone, so expanding
+// --project for those kinds must not fail on a missing base branch. Only
+// the pipeline argv carries --source-sha (F62).
+func manifestArgs(ctx context.Context, home string, cfg localconfig.Config, slug string, once, resolveBase bool) (intake, pipeline, worker []string, projID domain.ID, err error) {
 	store, err := state.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		return nil, nil, nil, "", err
@@ -78,7 +87,47 @@ func manifestArgsForProject(ctx context.Context, home string, cfg localconfig.Co
 	if err != nil {
 		return nil, nil, nil, "", err
 	}
+	if resolveBase {
+		// F62: the plan stage refuses without a pinned base commit, and
+		// the manifest names no commit, only a branch. Resolve the tip of
+		// base_branch in the local clone on every expansion, which is
+		// once per pass in every manifest loop; no fetch, no HEAD
+		// fallback. A missing branch or unreadable clone fails this
+		// Project's pass and no other.
+		gh := manifestGitHubRepo(m)
+		sha, err := resolveManifestBaseCommit(ctx, m.Project, gh)
+		if err != nil {
+			return nil, nil, nil, "", err
+		}
+		pipeline = append(pipeline, "--source-sha="+sha)
+	}
 	return intake, pipeline, worker, proj.ID, nil
+}
+
+// manifestGitHubRepo is the manifest's primary GitHub repository entry, the
+// one buildManifestArgs maps to the run-* flags, or nil when there is none.
+func manifestGitHubRepo(m project.Manifest) *project.RepositorySpec {
+	for i := range m.Repositories {
+		if m.Repositories[i].Host == project.HostGitHub {
+			return &m.Repositories[i]
+		}
+	}
+	return nil
+}
+
+// resolveManifestBaseCommit resolves the tip of the manifest repository's
+// base_branch in its local_path (F62). Keeping that clone's base_branch up
+// to date stays the Owner's job; this reads the local ref only, through
+// internal/repoworkspace, where process starts are allowlisted.
+func resolveManifestBaseCommit(ctx context.Context, slug string, gh *project.RepositorySpec) (string, error) {
+	if gh == nil {
+		return "", fmt.Errorf("project %s manifest has no GitHub repository entry", slug)
+	}
+	sha, err := repoworkspace.ResolveBranchCommit(ctx, gh.LocalPath, gh.BaseBranch)
+	if err != nil {
+		return "", fmt.Errorf("project %s base branch %s in %s: %w", slug, strings.TrimSpace(gh.BaseBranch), gh.LocalPath, err)
+	}
+	return sha, nil
 }
 
 // resolveManifestFlagArgs expands --project <slug> into the argv for kind
@@ -121,7 +170,7 @@ func resolveManifestFlagArgs(ctx context.Context, slug string, rest []string, ki
 	if err != nil {
 		return nil, fmt.Errorf("load initialized Collective: %w", err)
 	}
-	intake, pipeline, worker, projID, err := manifestArgsForProject(ctx, home, cfg, slug, once)
+	intake, pipeline, worker, projID, err := manifestArgs(ctx, home, cfg, slug, once, kind == "pipeline")
 	if err != nil {
 		return nil, err
 	}
@@ -177,13 +226,7 @@ func setFlagValue(argv []string, flagName, value string) []string {
 func buildManifestArgs(proj project.Project, m project.Manifest, missionID domain.ID, once bool) (intake, pipeline, worker []string, err error) {
 	// M2-T3 maps the primary GitHub repository entry to single-repo run-* flags;
 	// ADO worker wiring (M2-T4) and multi-repo serve loops (M2-T5) extend this.
-	var gh *project.RepositorySpec
-	for i := range m.Repositories {
-		if m.Repositories[i].Host == project.HostGitHub {
-			gh = &m.Repositories[i]
-			break
-		}
-	}
+	gh := manifestGitHubRepo(m)
 	if gh == nil {
 		return nil, nil, nil, fmt.Errorf("project %s manifest has no GitHub repository entry", m.Project)
 	}

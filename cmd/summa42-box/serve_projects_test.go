@@ -125,6 +125,7 @@ func (f multiProjectFixture) addProjectWithManifestBinary(t *testing.T, slug str
 	if err := os.WriteFile(credFile, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	initManifestTestRepo(t, repoDir)
 	raw, err := json.MarshalIndent(map[string]any{
 		"schema_version":    1,
 		"project":           slug,

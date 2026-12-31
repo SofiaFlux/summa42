@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -83,6 +84,7 @@ func setupBoxManifestHome(t *testing.T) (home string, collectiveID, missionID st
 			t.Fatal(err)
 		}
 	}
+	initManifestTestRepo(t, repoDir)
 	if err := os.WriteFile(credFile, []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -311,6 +313,7 @@ func TestPipelineFlagsAndManifestAreEquivalent(t *testing.T) {
 	valUser := "bin"
 	explicitPipe, explicitInterval, err := parsePipelineFlags([]string{
 		"--mission", mID,
+		"--project-id", string(proj.ID),
 		"--source-repo", filepath.Join(home, "repos", "summa42"),
 		"--source-repository", "SofiaFlux/summa42",
 		"--repository", "SofiaFlux/summa42",
@@ -320,6 +323,7 @@ func TestPipelineFlagsAndManifestAreEquivalent(t *testing.T) {
 		"--max-repairs", "2",
 		"--model-binary", "codex", "--model-user", "nobody", "--model-timeout", "20m",
 		"--review-model-binary", "claude", "--review-model-user", "daemon", "--review-model-timeout", "15m",
+		"--source-sha", gitInManifestRepo(t, filepath.Join(home, "repos", "summa42"), "rev-parse", "refs/heads/main^{commit}"),
 		"--allowed-prefix", "internal/",
 		"--context-file", "AGENTS.md",
 		"--validation-command-json", `["go","test","./..."]`,
@@ -336,6 +340,19 @@ func TestPipelineFlagsAndManifestAreEquivalent(t *testing.T) {
 		gotPipe.reviewerPool != explicitPipe.reviewerPool ||
 		!reflect.DeepEqual(gotPipe.reviewArgv, explicitPipe.reviewArgv) {
 		t.Fatalf("pipeline mismatch:\ngot=(%s,%+v)\nwant=(%s,%+v)", gotInterval, gotPipe, explicitInterval, explicitPipe)
+	}
+	// F62: the stage arguments themselves must match, plan and plan-review
+	// included; comparing only the pipeline fields let a missing
+	// --source-sha through.
+	stageArgs := func(pipe *pipeline) map[string][]string {
+		out := map[string][]string{}
+		for _, stage := range append(slices.Clone(pipe.stages), pipe.perCase...) {
+			out[stage.name] = stage.args
+		}
+		return out
+	}
+	if got, want := stageArgs(gotPipe), stageArgs(explicitPipe); !reflect.DeepEqual(got, want) {
+		t.Fatalf("pipeline stage args mismatch:\ngot = %v\nwant = %v", got, want)
 	}
 	if _, _, err := parsePipelineFlags([]string{"--project", "summa42", "--once", "--base-branch", "main"}); err == nil {
 		t.Fatal("expected --project + conflicting pipeline flag to fail")
@@ -395,5 +412,194 @@ func TestManifestModeNeverUsesDefaultFallbackFile(t *testing.T) {
 	}
 	if !slices.Contains(pipeline, "--fallback-reviewers=/etc/summa42/fallback-reviewers.json") {
 		t.Fatalf("pipeline argv must pass the manifest fallback file, got: %v", pipeline)
+	}
+}
+
+// gitInManifestRepo runs git in dir with a fixed identity and returns its
+// trimmed output.
+func gitInManifestRepo(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	c := exec.CommandContext(context.Background(), "git", append([]string{"-C", dir}, args...)...)
+	c.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Base", "GIT_AUTHOR_EMAIL=b@t",
+		"GIT_COMMITTER_NAME=Base", "GIT_COMMITTER_EMAIL=b@t",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	out, err := c.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// initManifestTestRepo turns dir into a real repository with one commit on
+// main, so a manifest naming it as local_path can resolve its base commit
+// (F62).
+func initManifestTestRepo(t *testing.T, dir string) {
+	t.Helper()
+	gitInManifestRepo(t, dir, "init", "-q", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(dir, "internal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("# test\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "internal", "keep.txt"), []byte("keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitInManifestRepo(t, dir, "add", "AGENTS.md", "internal/keep.txt")
+	gitInManifestRepo(t, dir, "commit", "-qm", "base")
+}
+
+// applyBoxManifest applies the fixture manifest for slug summa42.
+func applyBoxManifest(t *testing.T, home, colID string, owner identity.Signer) {
+	t.Helper()
+	cfg, err := localconfig.Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := state.Open(context.Background(), cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	projSvc := project.New(store, clock.System{})
+	proj, err := projSvc.Get(context.Background(), "summa42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, digest, err := project.LoadManifestFile(home, "summa42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	applyCmd, err := project.NewApplyCommand(owner, domain.ID(colID), proj.ID, "summa42", digest, "apply", time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := projSvc.ApplyManifestSigned(context.Background(), applyCmd); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func manifestPipelineSHA(t *testing.T, pipeline []string) string {
+	t.Helper()
+	for _, a := range pipeline {
+		if sha, ok := strings.CutPrefix(a, "--source-sha="); ok {
+			return sha
+		}
+	}
+	t.Fatalf("pipeline argv has no --source-sha: %v", pipeline)
+	return ""
+}
+
+// F62: a manifest Project's plan stage must parse, grounded on the tip of
+// base_branch in the manifest's local_path.
+func TestManifestPlanStageParses(t *testing.T) {
+	home, colID, _, owner, _ := setupBoxManifestHome(t)
+	applyBoxManifest(t, home, colID, owner)
+	cfg, err := localconfig.Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, pipelineArgs, _, _, err := manifestArgsForProject(context.Background(), home, cfg, "summa42", true)
+	if err != nil {
+		t.Fatalf("manifestArgsForProject: %v", err)
+	}
+	repoDir := filepath.Join(home, "repos", "summa42")
+	tip := gitInManifestRepo(t, repoDir, "rev-parse", "refs/heads/main^{commit}")
+	if sha := manifestPipelineSHA(t, pipelineArgs); sha != tip {
+		t.Fatalf("manifest --source-sha = %s, want tip of main %s", sha, tip)
+	}
+	pipe, _, err := parsePipelineFlags(pipelineArgs)
+	if err != nil {
+		t.Fatalf("parsePipelineFlags(manifest): %v", err)
+	}
+	var planArgs, reviewArgs []string
+	for _, stage := range pipe.stages {
+		switch stage.name {
+		case "plan":
+			planArgs = stage.args
+		case "plan-review":
+			reviewArgs = stage.args
+		}
+	}
+	if planArgs == nil {
+		t.Fatal("pipeline has no plan stage")
+	}
+	_, grounding, _, err := parseGHPlanFlags(planArgs)
+	if err != nil {
+		t.Fatalf("parseGHPlanFlags(plan stage args %v): %v", planArgs, err)
+	}
+	if grounding == nil || grounding.Source.Commit != tip {
+		t.Fatalf("plan grounding = %+v, want commit %s", grounding, tip)
+	}
+	if !slices.Contains(reviewArgs, "--source-sha="+tip) {
+		t.Fatalf("plan-review args %v lack --source-sha=%s", reviewArgs, tip)
+	}
+}
+
+// F62: the base commit is resolved per pass, not pinned at first expansion.
+func TestManifestBaseCommitResolvedPerPass(t *testing.T) {
+	home, colID, _, owner, _ := setupBoxManifestHome(t)
+	applyBoxManifest(t, home, colID, owner)
+	cfg, err := localconfig.Load(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, first, _, _, err := manifestArgsForProject(context.Background(), home, cfg, "summa42", true)
+	if err != nil {
+		t.Fatalf("first manifestArgsForProject: %v", err)
+	}
+	repoDir := filepath.Join(home, "repos", "summa42")
+	if err := os.WriteFile(filepath.Join(repoDir, "internal", "keep.txt"), []byte("keep 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitInManifestRepo(t, repoDir, "commit", "-qam", "second")
+	tip := gitInManifestRepo(t, repoDir, "rev-parse", "refs/heads/main^{commit}")
+
+	_, second, _, _, err := manifestArgsForProject(context.Background(), home, cfg, "summa42", true)
+	if err != nil {
+		t.Fatalf("second manifestArgsForProject: %v", err)
+	}
+	if sha := manifestPipelineSHA(t, second); sha != tip {
+		t.Fatalf("second pass --source-sha = %s, want new tip %s", sha, tip)
+	}
+	if manifestPipelineSHA(t, first) == tip {
+		t.Fatal("first pass already used the second commit; the fixture did not move main")
+	}
+}
+
+// F62: a missing base branch fails that Project's pass only; the other
+// Project in the same round still gets a pipeline with its base commit.
+func TestManifestMissingBaseBranchFailsOnlyThatProject(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	f.addProjectWithManifest(t, "alpha", true)
+	f.addProjectWithManifest(t, "beta", true)
+	alphaRepo := filepath.Join(f.home, "repos", "alpha")
+	gitInManifestRepo(t, alphaRepo, "checkout", "-q", "-b", "other")
+	gitInManifestRepo(t, alphaRepo, "branch", "-qD", "main")
+
+	if _, _, _, _, err := manifestArgsForProject(context.Background(), f.home, f.cfg, "alpha", true); err == nil {
+		t.Fatal("manifestArgsForProject(alpha without main) succeeded, want a base-branch failure")
+	} else if !strings.Contains(err.Error(), "alpha") || !strings.Contains(err.Error(), "main") {
+		t.Fatalf("alpha failure should name the Project and branch, got: %v", err)
+	}
+
+	served := map[string][]string{}
+	coord := &multiProjectCoordinator{
+		home: f.home, cfg: f.cfg,
+		runner: func(_ context.Context, slug string, intake, pipeline, worker []string) error {
+			served[slug] = pipeline
+			return nil
+		},
+	}
+	if err := coord.runRound(context.Background()); err != nil {
+		t.Fatalf("runRound: %v", err)
+	}
+	if _, ok := served["alpha"]; ok {
+		t.Fatal("alpha was served despite its missing base branch")
+	}
+	betaTip := gitInManifestRepo(t, filepath.Join(f.home, "repos", "beta"), "rev-parse", "refs/heads/main^{commit}")
+	if sha := manifestPipelineSHA(t, served["beta"]); sha != betaTip {
+		t.Fatalf("beta --source-sha = %s, want %s", sha, betaTip)
 	}
 }

@@ -311,6 +311,23 @@ func runServe(ctx context.Context, args []string) error {
 	} else {
 		loops = serveLoops(sections)
 		if slug != "" {
+			// F62: the pipeline section argv was expanded once, so
+			// running it as an interval loop would pin the base
+			// commit (and a broken clone would have stopped serve
+			// at startup). Run one manifest pass at a time instead:
+			// each pass re-verifies the manifest and resolves the
+			// current tip of base_branch, and a failed pass leaves
+			// the other loops running.
+			for i := range loops {
+				if loops[i].name == "pipeline" {
+					interval := pipelineIntervalFromArgs(loops[i].args)
+					loops[i].run = func(ctx context.Context, _ []string) error {
+						return runSingleProjectPipelineLoop(ctx, home, cfg, slug, interval)
+					}
+				}
+			}
+		}
+		if slug != "" {
 			// Single-project serve (thread 22): its own loops serve
 			// only this Project (F05), so a "collective" loop covers
 			// what the old unscoped worker used to: worker-only passes
@@ -384,7 +401,13 @@ var errNoCollectiveModelUser = errors.New("manifest-less worker-only pass needs 
 // signed manifest (card M2-T3): the control daemon plus the intake, pipeline
 // and worker loops with that Project's manifest argv.
 func singleProjectSections(ctx context.Context, home string, cfg localconfig.Config, slug string) (map[string][]string, domain.ID, error) {
-	intake, pipeline, worker, projID, err := manifestArgsForProject(ctx, home, cfg, slug, false)
+	// No base-commit resolution here (F62): a missing base branch must
+	// fail the pipeline pass, not stop serve before control, intake and
+	// worker start. The pipeline loop re-expands the manifest per pass
+	// (runSingleProjectPipelineLoop), which is where --source-sha is
+	// resolved; the pipeline argv below only carries the poll interval
+	// and the Project scope into validation.
+	intake, pipeline, worker, projID, err := manifestArgs(ctx, home, cfg, slug, false, false)
 	if err != nil {
 		return nil, "", err
 	}
@@ -405,6 +428,48 @@ func singleProjectSections(ctx context.Context, home string, cfg localconfig.Con
 		"--pipeline": pipeline,
 		"--worker":   worker,
 	}, projID, nil
+}
+
+// pipelineIntervalFromArgs reads --interval=<duration> out of a pipeline
+// argv, defaulting to the manifest poll default when absent or unreadable.
+func pipelineIntervalFromArgs(args []string) time.Duration {
+	for _, a := range args {
+		if val, ok := strings.CutPrefix(a, "--interval="); ok {
+			if d, err := time.ParseDuration(val); err == nil && d > 0 {
+				return d
+			}
+		}
+	}
+	return 30 * time.Second
+}
+
+// runSingleProjectPipelineLoop is single-project serve's pipeline loop:
+// one manifest pass per interval, each expanding the signed manifest
+// afresh so the base commit is resolved per pass (F62). A failed pass is
+// logged and retried at the next interval; it never stops the other
+// loops.
+func runSingleProjectPipelineLoop(ctx context.Context, home string, cfg localconfig.Config, slug string, interval time.Duration) error {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	for {
+		_, pipeline, _, projID, err := manifestArgsForProject(ctx, home, cfg, slug, true)
+		if err == nil {
+			pipeline = append(pipeline, "--project-id="+string(projID))
+			err = runGHPipeline(ctx, pipeline)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "serve: pipeline pass for project %s failed: %v\n", slug, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
 }
 
 // projectStepRunner runs one Project's pass. intake and pipeline are nil

@@ -156,8 +156,9 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
    after trusted `git push` publication landed.
 2. **Projects partly wired (`F29`–`F33`, `F50`).** M2-T2…T5 shipped
    `summa42 project`, signed manifests, child envelopes and fair multi-Project
-   `serve`, but in manifest mode the plan stage refuses for want of a base
-   commit, so no Project can plan (`F62`). The worker is scoped to its Project and
+   `serve`; manifest mode resolves the plan stage's base commit per pass from
+   the tip of `base_branch` in the manifest's `local_path` (`F62`), with no
+   fetch, so keeping that clone current stays the Owner's job. The worker is scoped to its Project and
    private Projects never use fallback reviewers (`F05`–`F07`, merged). Still open:
    pipeline stages pick cases by Mission, not by Project (`F50`), long steps are cut
    by the pass timeout (`F32`), and `PAUSED` enforcement, legacy envelopes, the
