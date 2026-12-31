@@ -806,3 +806,55 @@ func TestScopedOncePassesAlternateWithProjectlessWork(t *testing.T) {
 		t.Fatalf("after second pass: alpha attempts %d, project-less %d; want 1, 1 (the cursor must carry over, so project-less work gets its turn)", a, p)
 	}
 }
+
+// F61: the recover stage cancels the waiting fan-out children of ended work,
+// inside the pass's own Project only.
+func TestPipelineRecoverRetiresEndedFanOutChildren(t *testing.T) {
+	f := setupMultiProjectServeFixture(t)
+	alpha := f.addProjectWithManifestBinary(t, "alpha", true, usableModelBinary(t))
+	beta := f.addProjectWithManifestBinary(t, "beta", true, usableModelBinary(t))
+	parents := []domain.Task{addProjectTriageTask(t, f, alpha, 50), addProjectTriageTask(t, f, beta, 90)}
+	ctx := context.Background()
+	store, err := state.Open(ctx, f.cfg.DatabasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.DB().Close()
+	clk := clock.System{}
+	execSvc := execution.New(store, clk, purpose.New(store, clk))
+	var children []domain.ID
+	for _, parent := range parents {
+		child, err := execSvc.CreateChildTask(ctx, parent.ID, execution.TaskRequest{
+			Objective: "part", AcceptanceCriteria: []string{"done"}, IdempotencyKey: "fanout:" + string(parent.ID) + ":0:0123456789abcdef",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		children = append(children, child.ID)
+	}
+	recoverBeta := func() {
+		t.Helper()
+		if err := recoverExpiredLeases(ctx, []string{"--project-id=" + string(beta.ID)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setParents := func(value domain.TaskState) {
+		t.Helper()
+		if _, err := store.DB().ExecContext(ctx, `UPDATE tasks SET state = ? WHERE task_id IN (?, ?)`, value, parents[0].ID, parents[1].ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setParents(domain.TaskExecuting)
+	recoverBeta()
+	if got := taskState(t, f, children[1]); got != string(domain.TaskEligible) {
+		t.Fatalf("child of a running parent is %s", got)
+	}
+	setParents(domain.TaskBlocked)
+	recoverBeta()
+	if got := taskState(t, f, children[1]); got != string(domain.TaskCancelled) {
+		t.Fatalf("beta child is %s, want CANCELLED", got)
+	}
+	if got := taskState(t, f, children[0]); got != string(domain.TaskEligible) {
+		t.Fatalf("alpha child is %s: beta's pass must not touch it", got)
+	}
+}

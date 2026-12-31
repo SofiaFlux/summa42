@@ -629,7 +629,8 @@ func implementationCases(ctx context.Context, cases *workflowcase.Service, store
 // recoverExpiredLeases is pipeline stage 1. When the pipeline runs scoped
 // to a Project (--project-id in its argv), only that Project's expired
 // leases (plus project-less work) are expired and requeued; an unscoped
-// pipeline keeps the old whole-store behaviour.
+// pipeline keeps the old whole-store behaviour. The same scope applies to
+// retiring the waiting children of ended fan-outs.
 func recoverExpiredLeases(ctx context.Context, args []string) error {
 	box, err := openPipelineBox(ctx)
 	if err != nil {
@@ -637,7 +638,8 @@ func recoverExpiredLeases(ctx context.Context, args []string) error {
 	}
 	defer box.Close()
 	var report summa42runtime.RecoveryReport
-	if id := projectIDFromArgs(args); id != "" {
+	id := projectIDFromArgs(args)
+	if id != "" {
 		report, err = box.RecoverForProject(ctx, id)
 	} else {
 		report, err = box.Recover(ctx)
@@ -645,7 +647,13 @@ func recoverExpiredLeases(ctx context.Context, args []string) error {
 	if report.ExpiredLeases > 0 || report.ReconciledOperations > 0 {
 		fmt.Fprintf(os.Stderr, "recovered %d expired task lease(s), reconciled %d operation(s)\n", report.ExpiredLeases, report.ReconciledOperations)
 	}
-	return err
+	// F61: a crash or a newer issue revision can end a fan-out parent between
+	// two Attempts; its waiting children are cancelled here.
+	retired, retireErr := ghtriage.RetireFanOutChildren(ctx, box.WorkflowCases(), box.Execution, "", id)
+	if retired > 0 {
+		fmt.Fprintf(os.Stderr, "retired %d fan-out child task(s) of ended work\n", retired)
+	}
+	return errors.Join(err, retireErr)
 }
 
 // projectIDFromArgs reads --project-id=<id> or --project-id <id> out of a

@@ -3,9 +3,14 @@ package ghtriage
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -19,7 +24,51 @@ import (
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
 
-const KindAgenticChildCandidate = "implementation.child_candidate.v1"
+const (
+	KindAgenticChildCandidate = "implementation.child_candidate.v1"
+	// KindAgenticChildBundle is a finished child's candidate as a git bundle,
+	// so a parent retry can rebuild it without the child's directory.
+	KindAgenticChildBundle = "implementation.child_bundle.v1"
+
+	fanOutKeyPrefix = "fanout:"
+)
+
+// childCandidateRecord is what a finished child leaves for its parent.
+type childCandidateRecord struct {
+	TaskID           domain.ID               `json:"task_id"`
+	AttemptID        domain.ID               `json:"attempt_id"`
+	Index            int                     `json:"index"`
+	Candidate        repoworkspace.Candidate `json:"candidate"`
+	BundleEvidenceID domain.ID               `json:"bundle_evidence_id"`
+}
+
+// fanOutChildKey identifies a child across the Attempts of one parent Task. The
+// parent belongs to one accepted plan, so a changed plan has new children.
+func fanOutChildKey(parentTaskID domain.ID, index int, subTaskJSON []byte) string {
+	digest := sha256.Sum256(subTaskJSON)
+	return fmt.Sprintf("%s%s:%d:%s", fanOutKeyPrefix, parentTaskID, index, hex.EncodeToString(digest[:8]))
+}
+
+// RetireFanOutChildren cancels the waiting children of parents that cannot run
+// again. An empty parentTaskID means every parent, an empty projectID every
+// Project. It returns how many it cancelled.
+func RetireFanOutChildren(ctx context.Context, cases *workflowcase.Service, ex *execution.Service, parentTaskID, projectID domain.ID) (int, error) {
+	orphans, err := cases.OrphanedChildTasks(ctx, fanOutKeyPrefix, parentTaskID, projectID)
+	if err != nil {
+		return 0, err
+	}
+	retired := 0
+	for _, id := range orphans {
+		cancelled, err := ex.CancelEligibleTask(ctx, id)
+		if err != nil {
+			return retired, fmt.Errorf("retire fan-out child %s: %w", id, err)
+		}
+		if cancelled {
+			retired++
+		}
+	}
+	return retired, nil
+}
 
 func (i *Implementer) runFanOutAttempt(
 	runCtx context.Context,
@@ -37,6 +86,17 @@ func (i *Implementer) runFanOutAttempt(
 	fail func(error) (ImplementationResult, error),
 ) (ImplementationResult, error) {
 	subTasks := input.Plan.SubTasks
+	// F61: when this failure was the parent's last, its waiting children go too.
+	failParent := fail
+	fail = func(cause error) (ImplementationResult, error) {
+		res, err := failParent(cause)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
+		defer cancel()
+		if _, retireErr := RetireFanOutChildren(cleanCtx, i.cases, i.exec, parentTask.ID, ""); retireErr != nil {
+			err = errors.Join(err, retireErr)
+		}
+		return res, err
+	}
 	// F02: a child may write only inside the unified owner scope
 	// (plan ∩ manifest, minus pipeline paths). Without this, a
 	// non-greenfield child could commit under its own model-written
@@ -60,7 +120,10 @@ func (i *Implementer) runFanOutAttempt(
 	childIDs := make([]domain.ID, len(subTasks))
 
 	for idx, st := range subTasks {
-		stPayload, _ := json.Marshal(st)
+		stPayload, err := json.Marshal(st)
+		if err != nil {
+			return fail(fmt.Errorf("encode sub_task %d: %w", idx, err))
+		}
 		ct, err := i.exec.CreateChildTask(runCtx, parentTask.ID, execution.TaskRequest{
 			TaskClass:           ImplementationWorkKind,
 			Objective:           st.Objective,
@@ -68,12 +131,51 @@ func (i *Implementer) runFanOutAttempt(
 			AcceptanceCriteria:  []string{st.DoneWhen},
 			RequiredEnforcement: domain.EnforcementEnforced,
 			ResourceEnvelopeID:  parentTask.ResourceEnvelopeID,
+			IdempotencyKey:      fanOutChildKey(parentTask.ID, idx, stPayload),
 		})
 		if err != nil {
 			return fail(fmt.Errorf("create child task %d: %w", idx, err))
 		}
 		childTasks[idx] = ct
 		childIDs[idx] = ct.ID
+	}
+
+	// F61: an earlier Attempt of this parent may have left children in any
+	// state. Look at all of them before any sandbox starts.
+	for idx, ct := range childTasks {
+		switch ct.State {
+		case domain.TaskEligible, domain.TaskAwaitingVerification:
+		case domain.TaskExecuting:
+			// Another Attempt holds it, or a crashed one whose lease has not
+			// expired yet. That is not a failure of this parent.
+			if err := i.exec.RevokeLease(runCtx, parentAttempt.ID); err != nil {
+				return fail(fmt.Errorf("wait for child %d: %w", idx, err))
+			}
+			return ImplementationResult{Busy: true}, nil
+		default:
+			return fail(&planFailure{class: "validation", err: fmt.Errorf("child %d (%s) is %s and cannot be continued", idx, ct.ID, ct.State)})
+		}
+	}
+
+	childrenOut := make([]repoworkspace.ChildCandidate, len(subTasks))
+	childEvidence := make([]domain.ID, len(subTasks))
+	childDiffBytes := make([]int, len(subTasks))
+	// F61: a finished child is rebuilt from its stored bundle, never paid again.
+	for idx, ct := range childTasks {
+		if ct.State != domain.TaskAwaitingVerification {
+			continue
+		}
+		evidenceID, workRepo, collected, err := i.reuseFinishedChild(runCtx, ct, idx, OwnerScope(input.Plan, i.agentic).ChildScope(subTasks[idx]).Paths, parentAttempt.ID, sourceRepo, root, cfg.Commit)
+		if err != nil {
+			err = fmt.Errorf("reuse finished child %d: %w", idx, err)
+			if runCtx.Err() == nil {
+				err = &planFailure{class: "validation", err: err}
+			}
+			return fail(err)
+		}
+		childEvidence[idx] = evidenceID
+		childrenOut[idx] = repoworkspace.ChildCandidate{WorkRepoDir: workRepo, Candidate: collected.Candidate}
+		childDiffBytes[idx] = collected.TotalDiffBytes
 	}
 
 	maxParallel := i.agentic.MaxParallelSandboxes
@@ -85,9 +187,6 @@ func (i *Implementer) runFanOutAttempt(
 	fanCtx, cancelChildren := context.WithCancel(runCtx)
 	defer cancelChildren()
 
-	childrenOut := make([]repoworkspace.ChildCandidate, len(subTasks))
-	childEvidence := make([]domain.ID, len(subTasks))
-	childDiffBytes := make([]int, len(subTasks))
 	var firstErr error
 	var errMu sync.Mutex
 	setErr := func(e error) {
@@ -130,8 +229,33 @@ func (i *Implementer) runFanOutAttempt(
 		}
 	}()
 
+	// endChild ends a child Attempt that did not finish. The parent owns the
+	// retry budget: a child stopped from outside goes back unblamed, and its own
+	// failures are numbered so that the same-signature rule never blocks it.
+	endChild := func(attempt domain.Attempt, cause error) error {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
+		defer cancel()
+		var err error
+		if fanCtx.Err() != nil {
+			err = i.exec.RevokeLease(cleanCtx, attempt.ID)
+		} else {
+			signature := "child:" + failureClass(cause) + ":#"
+			var prior int
+			if prior, err = i.exec.CountFailures(cleanCtx, attempt.TaskID, signature); err == nil {
+				err = i.exec.FailAttempt(cleanCtx, attempt.ID, domain.FailureExecution, signature+strconv.Itoa(prior+1), nil)
+			}
+		}
+		if errors.Is(err, domain.ErrStaleAttempt) {
+			err = nil // Its lease was already taken away, for example by a freeze.
+		}
+		return errors.Join(cause, err)
+	}
+
 	var wg sync.WaitGroup
 	for idx, st := range subTasks {
+		if childEvidence[idx] != "" {
+			continue // reused above
+		}
 		wg.Add(1)
 		go func(idx int, st PlanSubTask, childTask domain.Task) {
 			defer wg.Done()
@@ -179,36 +303,27 @@ func (i *Implementer) runFanOutAttempt(
 				planText:          planBytes,
 			}, prov)
 			if execErr != nil {
-				cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
-				_ = i.exec.FailAttempt(cleanCtx, childAttempt.ID, domain.FailureExecution, "child-sandbox-failed", nil)
-				cleanCancel()
-				setErr(execErr)
+				setErr(endChild(childAttempt, execErr))
 				return
 			}
 
-			rawEv, _ := json.Marshal(map[string]any{
-				"task_id":    childTask.ID,
-				"attempt_id": childAttempt.ID,
-				"index":      idx,
-				"candidate":  childCollected.Candidate,
-			})
-			evObj, evErr := i.evidence.Put(fanCtx, bytes.NewReader(rawEv), evidence.Metadata{
-				Kind:      KindAgenticChildCandidate,
-				Subject:   string(childAttempt.ID),
-				MediaType: "application/json",
-			})
+			evidenceID, evErr := i.storeChildCandidate(fanCtx, childAttempt, idx, childWorkRepo, cfg.Commit, childCollected.Candidate)
 			if evErr != nil {
-				setErr(evErr)
+				setErr(endChild(childAttempt, evErr))
 				return
 			}
-			if _, cErr := i.verify.CompleteAttempt(fanCtx, childAttempt.ID, verification.CompletionManifest{EvidenceIDs: []domain.ID{evObj.ID}}); cErr != nil {
-				setErr(cErr)
-				return
+			if _, cErr := i.verify.CompleteAttempt(fanCtx, childAttempt.ID, verification.CompletionManifest{EvidenceIDs: []domain.ID{evidenceID}}); cErr != nil {
+				// The completion may have been written before the error.
+				current, readErr := i.exec.Attempt(context.WithoutCancel(fanCtx), childAttempt.ID)
+				if readErr != nil || current.State != domain.AttemptCompleted {
+					setErr(endChild(childAttempt, errors.Join(cErr, readErr)))
+					return
+				}
 			}
 			// F25: completed-but-unaccepted. The child is accepted only
 			// after the parent's combined validation passes, with that
 			// evidence; a constant verdict here was a fabricated result.
-			childEvidence[idx] = evObj.ID
+			childEvidence[idx] = evidenceID
 
 			childrenOut[idx] = repoworkspace.ChildCandidate{
 				WorkRepoDir: childWorkRepo,
@@ -265,6 +380,79 @@ func (i *Implementer) runFanOutAttempt(
 		return res, aErr
 	}
 	return res, nil
+}
+
+// storeChildCandidate stores a child's candidate and the bundle that rebuilds it.
+func (i *Implementer) storeChildCandidate(ctx context.Context, attempt domain.Attempt, index int, workRepo, baseSHA string, candidate repoworkspace.Candidate) (domain.ID, error) {
+	bundle, err := repoworkspace.CreateCleanCheckpointBundle(ctx, workRepo, baseSHA, candidate.CandidateSHA)
+	if err != nil {
+		return "", fmt.Errorf("bundle child %d: %w", index, err)
+	}
+	bundleObj, err := i.evidence.Put(ctx, bytes.NewReader(bundle), evidence.Metadata{
+		Kind: KindAgenticChildBundle, Subject: string(attempt.ID), MediaType: "application/octet-stream",
+	})
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(childCandidateRecord{TaskID: attempt.TaskID, AttemptID: attempt.ID, Index: index, Candidate: candidate, BundleEvidenceID: bundleObj.ID})
+	if err != nil {
+		return "", err
+	}
+	obj, err := i.evidence.Put(ctx, bytes.NewReader(raw), evidence.Metadata{
+		Kind: KindAgenticChildCandidate, Subject: string(attempt.ID), MediaType: "application/json",
+	})
+	return obj.ID, err
+}
+
+// reuseFinishedChild rebuilds a completed child's candidate from its stored
+// bundle, under today's child scope. Tree and changed paths must equal the record.
+func (i *Implementer) reuseFinishedChild(ctx context.Context, child domain.Task, index int, allowedPaths []string, parentAttemptID domain.ID, sourceRepo, root, baseSHA string) (evidenceID domain.ID, workRepo string, collected repoworkspace.CollectBundleResult, err error) {
+	obj, raw, found, err := i.evidence.FindBySubject(ctx, KindAgenticChildCandidate, string(child.CurrentAttemptID))
+	if err != nil {
+		return "", "", collected, err
+	}
+	if !found {
+		return "", "", collected, errors.New("its candidate record is missing")
+	}
+	var record childCandidateRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return "", "", collected, fmt.Errorf("decode its candidate record: %w", err)
+	}
+	if record.TaskID != child.ID || record.AttemptID != child.CurrentAttemptID || record.Index != index || record.Candidate.BaseSHA != baseSHA {
+		return "", "", collected, errors.New("its candidate record belongs to other work")
+	}
+	bundleObj, bundle, err := i.evidence.Get(ctx, record.BundleEvidenceID)
+	if err != nil {
+		return "", "", collected, fmt.Errorf("load its bundle: %w", err)
+	}
+	if bundleObj.Kind != KindAgenticChildBundle {
+		return "", "", collected, fmt.Errorf("unexpected child bundle kind %q", bundleObj.Kind)
+	}
+	exportDir, err := os.MkdirTemp("", "s42-child-bundle-")
+	if err != nil {
+		return "", "", collected, err
+	}
+	defer os.RemoveAll(exportDir)
+	if err := os.WriteFile(filepath.Join(exportDir, "candidate.bundle"), bundle, 0o600); err != nil {
+		return "", "", collected, err
+	}
+	workRepo = filepath.Join(root, fmt.Sprintf("box-%s-%d", parentAttemptID, index))
+	collected, err = repoworkspace.CollectBundleCandidate(ctx, repoworkspace.CollectBundleOptions{
+		SourceRepo:           sourceRepo,
+		BaseSHA:              baseSHA,
+		ExportDir:            exportDir,
+		WorkRepoDir:          workRepo,
+		AllowedPaths:         allowedPaths,
+		ExtraPipelinePaths:   i.agentic.PipelinePaths,
+		AllowExecutableEdits: i.agentic.AllowExecutableEdits,
+	})
+	if err != nil {
+		return "", "", collected, err
+	}
+	if collected.Candidate.TreeSHA != record.Candidate.TreeSHA || !slices.Equal(collected.Candidate.ChangedPaths, record.Candidate.ChangedPaths) {
+		return "", "", collected, errors.New("its bundle does not match its candidate record")
+	}
+	return obj.ID, workRepo, collected, nil
 }
 
 // acceptFanOutChildren accepts completed-but-unaccepted fan-out children
