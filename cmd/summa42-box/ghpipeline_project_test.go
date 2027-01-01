@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,12 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/SofiaFlux/summa42/internal/clock"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/execution"
 	"github.com/SofiaFlux/summa42/internal/ghtriage"
 	"github.com/SofiaFlux/summa42/internal/modelrun/modelruntest"
-	"github.com/SofiaFlux/summa42/internal/runmanifest"
 	"github.com/SofiaFlux/summa42/internal/workflow"
 	"github.com/SofiaFlux/summa42/internal/workflowcase"
 )
@@ -224,46 +223,84 @@ func TestPerCaseStageRefusesOtherProjectsCase(t *testing.T) {
 	}
 }
 
-type noReviewerModel struct{ ghtriage.ReviewerModel }
-
-// The four stages that pick cases by Mission, each given a case it has
-// something to say about: only the case's own Project and an unscoped stage see it.
+// The four stages that pick cases by Mission, run through their real
+// run-gh-* entry points with --project-id, each given a case of project_a it
+// has something to say about: scoped to project_b a stage touches nothing and
+// never calls the model, scoped to project_a it reaches its case. Dropping
+// WithProject from any run-gh-* wiring fails here (Opus B1 on #261).
 func TestMissionStagesPickOnlyTheirProjectsCases(t *testing.T) {
 	ctx := context.Background()
 	f := newTriageDriverFixture(t, initializedCollective(t))
-	defer f.Close()
 	stuck := f.addCaseWithAnUnreplayableTriage(t, "o/r#42", "2026-09-28T10:00:00Z")
 	if _, err := f.store.DB().ExecContext(ctx, `UPDATE workflow_cases SET project_id = 'project_a' WHERE case_id = ?`, stuck); err != nil {
 		t.Fatal(err)
 	}
 	f.addProjectCase(t, "project_a", "github:o/r#1", ghtriage.PlanRepairWorkKind)
 	f.addProjectCase(t, "project_a", "github:o/r#2", ghtriage.PlanReviewWorkKind)
-	for name, touched := range map[string]func(domain.ID) (int, error){
-		"triage-driver": func(id domain.ID) (int, error) {
-			r, err := ghtriage.NewDriver(f.cases, f.execSvc, f.verifSvc, runmanifest.New(f.store, runmanifest.StaticContext{}), f.evidence, clock.System{}).WithProject(id).Tick(ctx, f.mission)
-			return len(r.Failures), err
-		},
-		"triage-review": func(id domain.ID) (int, error) {
-			r, err := ghtriage.NewReviewer(f.cases, f.evidence, ghtriage.NewReviewIndex(f.store, clock.System{}), noReviewerModel{}, clock.System{}).WithProject(id).Tick(ctx, f.mission)
-			return r.Skipped + r.Failed + r.Reviewed, err
-		},
-		"plan": func(id domain.ID) (int, error) {
-			r, err := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidence, chunkedPlanStub{}).WithProject(id).Tick(ctx, f.mission)
-			return len(r.Failures), err
-		},
-		"plan-review": func(id domain.ID) (int, error) {
-			r, err := ghtriage.NewPlanReviewer(f.cases, f.execSvc, f.verifSvc, f.evidence, chunkedPlanReviewStub{}).WithProject(id).Tick(ctx, f.mission)
-			return len(r.Failures) + r.Reviewed, err
-		},
+	f.Close()
+
+	dir := t.TempDir()
+	marker, model := filepath.Join(dir, "model-ran"), filepath.Join(dir, "model")
+	if err := os.WriteFile(model, []byte("#!/bin/sh\ncat > /dev/null\ntouch "+marker+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// touched runs one stage scoped to project and counts what its JSON
+	// result says it reached; a stage that reached its case may also fail
+	// the command, which is the run error, not a test failure.
+	touched := func(t *testing.T, run func(ctx context.Context, args []string) error, args []string, count func(out string) int) (int, error) {
+		t.Helper()
+		readStdout := captureStdout(t)
+		err := run(ctx, args)
+		return count(readStdout()), err
+	}
+	decode := func(t *testing.T, out string, v any) {
+		t.Helper()
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out)), v); err != nil {
+			t.Fatalf("stdout %q is not a stage result: %v", out, err)
+		}
+	}
+	mission := []string{"--mission", string(f.mission)}
+	withModel := slices.Concat(mission, []string{"--model-binary", model, "--model-timeout", "5s"})
+	for name, stage := range map[string]struct {
+		run   func(ctx context.Context, args []string) error
+		args  []string
+		count func(t *testing.T, out string) int
+	}{
+		"triage-driver": {runGHTriageDriver, mission, func(t *testing.T, out string) int {
+			var r ghtriage.DriverResult
+			decode(t, out, &r)
+			return r.Accepted + r.Assessed + r.Blocked + r.Superseded + len(r.Failures)
+		}},
+		"triage-review": {runGHTriageReview, withModel, func(t *testing.T, out string) int {
+			var r ghtriage.ReviewResult
+			decode(t, out, &r)
+			return r.Reviewed + r.Skipped + r.AlreadyReviewed + r.NoDecision + r.Unreconciled + r.LostRace + r.Failed
+		}},
+		"plan": {runGHPlan, withModel, func(t *testing.T, out string) int {
+			var r ghtriage.PlannerResult
+			decode(t, out, &r)
+			return r.Planned + r.Deferred + len(r.Failures)
+		}},
+		"plan-review": {runGHPlanReview, withModel, func(t *testing.T, out string) int {
+			var r ghtriage.PlanReviewResult
+			decode(t, out, &r)
+			return r.Reviewed + r.Held + r.Busy + len(r.Failures)
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if n, err := touched("project_b"); err != nil || n != 0 {
+			_ = os.Remove(marker)
+			n, err := touched(t, stage.run, append(slices.Clone(stage.args), "--project-id=project_b"),
+				func(out string) int { return stage.count(t, out) })
+			if err != nil || n != 0 {
 				t.Errorf("scoped to project_b it touched %d case(s), %v; want none", n, err)
 			}
-			for _, id := range []domain.ID{"project_a", ""} {
-				if n, err := touched(id); err != nil || n == 0 {
-					t.Errorf("scope %q touched %d case(s), %v; want its case", id, n, err)
-				}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Errorf("scoped to project_b it ran the model on another Project's case")
+			}
+			n, _ = touched(t, stage.run, append(slices.Clone(stage.args), "--project-id=project_a"),
+				func(out string) int { return stage.count(t, out) })
+			if n == 0 {
+				t.Errorf("scoped to project_a it touched nothing; want its case")
 			}
 		})
 	}
