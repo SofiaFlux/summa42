@@ -1663,6 +1663,46 @@ func TestChildPlanReachesHarness(t *testing.T) {
 	}
 }
 
+// TestChildRepairReceivesPriorReviews (F63): on a repair, a fan-out child
+// receives the same document as the single-sandbox path: the accepted plan
+// with the reviewer's reasons beside it, in the read-only plan mount. The
+// fake docker fails the child unless both reasons are in the mounted file.
+func TestChildRepairReceivesPriorReviews(t *testing.T) {
+	subTasks := []PlanSubTask{
+		{Objective: "Write pkg/alpha", DoneWhen: "pkg/alpha/a.go exists", AllowedPrefixes: []string{"pkg/alpha/"}},
+	}
+	stepBody := `
+      plan_mount=$(grep -o -e '--mount=type=bind,src=[^ ]*,dst=/task/plan.md,readonly' "$argsfile" || true)
+      if [ -z "$plan_mount" ]; then echo "F63: no read-only /task/plan.md mount in child docker create args" >&2; exit 9; fi
+      plan_src=$(printf '%s\n' "$plan_mount" | sed 's/.*src=//;s/,dst=.*//')
+      if ! grep -q 'Split plan into parallel child tasks' "$plan_src"; then echo "F63: accepted plan not in mounted document" >&2; exit 9; fi
+      if ! grep -q 'prior_reviews' "$plan_src"; then echo "F63: prior_reviews missing from mounted document" >&2; exit 9; fi
+      if ! grep -q 'child repair reason one in full' "$plan_src"; then echo "F63: first reason missing from mounted document" >&2; exit 9; fi
+      if ! grep -q 'child repair reason two in full' "$plan_src"; then echo "F63: second reason missing from mounted document" >&2; exit 9; fi
+      mkdir -p "$ws_src/pkg/alpha"
+      printf 'package alpha\nfunc A() int { return 1 }\n' > "$ws_src/pkg/alpha/a.go"
+      git -C "$ws_src" add pkg/alpha/a.go
+      git -C "$ws_src" -c user.name="Agent" -c user.email="agent@invalid" commit -qm "child alpha repair"
+`
+	s := readyFanOutStage(t, subTasks, stepBody, []string{"test", "-f", "pkg/alpha/a.go"})
+	parentAttempt := s.startParentAttempt(t)
+	impl := s.implementer(t, teb.NewWatcherRegistry(), 50*time.Millisecond)
+	in := s.input(subTasks)
+	in.Plan.Source.AllowedPaths = append(in.Plan.Source.AllowedPaths, "pkg/alpha/a.go")
+	in.PriorReviews = []PriorReview{
+		{Stage: RepairOfCodeReview, Reason: "child repair reason one in full"},
+		{Stage: RepairOfCodeReview, Reason: "child repair reason two in full"},
+	}
+	res, err := impl.runFanOutAttempt(s.f.ctx, s.f.ctx, teb.NewDockerProvider(s.mockDocker), s.c, s.parentTask, parentAttempt,
+		10*time.Minute, in, s.sourceRepo, t.TempDir(), s.expected(), s.cfg.Source, s.sourceState, s.fail(parentAttempt))
+	if err != nil {
+		t.Fatalf("fanout repair run failed, reasons did not reach child harness: %v", err)
+	}
+	if res.Record == nil || !res.Record.AllPassed {
+		t.Fatalf("expected passing fanout record, got %+v", res.Record)
+	}
+}
+
 // --- F24b: held fan-out children accepted on resume ---
 
 type fanoutDepSigner struct {

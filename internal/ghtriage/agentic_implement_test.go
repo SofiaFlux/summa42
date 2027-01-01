@@ -524,6 +524,9 @@ EOF
       git -C "$ws_src" bundle create "$out_src/candidate.bundle" "` + commit + `..HEAD"
     elif [ -n "$proxy_src" ]; then
       if env | grep -q 'sk-ant-live-secret'; then echo "LEAKED_CREDENTIAL" >&2; exit 9; fi
+      # F63: keep a copy of the mounted plan file for the test to read.
+      plan_src=$(printf '%s\n' "$last_create" | grep -o 'src=[^,]*,dst=/task/plan.md[^ ]*' | sed 's/^src=//;s/,dst=.*//' || true)
+      if [ -n "$plan_src" ]; then cp "$plan_src" "` + dockerLog + `.plan"; fi
       python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("'"${proxy_src}/proxy.sock"'"); s.sendall(b"GET /s42/probe HTTP/1.1\r\nHost: unix\r\n\r\n"); s.recv(64)'
       printf 'package test\n// agentic built and tested\n' > "$ws_src/` + writtenFile + `"
       git -C "$ws_src" add ` + writtenFile + `

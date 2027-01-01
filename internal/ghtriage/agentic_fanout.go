@@ -109,10 +109,11 @@ func (i *Implementer) runFanOutAttempt(
 		}
 	}
 	// F54: children receive the accepted plan the same way the parent
-	// does (F10). Serialize once, before any child task exists; a
+	// does (F10), and on a repair the same document with the reviewer's
+	// reasons (F63). Serialize once, before any child task exists; a
 	// serialization failure fails the attempt — no silent child run
 	// without a plan.
-	planBytes, err := input.Plan.Canonical()
+	planBytes, err := agenticPlanDocument(input)
 	if err != nil {
 		return fail(fmt.Errorf("agentic fan-out refused: accepted plan cannot be serialized: %w", err))
 	}
