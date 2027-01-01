@@ -219,7 +219,7 @@ func runLargeWorkReport(ctx context.Context, args []string) error {
 
 	cases := box.WorkflowCases()
 	missionID := domain.ID(strings.TrimSpace(mission))
-	missionCases, err := cases.ListBySource(ctx, missionID, ghtriage.SourceGitHub)
+	missionCases, err := cases.ListBySource(ctx, missionID, "", ghtriage.SourceGitHub)
 	if err != nil {
 		return err
 	}

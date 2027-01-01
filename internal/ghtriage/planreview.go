@@ -90,6 +90,8 @@ type PlanReviewer struct {
 	// manifestResolver, when set, lets review reject a sub-task outside
 	// OwnerScope(plan, manifest) before any model call or Attempt (F51).
 	manifestResolver ManifestResolver
+	// projectID limits a tick to one Project's cases; empty means every Project.
+	projectID domain.ID
 }
 
 // WithManifestResolver attaches the verified-manifest lookup used by the
@@ -160,11 +162,17 @@ func contains(values []string, value string) bool {
 	return false
 }
 
+// WithProject scopes the reviewer to one Project's cases; empty means every Project.
+func (r *PlanReviewer) WithProject(id domain.ID) *PlanReviewer {
+	r.projectID = id
+	return r
+}
+
 func (r *PlanReviewer) Tick(ctx context.Context, mission domain.ID) (PlanReviewResult, error) {
 	if r == nil || r.cases == nil || r.exec == nil || r.verify == nil || r.evidence == nil || r.model == nil {
 		return PlanReviewResult{}, errors.New("plan reviewer is not configured")
 	}
-	cases, err := r.cases.ListActive(ctx, mission)
+	cases, err := r.cases.ListActive(ctx, mission, r.projectID)
 	if err != nil {
 		return PlanReviewResult{}, err
 	}

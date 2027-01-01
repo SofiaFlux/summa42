@@ -106,7 +106,7 @@ func (d *Driver) StepOnce(ctx context.Context) (DriverResult, error) {
 	if err := d.configured(); err != nil {
 		return result, err
 	}
-	active, err := d.cases.ListActive(ctx, d.config.MissionID)
+	active, err := d.cases.ListActive(ctx, d.config.MissionID, "")
 	if err != nil {
 		return result, err
 	}

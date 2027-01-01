@@ -1948,6 +1948,10 @@ func runGHTriageDriver(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context is required")
 	}
+	args, projectID, err := takeProjectID("run-gh-triage-driver", args)
+	if err != nil {
+		return err
+	}
 	missionID, err := parseGHTriageDriverFlags(args)
 	if err != nil {
 		return err
@@ -1976,7 +1980,7 @@ func runGHTriageDriver(ctx context.Context, args []string) error {
 	}
 	defer box.Close()
 	driver := ghtriage.NewDriver(box.WorkflowCases(),
-		box.Execution, box.Verification, box.RunManifests, box.Evidence, box.Clock)
+		box.Execution, box.Verification, box.RunManifests, box.Evidence, box.Clock).WithProject(projectID)
 	result, err := driver.Tick(ctx, missionID)
 	if err != nil {
 		return err
@@ -2167,6 +2171,10 @@ func runGHPlan(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context is required")
 	}
+	args, projectID, err := takeProjectID("run-gh-plan", args)
+	if err != nil {
+		return err
+	}
 	mission, grounding, modelConfig, err := parseGHPlanFlagsCtx(ctx, args)
 	if err != nil {
 		return err
@@ -2200,7 +2208,7 @@ func runGHPlan(ctx context.Context, args []string) error {
 	adapter = adapter.WithLedger(box.Store, "plan", "")
 	planner := ghtriage.NewPlanner(box.WorkflowCases(),
 		box.Execution, box.Verification, box.Evidence, adapter).
-		WithManifestResolver(manifestScopeResolver(box, home))
+		WithManifestResolver(manifestScopeResolver(box, home)).WithProject(projectID)
 	planner.SetConfig(plannerConfig(modelConfig))
 	if grounding != nil {
 		if err := planner.SetGrounding(*grounding); err != nil {
@@ -2245,6 +2253,10 @@ func runGHTriageReview(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context is required")
 	}
+	args, projectID, err := takeProjectID("run-gh-triage-review", args)
+	if err != nil {
+		return err
+	}
 	missionID, modelConfig, err := parseGHTriageReviewFlagsCtx(ctx, args)
 	if err != nil {
 		return err
@@ -2280,7 +2292,7 @@ func runGHTriageReview(ctx context.Context, args []string) error {
 	adapter = adapter.WithLedger(box.Store, "triage-review", "")
 	reviewer := ghtriage.NewReviewer(box.WorkflowCases(),
 		box.Evidence, ghtriage.NewReviewIndex(box.Store, box.Clock), adapter, box.Clock).
-		WithExecution(box.Execution).WithContainment(box.Containment)
+		WithExecution(box.Execution).WithContainment(box.Containment).WithProject(projectID)
 	result, err := reviewer.Tick(ctx, missionID)
 	if err != nil {
 		return err

@@ -22,6 +22,7 @@ const (
 	ReasonHeldByLabel     = "held-by-label"
 	ReasonCaseNotActive   = "case-not-active"
 	ReasonEnsureFailed    = "ensure-failed"
+	ReasonOtherProject    = "other-project"
 
 	TriageBug          = "bug"
 	TriageFeature      = "feature"

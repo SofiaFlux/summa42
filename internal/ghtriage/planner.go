@@ -169,6 +169,12 @@ func NewPlanner(cases *workflowcase.Service, exec *execution.Service, verify *ve
 	return &Planner{gate: NewPlanningGate(cases, exec, verify, store), cases: cases, evidence: store, model: model}
 }
 
+// WithProject scopes the planner to one Project's cases; empty means every Project.
+func (p *Planner) WithProject(id domain.ID) *Planner {
+	p.gate.projectID = id
+	return p
+}
+
 // SetConfig must not race a running Tick.
 func (p *Planner) SetConfig(cfg PlannerConfig) { p.cfg = cfg }
 

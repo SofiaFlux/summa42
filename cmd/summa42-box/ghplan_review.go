@@ -48,6 +48,10 @@ func runGHPlanReview(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context is required")
 	}
+	args, projectID, err := takeProjectID("run-gh-plan-review", args)
+	if err != nil {
+		return err
+	}
 	mission, baseSHA, modelConfig, maxRepairs, err := parseGHPlanReviewFlagsCtx(ctx, args)
 	if err != nil {
 		return err
@@ -76,7 +80,7 @@ func runGHPlanReview(ctx context.Context, args []string) error {
 	defer box.Close()
 	adapter = adapter.WithLedger(box.Store, "plan-review", "")
 	reviewer := ghtriage.NewPlanReviewer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).WithModelTimeout(adapter.Timeout()).WithBaseSHA(strings.TrimSpace(baseSHA)).WithReviewer(reviewerIdentity(modelConfig)).WithContainment(box.Containment).WithManifestResolver(manifestScopeResolver(box, home))
-	reviewer.WithMaxRepairs(maxRepairs)
+	reviewer.WithMaxRepairs(maxRepairs).WithProject(projectID)
 	result, err := reviewer.Tick(ctx, domain.ID(strings.TrimSpace(mission)))
 	if err != nil {
 		return err

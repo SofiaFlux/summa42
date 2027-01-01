@@ -66,6 +66,8 @@ type Case struct {
 	CompletedSteps, MaxSteps                            int
 	RemainingBudget                                     int64
 	ProgressSignature                                   string
+	// ProjectID is set when the case is created and never changes.
+	ProjectID domain.ID
 }
 
 type AssessmentRecord struct {
@@ -97,7 +99,7 @@ type VerificationRecord struct {
 
 const caseColumns = `case_id, mission_id, source, object_id, revision_id,
 		observation_evidence_id, state, current_work_id, next_work_json, grant_json,
-		completed_steps, max_steps, remaining_budget, progress_signature, initial_request_json, phase`
+		completed_steps, max_steps, remaining_budget, progress_signature, initial_request_json, phase, project_id`
 
 const verificationColumns = `verification_id, case_id, verifier_id, verifier_type, snapshot_hash,
 		snapshot_json, evidence_ids_json, created_at`
@@ -166,7 +168,9 @@ func (s *Service) FindVerification(ctx context.Context, caseID domain.ID) (Verif
 	return record, true, nil
 }
 
-func (s *Service) ListActive(ctx context.Context, missionID domain.ID) ([]Case, error) {
+// ListActive returns the mission's ACTIVE cases of one Project; an empty
+// projectID means every Project.
+func (s *Service) ListActive(ctx context.Context, missionID, projectID domain.ID) ([]Case, error) {
 	if s == nil || s.store == nil {
 		return nil, errors.New("workflow case service is not configured")
 	}
@@ -175,8 +179,8 @@ func (s *Service) ListActive(ctx context.Context, missionID domain.ID) ([]Case, 
 		return nil, errors.New("mission ID is required")
 	}
 	rows, err := s.store.DB().QueryContext(ctx,
-		`SELECT `+caseColumns+` FROM workflow_cases WHERE state = ? AND mission_id = ? ORDER BY case_id`,
-		Active, missionID)
+		`SELECT `+caseColumns+` FROM workflow_cases WHERE state = ? AND mission_id = ? AND (? = '' OR project_id = ?) ORDER BY case_id`,
+		Active, missionID, projectID, projectID)
 	if err != nil {
 		return nil, fmt.Errorf("list active workflow cases: %w", err)
 	}
@@ -278,8 +282,9 @@ func (s *Service) ListByObject(ctx context.Context, missionID domain.ID, source,
 }
 
 // ListBySource returns every case of one source across all states, which the
-// reviewer needs because a superseded case it must re-read is BLOCKED.
-func (s *Service) ListBySource(ctx context.Context, missionID domain.ID, source string) ([]Case, error) {
+// reviewer needs because a superseded case it must re-read is BLOCKED. An empty
+// projectID means every Project.
+func (s *Service) ListBySource(ctx context.Context, missionID, projectID domain.ID, source string) ([]Case, error) {
 	if s == nil || s.store == nil {
 		return nil, errors.New("workflow case service is not configured")
 	}
@@ -288,7 +293,7 @@ func (s *Service) ListBySource(ctx context.Context, missionID domain.ID, source 
 	if missionID == "" || source == "" {
 		return nil, errors.New("mission and source are required")
 	}
-	return s.listWhere(ctx, `mission_id = ? AND source = ?`, missionID, source)
+	return s.listWhere(ctx, `mission_id = ? AND source = ? AND (? = '' OR project_id = ?)`, missionID, source, projectID, projectID)
 }
 
 func (s *Service) listWhere(ctx context.Context, predicate string, args ...any) ([]Case, error) {
@@ -582,7 +587,7 @@ func (s *Service) prepareObservation(observation Observation) (preparedObservati
 	return prepared, nil
 }
 
-func (s *Service) ensureTx(ctx context.Context, tx *sql.Tx, prepared preparedObservation) (Case, error) {
+func (s *Service) ensureTx(ctx context.Context, tx *sql.Tx, prepared preparedObservation, projectID domain.ID) (Case, error) {
 	observation := prepared.observation
 	if err := s.purposes.ValidatePurposeTx(ctx, tx, domain.PurposeRef{Kind: domain.PurposeMission, ID: observation.MissionID}); err != nil {
 		return Case{}, err
@@ -597,12 +602,12 @@ func (s *Service) ensureTx(ctx context.Context, tx *sql.Tx, prepared preparedObs
 	if _, err := tx.ExecContext(ctx, `INSERT INTO workflow_cases (
 		case_id, mission_id, source, object_id, revision_id, observation_evidence_id,
 		initial_request_json, grant_json, state, current_work_id, next_work_json,
-		completed_steps, max_steps, remaining_budget, progress_signature, phase, created_at, updated_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		completed_steps, max_steps, remaining_budget, progress_signature, phase, project_id, created_at, updated_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(mission_id, source, object_id, revision_id) DO NOTHING`,
 		domain.NewID("case"), observation.MissionID, observation.Source, observation.ObjectID,
 		observation.RevisionID, observation.EvidenceID, prepared.requestJSON, prepared.grantJSON, Active,
-		prepared.workID, prepared.workJSON, 0, observation.MaxSteps, observation.RemainingBudget, "", initialPhase, prepared.now, prepared.now,
+		prepared.workID, prepared.workJSON, 0, observation.MaxSteps, observation.RemainingBudget, "", initialPhase, projectID, prepared.now, prepared.now,
 	); err != nil {
 		return Case{}, err
 	}
@@ -651,7 +656,7 @@ func (s *Service) Ensure(ctx context.Context, observation Observation) (Case, er
 	var result Case
 	if err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		result, err = s.ensureTx(ctx, tx, prepared)
+		result, err = s.ensureTx(ctx, tx, prepared, defaultProjectID)
 		return err
 	}); err != nil {
 		return Case{}, fmt.Errorf("ensure workflow case: %w", err)
@@ -694,7 +699,7 @@ func scanCaseColumns(row rowScanner, requestJSON *string, extra ...any) (Case, e
 	var workJSON, grantJSON string
 	targets := append([]any{&c.ID, &c.MissionID, &c.Source, &c.ObjectID, &c.RevisionID,
 		&c.ObservationEvidenceID, &c.State, &c.CurrentWorkID, &workJSON, &grantJSON,
-		&c.CompletedSteps, &c.MaxSteps, &c.RemainingBudget, &c.ProgressSignature, requestJSON, &c.Phase}, extra...)
+		&c.CompletedSteps, &c.MaxSteps, &c.RemainingBudget, &c.ProgressSignature, requestJSON, &c.Phase, &c.ProjectID}, extra...)
 	if err := row.Scan(targets...); err != nil {
 		return Case{}, err
 	}

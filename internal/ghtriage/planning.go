@@ -35,6 +35,8 @@ type PlanningGate struct {
 	exec     *execution.Service
 	verify   *verification.Service
 	evidence *evidence.Store
+	// projectID limits the gate to one Project's cases; empty means every Project.
+	projectID domain.ID
 }
 
 func NewPlanningGate(cases *workflowcase.Service, exec *execution.Service, verify *verification.Service, store *evidence.Store) *PlanningGate {
@@ -56,7 +58,7 @@ func (g *PlanningGate) List(ctx context.Context, missionID domain.ID) ([]Plannin
 	if g == nil || g.cases == nil || g.exec == nil || g.verify == nil || g.evidence == nil {
 		return nil, nil, errors.New("planning gate is not configured")
 	}
-	active, err := g.cases.ListActive(ctx, missionID)
+	active, err := g.cases.ListActive(ctx, missionID, g.projectID)
 	if err != nil {
 		return nil, nil, err
 	}

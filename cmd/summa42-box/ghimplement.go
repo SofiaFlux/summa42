@@ -58,6 +58,10 @@ func runGHImplement(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context is required")
 	}
+	args, projectID, err := takeProjectID("run-gh-implement", args)
+	if err != nil {
+		return err
+	}
 	caseID, source, root, modelConfig, validation, err := parseGHImplementFlagsCtx(ctx, args)
 	if err != nil {
 		return err
@@ -101,6 +105,9 @@ func runGHImplement(ctx context.Context, args []string) error {
 		return err
 	}
 	defer box.Close()
+	if err := requireCaseProject(ctx, box.WorkflowCases(), caseID, projectID); err != nil {
+		return err
+	}
 	validator, err := validatorFor(validation, modelConfig.RunAsUser, reviewerUser)
 	if err != nil {
 		return err

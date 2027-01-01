@@ -93,7 +93,7 @@ func TestListBySourceSpansEveryState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cases, err := svc.ListBySource(ctx, "mission-1", "github")
+	cases, err := svc.ListBySource(ctx, "mission-1", "", "github")
 	if err != nil {
 		t.Fatal(err)
 	}
