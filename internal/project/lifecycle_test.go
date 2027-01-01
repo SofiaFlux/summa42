@@ -3,6 +3,7 @@ package project
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/SofiaFlux/summa42/internal/purpose"
 	"github.com/SofiaFlux/summa42/internal/resources"
 	"github.com/SofiaFlux/summa42/internal/testutil"
+	"github.com/pressly/goose/v3"
 )
 
 type stubOpProvider struct{ name string }
@@ -371,3 +373,97 @@ type stubIntent struct {
 }
 
 func (i stubIntent) DescriptorType() string { return i.desc }
+
+// F30: a legacy rootless envelope (project_id NULL since migration 00040)
+// belongs to the default Project after the upgrade, so pausing default
+// revokes its leases and refuses new work on it.
+func TestPauseDefaultStopsLegacyEnvelopeWork(t *testing.T) {
+	f := newLifecycleFixture(t)
+	ctx := context.Background()
+	db := f.svc.store.DB()
+	stamp := f.clk.Now().UTC().Format(time.RFC3339Nano)
+	// Legacy envelope as migration 00040 left it: child of the Collective
+	// root, no Project. A second rootless one has no parent at all.
+	for _, env := range []struct{ id, parent string }{
+		{"envelope_legacy", string(CollectiveRootEnvelopeID)},
+		{"envelope_legacy_rootless", ""},
+	} {
+		var parent any
+		if env.parent != "" {
+			parent = env.parent
+		}
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, parent_envelope_id, hard_limit, created_at) VALUES (?, ?, 10, ?)`,
+			env.id, parent, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Replay the upgrade: down to the version before F30, then back up.
+	provider, err := goose.NewProvider(goose.DialectSQLite3, db,
+		os.DirFS("../state/sqlite/migrations"), goose.WithTableName("schema_migrations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.DownTo(ctx, 42); err != nil {
+		t.Fatalf("down to v42: %v", err)
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("upgrade past v42: %v", err)
+	}
+	for _, id := range []string{"envelope_legacy", "envelope_legacy_rootless"} {
+		var proj string
+		if err := db.QueryRowContext(ctx,
+			`SELECT COALESCE(project_id, '') FROM resource_envelopes WHERE envelope_id = ?`, id).Scan(&proj); err != nil {
+			t.Fatal(err)
+		}
+		if proj != string(DefaultProjectID) {
+			t.Fatalf("envelope %s project_id = %q, want %q", id, proj, DefaultProjectID)
+		}
+	}
+	// The Collective root itself stays projectless.
+	var rootProj string
+	if err := db.QueryRowContext(ctx,
+		`SELECT COALESCE(project_id, '') FROM resource_envelopes WHERE envelope_id = ?`,
+		CollectiveRootEnvelopeID).Scan(&rootProj); err != nil {
+		t.Fatal(err)
+	}
+	if rootProj != "" {
+		t.Fatalf("collective root project_id = %q, want empty", rootProj)
+	}
+
+	task, err := f.exec.CreateTask(ctx, execution.TaskRequest{
+		Purpose:              domain.PurposeRef{Kind: domain.PurposeMission, ID: f.missionID},
+		TaskClass:            "github.issue.implement",
+		Objective:            "Legacy envelope work",
+		IdempotencyKey:       "work-legacy",
+		AcceptanceCriteria:   []string{"done"},
+		RequiredCapabilities: []string{"workspace.repo.write"},
+		AuthorityCeiling:     []string{"workspace.repo.write"},
+		ResourceEnvelopeID:   "envelope_legacy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	att, err := f.exec.StartAttempt(ctx, task.ID, "codex", time.Minute)
+	if err != nil {
+		t.Fatalf("StartAttempt before pause: %v", err)
+	}
+
+	pauseCmd, err := NewTransitionCommand(f.owner, f.collectiveID, DefaultProjectID, "default", ActionPause, "pause default", f.clk.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.TransitionSigned(ctx, pauseCmd); err != nil {
+		t.Fatalf("pause default: %v", err)
+	}
+	var leaseState string
+	if err := db.QueryRowContext(ctx, `SELECT lease_state FROM attempts WHERE attempt_id = ?`, att.ID).Scan(&leaseState); err != nil {
+		t.Fatal(err)
+	}
+	if leaseState != string(domain.LeaseRevoked) {
+		t.Fatalf("legacy attempt lease_state = %s, want REVOKED after pausing default", leaseState)
+	}
+	if _, err := f.exec.StartAttempt(ctx, task.ID, "codex", time.Minute); !errors.Is(err, domain.ErrProjectPaused) {
+		t.Fatalf("StartAttempt on legacy envelope after pausing default = %v, want ErrProjectPaused", err)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SofiaFlux/summa42/internal/board"
 	"github.com/SofiaFlux/summa42/internal/domain"
 	"github.com/SofiaFlux/summa42/internal/evidence"
 	"github.com/SofiaFlux/summa42/internal/execution"
@@ -991,5 +992,23 @@ func TestObserveOnceAutoGrantLabel(t *testing.T) {
 	}
 	if c.MaxSteps < 8 {
 		t.Fatalf("expected max steps >= 8, got %d", c.MaxSteps)
+	}
+}
+
+// F30: the board sync must not swallow the envelope Project lookup error;
+// a missing envelope fails the sync instead of filing the card projectless.
+func TestSyncBoardItemFailsOnUnknownEnvelope(t *testing.T) {
+	f := setupObserve(t)
+	cfg := f.cfg
+	cfg.ResourceEnvelopeID = "envelope_missing"
+	issue := Issue{Repository: "o/r", Number: 7, Title: "t", URL: "https://example.invalid/7"}
+	clk := testutil.NewClock(time.Date(2026, 9, 24, 12, 0, 0, 0, time.UTC))
+	b := board.NewService(f.store, clk, f.purposes, f.evidenceStore)
+	err := syncBoardItem(f.ctx, b, cfg, issue, cfg.Grant)
+	if err == nil {
+		t.Fatal("syncBoardItem with unknown envelope = nil, want lookup error")
+	}
+	if !strings.Contains(err.Error(), "envelope_missing") {
+		t.Fatalf("syncBoardItem error = %v, want it to name the envelope", err)
 	}
 }

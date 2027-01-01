@@ -161,8 +161,9 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
    fetch, so keeping that clone current stays the Owner's job. The worker is scoped to its Project and
    private Projects never use fallback reviewers (`F05`–`F07`, merged). Still open:
    pipeline stages pick cases by Mission, not by Project (`F50`), long steps are cut
-   by the pass timeout (`F32`), and `PAUSED` enforcement, legacy envelopes, the
-   signing prompt and board sync (`F29`–`F31`, `F33`).
+   by the pass timeout (`F32`), and `PAUSED` enforcement, the
+   signing prompt and board sync (`F29`, `F31`, `F33`); legacy rootless
+   envelopes belong to the default Project (`F30`).
 3. **R3 gate checks imports, not calls.** `tests/acceptance/architecture_test.go`
    only proves a package is a `go list -deps` dependency of `cmd/...`. Company OS
    packages (`company`, `obligation`, `invariant`, `attention`) pass because

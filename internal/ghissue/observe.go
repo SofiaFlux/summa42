@@ -335,9 +335,13 @@ func syncBoardItem(ctx context.Context, b *board.Service, cfg ObserveConfig, iss
 	if err != nil {
 		return err
 	}
+	db := b.DB()
+	if db == nil {
+		return fmt.Errorf("board sync for envelope %s: no database to resolve its Project", cfg.ResourceEnvelopeID)
+	}
 	var projID string
-	if db := b.DB(); db != nil {
-		_ = db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(project_id, ''), 'project_default') FROM resource_envelopes WHERE envelope_id = ?`, cfg.ResourceEnvelopeID).Scan(&projID)
+	if err := db.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(project_id, ''), 'project_default') FROM resource_envelopes WHERE envelope_id = ?`, cfg.ResourceEnvelopeID).Scan(&projID); err != nil {
+		return fmt.Errorf("resolve Project of envelope %s for board sync: %w", cfg.ResourceEnvelopeID, err)
 	}
 	item.ProjectID = domain.ID(projID)
 	item.RequiredCapabilities = cfg.effectiveCapabilities()
