@@ -398,6 +398,19 @@ func TestPauseDefaultStopsLegacyEnvelopeWork(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Pins against tagging every NULL envelope: a child of a legacy
+	// envelope and another Project's sub-envelope stay untouched.
+	alpha := f.createAndFundProject(t, "alpha", 20)
+	for _, env := range []struct{ id, parent string }{
+		{"envelope_legacy_child", "envelope_legacy"},
+		{"envelope_alpha_child", string(alpha.EnvelopeID)},
+	} {
+		if _, err := db.ExecContext(ctx,
+			`INSERT INTO resource_envelopes(envelope_id, parent_envelope_id, hard_limit, created_at) VALUES (?, ?, 10, ?)`,
+			env.id, env.parent, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Replay the upgrade: down to the version before F30, then back up.
 	provider, err := goose.NewProvider(goose.DialectSQLite3, db,
 		os.DirFS("../state/sqlite/migrations"), goose.WithTableName("schema_migrations"))
@@ -418,6 +431,16 @@ func TestPauseDefaultStopsLegacyEnvelopeWork(t *testing.T) {
 		}
 		if proj != string(DefaultProjectID) {
 			t.Fatalf("envelope %s project_id = %q, want %q", id, proj, DefaultProjectID)
+		}
+	}
+	for _, id := range []string{"envelope_legacy_child", "envelope_alpha_child"} {
+		var proj string
+		if err := db.QueryRowContext(ctx,
+			`SELECT COALESCE(project_id, '') FROM resource_envelopes WHERE envelope_id = ?`, id).Scan(&proj); err != nil {
+			t.Fatal(err)
+		}
+		if proj != "" {
+			t.Fatalf("envelope %s project_id = %q, want empty (only rootless legacy envelopes are adopted)", id, proj)
 		}
 	}
 	// The Collective root itself stays projectless.

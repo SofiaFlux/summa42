@@ -117,9 +117,8 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
   outside `internal` only when they are not part of the kernel.
 - **Fail closed (target rule; open fixes tracked in `fix-plan.md`).** Policy
   compile/evaluation errors, unreadable emergency state, unknown outcomes and
-  mismatched digests deny rather than default. Fail-open paths still open: a lost
-  egress signal (`F59`), a
-  swallowed Project lookup at intake (`F30`) and board sync (`F33`). Errors are
+  mismatched digests deny rather than default. Fail-open paths still open:
+  board sync (`F33`). Errors are
   wrapped with `%w` (~1,000 sites); panics are limited to embedded data/ID
   invariants.
 - **No fabricated state.** Evidence,
