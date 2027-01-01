@@ -12,7 +12,8 @@ import (
 
 // EnsureAndMaterialize creates the workflow case and its first Task in one
 // transaction: any Task failure rolls the case back, so no partial state
-// survives.
+// survives. The case belongs to the Project of the template's envelope; a
+// revision another Project already registered is refused, not taken over.
 func (s *Service) EnsureAndMaterialize(ctx context.Context, executionSvc *execution.Service, observation Observation, template execution.TaskRequest) (Case, domain.Task, error) {
 	if s == nil || s.store == nil || s.clock == nil || s.purposes == nil {
 		return Case{}, domain.Task{}, errors.New("workflow case service is not configured")
@@ -29,8 +30,15 @@ func (s *Service) EnsureAndMaterialize(ctx context.Context, executionSvc *execut
 		task   domain.Task
 	)
 	if err := s.store.WithTx(ctx, func(tx *sql.Tx) error {
-		created, err := s.ensureTx(ctx, tx, prepared)
+		projectID, err := envelopeProject(ctx, tx, template.ResourceEnvelopeID)
 		if err != nil {
+			return err
+		}
+		created, err := s.ensureTx(ctx, tx, prepared, projectID)
+		if err != nil {
+			return err
+		}
+		if err := created.RequireProject(projectID); err != nil {
 			return err
 		}
 		taskTemplate, err := templateForCase(created, template)

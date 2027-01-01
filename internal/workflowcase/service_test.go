@@ -184,7 +184,7 @@ func TestListActiveFiltersMissionAndOrdersByID(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	got, err := svc.ListActive(ctx, missionID)
+	got, err := svc.ListActive(ctx, missionID, "")
 
 	if err != nil {
 		t.Fatal(err)

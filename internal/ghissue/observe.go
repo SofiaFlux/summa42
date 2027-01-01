@@ -270,6 +270,15 @@ func observeIssue(ctx context.Context, cases *workflowcase.Service, execSvc *exe
 		return err
 	}
 	if found {
+		// F50: another Project's case stays with it, whatever its state.
+		own, err := cases.EnvelopeProject(ctx, cfg.ResourceEnvelopeID)
+		if err != nil {
+			return err
+		}
+		if err := existing.RequireProject(own); err != nil {
+			result.Excluded = append(result.Excluded, ExcludedIssue{Issue: issue, Reason: ReasonOtherProject, Detail: err.Error()})
+			return nil
+		}
 		if existing.State != workflowcase.Active {
 			result.Excluded = append(result.Excluded, ExcludedIssue{Issue: issue, Reason: ReasonCaseNotActive})
 			return nil
@@ -310,7 +319,11 @@ func observeIssue(ctx context.Context, cases *workflowcase.Service, execSvc *exe
 		Grant: grant, MaxSteps: maxSteps, RemainingBudget: cfg.RemainingBudget,
 	}, template)
 	if err != nil {
-		result.Excluded = append(result.Excluded, ExcludedIssue{Issue: issue, Reason: ReasonEnsureFailed, Detail: err.Error()})
+		reason := ReasonEnsureFailed
+		if errors.Is(err, workflowcase.ErrCaseOfOtherProject) {
+			reason = ReasonOtherProject // it registered the revision after Find
+		}
+		result.Excluded = append(result.Excluded, ExcludedIssue{Issue: issue, Reason: reason, Detail: err.Error()})
 		return nil
 	}
 	result.Ensured = append(result.Ensured, created.ID)

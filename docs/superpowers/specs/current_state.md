@@ -153,14 +153,14 @@ cmd/summa42 (CLI)             cmd/summa42-box (Box, run-* drivers, serve)
    not. The M1A-T5/T7/T8 merges changed execution behaviour without touching the
    README table; the publication section still claimed the 64-file API limit
    after trusted `git push` publication landed.
-2. **Projects partly wired (`F29`–`F33`, `F50`).** M2-T2…T5 shipped
+2. **Projects partly wired (`F29`, `F31`–`F33`).** M2-T2…T5 shipped
    `summa42 project`, signed manifests, child envelopes and fair multi-Project
    `serve`; manifest mode resolves the plan stage's base commit per pass from
    the tip of `base_branch` in the manifest's `local_path` (`F62`), with no
    fetch, so keeping that clone current stays the Owner's job. The worker is scoped to its Project and
-   private Projects never use fallback reviewers (`F05`–`F07`, merged). Still open:
-   pipeline stages pick cases by Mission, not by Project (`F50`), long steps are cut
-   by the pass timeout (`F32`), and `PAUSED` enforcement, the
+   private Projects never use fallback reviewers (`F05`–`F07`, merged). A case keeps the Project that registered it, and every
+   stage of a scoped pipeline takes only that Project's cases (`F50`). Still
+   open: long steps are cut by the pass timeout (`F32`), and `PAUSED` enforcement, the
    signing prompt and board sync (`F29`, `F31`, `F33`); legacy rootless
    envelopes belong to the default Project (`F30`).
 3. **R3 gate checks imports, not calls.** `tests/acceptance/architecture_test.go`

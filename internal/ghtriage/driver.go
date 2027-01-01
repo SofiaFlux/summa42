@@ -47,6 +47,8 @@ type Driver struct {
 	verification *verification.Service
 	manifests    *runmanifest.Service
 	evidence     *evidence.Store
+	// projectID limits a tick to one Project's cases; empty means every Project.
+	projectID domain.ID
 }
 
 // NewDriver wires the services the driver reads and writes. It takes no clock:
@@ -66,6 +68,12 @@ type acceptedRevision struct {
 	evidenceID domain.ID
 }
 
+// WithProject scopes the driver to one Project's cases; empty means every Project.
+func (d *Driver) WithProject(id domain.ID) *Driver {
+	d.projectID = id
+	return d
+}
+
 // Tick advances every GitHub case of the mission. It runs after the lease has
 // completed, never inside the executor, so the case never moves before the
 // successful attempt is recorded.
@@ -74,7 +82,7 @@ func (d *Driver) Tick(ctx context.Context, missionID domain.ID) (DriverResult, e
 		return DriverResult{}, errors.New("triage driver is not configured")
 	}
 	var result DriverResult
-	active, err := d.cases.ListActive(ctx, missionID)
+	active, err := d.cases.ListActive(ctx, missionID, d.projectID)
 	if err != nil {
 		return result, err
 	}
@@ -105,7 +113,15 @@ func (d *Driver) tickObject(ctx context.Context, missionID domain.ID, object str
 	if err != nil {
 		return err
 	}
-	accepted, err := d.advanceAccepted(ctx, cases, result)
+	// Another Project's revision still counts as the newest, but its case is
+	// only read: a scoped tick changes cases of its own Project alone.
+	own := make([]workflowcase.Case, 0, len(cases))
+	for _, c := range cases {
+		if c.RequireProject(d.projectID) == nil {
+			own = append(own, c)
+		}
+	}
+	accepted, err := d.advanceAccepted(ctx, own, result)
 	if err != nil {
 		return err
 	}
@@ -120,7 +136,7 @@ func (d *Driver) tickObject(ctx context.Context, missionID domain.ID, object str
 	if !ok {
 		return nil
 	}
-	for _, c := range cases {
+	for _, c := range own {
 		if !parseRevision(c.RevisionID).Before(newest.revision) {
 			continue
 		}

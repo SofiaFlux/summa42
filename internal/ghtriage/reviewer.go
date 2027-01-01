@@ -74,6 +74,8 @@ type Reviewer struct {
 	model       ReviewerModel
 	exec        *execution.Service
 	containment ContainmentSignal
+	// projectID limits a tick to one Project's cases; empty means every Project.
+	projectID domain.ID
 }
 
 // WithContainment attaches a containment signal sink for output-hygiene tripwires.
@@ -85,6 +87,12 @@ func (r *Reviewer) WithContainment(c ContainmentSignal) *Reviewer {
 // WithExecution provides task lookup so triage hygiene signals attribute to the producing triage attempt.
 func (r *Reviewer) WithExecution(exec *execution.Service) *Reviewer {
 	r.exec = exec
+	return r
+}
+
+// WithProject scopes the reviewer to one Project's cases; empty means every Project.
+func (r *Reviewer) WithProject(id domain.ID) *Reviewer {
+	r.projectID = id
 	return r
 }
 
@@ -107,7 +115,7 @@ func (r *Reviewer) Tick(ctx context.Context, missionID domain.ID) (ReviewResult,
 		return ReviewResult{}, errors.New("triage reviewer is not configured")
 	}
 	var result ReviewResult
-	cases, err := r.cases.ListBySource(ctx, missionID, SourceGitHub)
+	cases, err := r.cases.ListBySource(ctx, missionID, r.projectID, SourceGitHub)
 	if err != nil {
 		return result, err
 	}

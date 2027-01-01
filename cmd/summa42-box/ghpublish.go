@@ -39,6 +39,10 @@ func runGHPublish(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context required")
 	}
+	args, projectID, err := takeProjectID("run-gh-publish", args)
+	if err != nil {
+		return err
+	}
 	id, source, base, repo, credential, err := parseGHPublishFlags(args)
 	if err != nil {
 		return err
@@ -47,9 +51,6 @@ func runGHPublish(ctx context.Context, args []string) error {
 		return errors.New("source must be an existing regular directory")
 	}
 	credentials := feedbackgithub.FileCredentialSource{Path: credential}
-	if _, err := credentials.Token(ctx); err != nil {
-		return err
-	}
 	cfgProvider := ghpublish.Config{Repository: repo, CredentialSource: credentials}
 	branch, err := ghpublish.NewBranchProvider(cfgProvider)
 	if err != nil {
@@ -84,6 +85,13 @@ func runGHPublish(ctx context.Context, args []string) error {
 	cases := box.WorkflowCases()
 	c, err := cases.Get(ctx, domain.ID(strings.TrimSpace(id)))
 	if err != nil {
+		return err
+	}
+	if err := c.RequireProject(projectID); err != nil {
+		return err
+	}
+	// Read only now: a case of another Project must not reach the credential.
+	if _, err := credentials.Token(ctx); err != nil {
 		return err
 	}
 	caseRepo, _, err := ghissue.ParseObjectID(c.ObjectID)

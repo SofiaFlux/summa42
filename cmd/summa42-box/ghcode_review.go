@@ -49,6 +49,10 @@ func runGHCodeReview(ctx context.Context, args []string) error {
 	if ctx == nil {
 		return errors.New("Box context required")
 	}
+	args, projectID, err := takeProjectID("run-gh-code-review", args)
+	if err != nil {
+		return err
+	}
 	caseID, source, modelConfig, maxRepairs, err := parseGHCodeReviewFlagsCtx(ctx, args)
 	if err != nil {
 		return err
@@ -78,6 +82,9 @@ func runGHCodeReview(ctx context.Context, args []string) error {
 		return err
 	}
 	defer box.Close()
+	if err := requireCaseProject(ctx, box.WorkflowCases(), caseID, projectID); err != nil {
+		return err
+	}
 	adapter = adapter.WithLedger(box.Store, "code-review", strings.TrimSpace(caseID))
 	reviewer := ghtriage.NewCodeReviewer(box.WorkflowCases(), box.Execution, box.Verification, box.Evidence, adapter).WithModelTimeout(adapter.Timeout()).WithReviewer(reviewerIdentity(modelConfig)).WithContainment(box.Containment)
 	reviewer.WithMaxRepairs(maxRepairs)

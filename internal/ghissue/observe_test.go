@@ -1012,3 +1012,67 @@ func TestSyncBoardItemFailsOnUnknownEnvelope(t *testing.T) {
 		t.Fatalf("syncBoardItem error = %v, want it to name the envelope", err)
 	}
 }
+
+// inProject returns the fixture's config under an envelope of a new Project.
+func (f observeFixture) inProject(t *testing.T, slug string) ObserveConfig {
+	t.Helper()
+	cfg := f.cfg
+	cfg.ResourceEnvelopeID = domain.ID("envelope_" + slug)
+	const at = "2026-09-24T12:00:00Z"
+	for _, q := range []string{
+		`INSERT INTO resource_envelopes(envelope_id, hard_limit, created_at) VALUES ('envelope_' || ?1, 100, ?2)`,
+		`INSERT INTO projects(project_id, slug, name, state, envelope_id, created_at, updated_at) VALUES ('project_' || ?1, ?1, ?1, 'ACTIVE', 'envelope_' || ?1, ?2, ?2)`,
+		`UPDATE resource_envelopes SET project_id = 'project_' || ?1 WHERE envelope_id = 'envelope_' || ?1 AND ?2 <> ''`,
+	} {
+		if _, err := f.store.DB().ExecContext(f.ctx, q, slug, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return cfg
+}
+
+// F50: the case belongs to the Project that observed the issue first, and
+// another Project that observes the same revision changes nothing.
+func TestIntakeRecordsCaseProject(t *testing.T) {
+	f := setupObserve(t)
+	observe := func(cfg ObserveConfig) ObserveResult {
+		t.Helper()
+		result, err := ObserveOnce(f.ctx, &stubLister{name: "o/r", pages: []stubPage{{items: []any{wireIssue()}}}}, f.cases, f.execSvc, f.evidenceStore, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	a, b := f.inProject(t, "a"), f.inProject(t, "b")
+	first := observe(a)
+	if len(first.Ensured) != 1 {
+		t.Fatalf("first observation = %+v, want one case", first)
+	}
+	created, err := f.cases.Get(f.ctx, first.Ensured[0])
+	if err != nil || created.ProjectID != "project_a" {
+		t.Fatalf("case = %+v, %v; want project_a", created, err)
+	}
+
+	t.Run("TestReobservationByOtherProjectDoesNotMoveCase", func(t *testing.T) {
+		second := observe(b)
+		if len(second.Ensured)+len(second.Materialized)+len(second.Failed) != 0 ||
+			len(second.Excluded) != 1 || second.Excluded[0].Reason != ReasonOtherProject {
+			t.Fatalf("second Project's observation = %+v, want one %s exclusion", second, ReasonOtherProject)
+		}
+		after, err := f.cases.Get(f.ctx, created.ID)
+		if err != nil || !reflect.DeepEqual(after, created) {
+			t.Fatalf("case after re-observation = %+v, %v; want it unchanged", after, err)
+		}
+		// Both may miss the case in Find; the transaction then decides.
+		_, _, err = f.cases.EnsureAndMaterialize(f.ctx, f.execSvc, workflowcase.Observation{
+			MissionID: b.MissionID, Source: "github", ObjectID: created.ObjectID, RevisionID: created.RevisionID, EvidenceID: created.ObservationEvidenceID,
+			FirstWork: created.NextWork, Grant: created.Grant, MaxSteps: created.MaxSteps, RemainingBudget: created.RemainingBudget,
+		}, execution.TaskRequest{ResourceEnvelopeID: b.ResourceEnvelopeID})
+		if !errors.Is(err, workflowcase.ErrCaseOfOtherProject) {
+			t.Fatalf("losing registration = %v, want ErrCaseOfOtherProject", err)
+		}
+	})
+	if again := observe(a); len(again.Ensured) != 1 || again.Ensured[0] != created.ID {
+		t.Fatalf("own re-observation = %+v, want the same case", again)
+	}
+}
