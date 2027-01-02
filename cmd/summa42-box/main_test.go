@@ -153,14 +153,13 @@ func TestAssessConfiguredProviders(t *testing.T) {
 	}
 }
 
-// TestManifestScopeResolverVerifiedManifest (F51): the planner/plan-review
-// wiring resolves a repository to its signed manifest's scope fields, an
-// unbound repository to nil, and a manifest that no longer verifies to an
-// error (fail closed, F13) instead of a silent nil.
-func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
+// applyManifestScopeFixture creates one active Project with a signed
+// manifest in the given agentic mode and returns the fixture, an open
+// Box over it, and the manifest file the Project applied.
+func applyManifestScopeFixture(t *testing.T, slug, agentic string) (multiProjectFixture, *summa42runtime.Box, string, []byte) {
+	t.Helper()
 	f := setupMultiProjectServeFixture(t)
 	ctx := context.Background()
-	slug := "scopeproj"
 	digest := strings.Repeat("e", 64)
 	wsRoot := filepath.Join(f.home, "ws", slug)
 	repoDir := filepath.Join(f.home, "repos", slug)
@@ -184,7 +183,7 @@ func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
 	rawManifest, err := json.MarshalIndent(map[string]any{
 		"schema_version": 1,
 		"project":        slug,
-		"agentic":        "required",
+		"agentic":        agentic,
 		"sandbox_image":  "ghcr.io/sofiaflux/sandbox@sha256:" + digest,
 		"sandbox_limits": map[string]any{
 			"pids": 128, "memory_bytes": 1073741824, "cpus": 1.5,
@@ -237,6 +236,18 @@ func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = box.Close() })
 
+	return f, box, manifestPath, rawManifest
+}
+
+// TestManifestScopeResolverVerifiedManifest (F51): the planner/plan-review
+// wiring resolves a repository to its signed manifest's scope fields, an
+// unbound repository to nil, and a manifest that no longer verifies to an
+// error (fail closed, F13) instead of a silent nil.
+func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
+	slug := "scopeproj"
+	f, box, manifestPath, rawManifest := applyManifestScopeFixture(t, slug, "required")
+	ctx := context.Background()
+
 	resolve := manifestScopeResolver(box, f.home)
 	scope, err := resolve(ctx, "SofiaFlux/"+slug)
 	if err != nil {
@@ -264,6 +275,41 @@ func TestManifestScopeResolverVerifiedManifest(t *testing.T) {
 	}
 	if _, err := manifestScopeResolver(box, f.home)(ctx, "SofiaFlux/"+slug); err == nil {
 		t.Fatal("unverifiable manifest resolved without error; want fail closed")
+	}
+}
+
+// TestEstimateUsesManifestScopeWhenAgenticOff (F64): a Project with
+// agentic: off still has a signed manifest scope, and the shadow
+// estimator must measure against it instead of recording the same
+// signals as "no manifest". The planner/plan-review resolver keeps
+// answering nil for the same repository, so no gate changes (S8).
+func TestEstimateUsesManifestScopeWhenAgenticOff(t *testing.T) {
+	slug := "offproj"
+	f, box, _, _ := applyManifestScopeFixture(t, slug, "off")
+	ctx := context.Background()
+
+	resolve, resolveEstimate := manifestScopeResolvers(box, f.home)
+	if scope, err := resolve(ctx, "SofiaFlux/"+slug); err != nil || scope != nil {
+		t.Fatalf("gate scope for agentic: off = %+v, %v; want nil, nil (gates unchanged)", scope, err)
+	}
+	// Plan review gets its lookup from manifestScopeResolver alone;
+	// it must keep answering nil for the same repository.
+	if scope, err := manifestScopeResolver(box, f.home)(ctx, "SofiaFlux/"+slug); err != nil || scope != nil {
+		t.Fatalf("plan-review scope for agentic: off = %+v, %v; want nil, nil (gates unchanged)", scope, err)
+	}
+	scope, err := resolveEstimate(ctx, "SofiaFlux/"+slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scope == nil || scope.Mode != "off" ||
+		!slices.Equal(scope.AllowedPrefixes, []string{"internal/"}) ||
+		!slices.Equal(scope.PipelinePaths, []string{"ci.yml"}) ||
+		scope.Registry == nil || scope.Registry.DataClass != "public" ||
+		scope.Registry.EffectiveMode() != "lockfile" {
+		t.Fatalf("estimate scope for agentic: off = %+v, want the manifest scope with registry mode lockfile", scope)
+	}
+	if scope, err := resolveEstimate(ctx, "SofiaFlux/unbound"); err != nil || scope != nil {
+		t.Fatalf("unbound repository estimate scope = %+v, %v; want nil, nil", scope, err)
 	}
 }
 

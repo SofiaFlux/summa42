@@ -2054,23 +2054,50 @@ func parseGHTriageReviewFlagsCtx(ctx context.Context, args []string) (domain.ID,
 // lookup side, because GitHub owner/name is case-insensitive and a
 // case-only mismatch must not silently resolve to "no manifest".
 func manifestScopeResolver(box *summa42runtime.Box, home string) ghtriage.ManifestResolver {
-	var mu sync.Mutex
-	var scopes map[string]*ghtriage.AgenticConfig
-	var loadErr error
-	loaded := false
+	return (&manifestScopeCache{box: box, home: home}).resolver(false)
+}
+
+// manifestScopeResolvers returns the planner's two lookups over one
+// verified load: the F51 gate resolver above, and the shadow
+// estimator's resolver (F64), which also answers for a Project with
+// agentic: off. The estimator must measure that Project's manifest
+// scope instead of recording the same signals as "no manifest", but
+// the scope must not reach the planner, plan review or implement
+// gates, so the two lookups stay separate (S8). An ambiguity only
+// the estimator can see (a repository bound by an agentic and an
+// off manifest, or by two off manifests) fails the estimator lookup
+// alone; the gate lookup keeps today's answer.
+func manifestScopeResolvers(box *summa42runtime.Box, home string) (gate, estimate ghtriage.ManifestResolver) {
+	cache := &manifestScopeCache{box: box, home: home}
+	return cache.resolver(false), cache.resolver(true)
+}
+
+type manifestScopeCache struct {
+	box    *summa42runtime.Box
+	home   string
+	mu     sync.Mutex
+	loaded bool
+	scopes manifestScopes
+}
+
+func (c *manifestScopeCache) resolver(estimate bool) ghtriage.ManifestResolver {
 	return func(ctx context.Context, repository string) (*ghtriage.AgenticConfig, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !loaded {
-			scopes, loadErr = loadManifestScopes(ctx, box, home)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if !c.loaded {
+			c.scopes = loadManifestScopes(ctx, c.box, c.home)
 			// A context error is the caller's budget, not a manifest
 			// fact: the shadow estimator resolves under its own short
 			// timeout, and caching its deadline would poison every
 			// later planning resolve in this command. Retry the load
 			// on the next call instead.
-			if loadErr == nil || !(errors.Is(loadErr, context.DeadlineExceeded) || errors.Is(loadErr, context.Canceled)) {
-				loaded = true
+			if !isContextError(c.scopes.gateErr) && !isContextError(c.scopes.estimateErr) {
+				c.loaded = true
 			}
+		}
+		scopes, loadErr := c.scopes.gate, c.scopes.gateErr
+		if estimate {
+			scopes, loadErr = c.scopes.estimate, c.scopes.estimateErr
 		}
 		if loadErr != nil {
 			return nil, loadErr
@@ -2079,36 +2106,51 @@ func manifestScopeResolver(box *summa42runtime.Box, home string) ghtriage.Manife
 	}
 }
 
-func loadManifestScopes(ctx context.Context, box *summa42runtime.Box, home string) (map[string]*ghtriage.AgenticConfig, error) {
+func isContextError(err error) bool {
+	return err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
+}
+
+// manifestScopes is one verified load, split by who may see what:
+// gate holds agentic manifests only, estimate holds every active
+// manifest, agentic: off included (F64).
+type manifestScopes struct {
+	gate        map[string]*ghtriage.AgenticConfig
+	estimate    map[string]*ghtriage.AgenticConfig
+	gateErr     error
+	estimateErr error
+}
+
+func loadManifestScopes(ctx context.Context, box *summa42runtime.Box, home string) manifestScopes {
+	scopes := manifestScopes{
+		gate:     map[string]*ghtriage.AgenticConfig{},
+		estimate: map[string]*ghtriage.AgenticConfig{},
+	}
+	fail := func(err error) manifestScopes {
+		scopes.gateErr, scopes.estimateErr = err, err
+		return scopes
+	}
 	projects, err := project.New(box.Store, clock.System{}).List(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list projects for manifest scope: %w", err)
+		return fail(fmt.Errorf("list projects for manifest scope: %w", err))
 	}
 	eng, _, err := project.LoadActivePolicyEngine(ctx, box.Store)
 	if err != nil {
-		return nil, fmt.Errorf("load active policy engine for manifest scope: %w", err)
+		return fail(fmt.Errorf("load active policy engine for manifest scope: %w", err))
 	}
-	scopes := map[string]*ghtriage.AgenticConfig{}
 	for _, proj := range projects {
 		if proj.State != project.StateActive || strings.TrimSpace(proj.ManifestSHA256) == "" {
 			continue
 		}
 		_, m, _, err := project.New(box.Store, clock.System{}).VerifyActiveManifest(ctx, home, proj.Slug, eng)
 		if err != nil {
-			return nil, fmt.Errorf("verify active manifest for project %s: %w", proj.Slug, err)
-		}
-		if m.EffectiveAgenticMode() == project.AgenticOff {
-			continue
+			return fail(fmt.Errorf("verify active manifest for project %s: %w", proj.Slug, err))
 		}
 		for _, r := range m.Repositories {
 			if r.Host != project.HostGitHub {
 				continue
 			}
 			identity := strings.ToLower(strings.TrimSpace(r.Repository))
-			if _, dup := scopes[identity]; dup {
-				return nil, fmt.Errorf("repository %s is bound by more than one agentic manifest", r.Repository)
-			}
-			scopes[identity] = &ghtriage.AgenticConfig{
+			scope := &ghtriage.AgenticConfig{
 				Mode:            m.EffectiveAgenticMode(),
 				AllowedPaths:    append([]string(nil), r.AllowedPaths...),
 				AllowedPrefixes: append([]string(nil), r.AllowedPrefixes...),
@@ -2129,9 +2171,23 @@ func loadManifestScopes(ctx context.Context, box *summa42runtime.Box, home strin
 					Prefixes:  append([]string(nil), r.Sandbox.RegistryAllowlist.Prefixes...),
 				},
 			}
+			if _, dup := scopes.estimate[identity]; dup {
+				if scopes.estimateErr == nil {
+					scopes.estimateErr = fmt.Errorf("repository %s is bound by more than one manifest", r.Repository)
+				}
+			} else {
+				scopes.estimate[identity] = scope
+			}
+			if m.EffectiveAgenticMode() == project.AgenticOff {
+				continue
+			}
+			if _, dup := scopes.gate[identity]; dup {
+				return fail(fmt.Errorf("repository %s is bound by more than one agentic manifest", r.Repository))
+			}
+			scopes.gate[identity] = scope
 		}
 	}
-	return scopes, nil
+	return scopes
 }
 
 // plannerConfig reserves tick budget by the operator's --model-timeout.
@@ -2206,9 +2262,11 @@ func runGHPlan(ctx context.Context, args []string) error {
 	}
 	defer box.Close()
 	adapter = adapter.WithLedger(box.Store, "plan", "")
+	resolveManifest, resolveEstimateManifest := manifestScopeResolvers(box, home)
 	planner := ghtriage.NewPlanner(box.WorkflowCases(),
 		box.Execution, box.Verification, box.Evidence, adapter).
-		WithManifestResolver(manifestScopeResolver(box, home)).WithProject(projectID)
+		WithManifestResolver(resolveManifest).
+		WithEstimateManifestResolver(resolveEstimateManifest).WithProject(projectID)
 	planner.SetConfig(plannerConfig(modelConfig))
 	if grounding != nil {
 		if err := planner.SetGrounding(*grounding); err != nil {

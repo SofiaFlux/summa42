@@ -25,15 +25,16 @@ import (
 const estimateKindLiteral = "github.issue.plan.estimate"
 
 type estimateRecordForTest struct {
-	Schema       string `json:"schema"`
-	Mode         string `json:"mode"`
-	CaseID       string `json:"case_id"`
-	WorkID       string `json:"work_id"`
-	Verdict      string `json:"verdict"`
-	Commit       string `json:"commit"`
-	FailedSignal string `json:"failed_signal"`
-	Error        string `json:"error"`
-	Signals      struct {
+	Schema           string `json:"schema"`
+	EstimatorVersion string `json:"estimator_version"`
+	Mode             string `json:"mode"`
+	CaseID           string `json:"case_id"`
+	WorkID           string `json:"work_id"`
+	Verdict          string `json:"verdict"`
+	Commit           string `json:"commit"`
+	FailedSignal     string `json:"failed_signal"`
+	Error            string `json:"error"`
+	Signals          struct {
 		ScopeFiles   int    `json:"scope_files"`
 		Greenfield   bool   `json:"greenfield"`
 		RegistryMode string `json:"registry_mode"`
@@ -515,5 +516,43 @@ func TestEstimatorTimeoutRecordedAsUnknown(t *testing.T) {
 	records := estimateRecords(t, f)
 	if len(records) != 1 || records[0].Verdict != "unknown" || records[0].FailedSignal != "timeout" {
 		t.Fatalf("estimate records = %+v, want one unknown timeout record", records)
+	}
+}
+
+// TestShadowEstimateUsesAgenticOffManifestScope (F64): the estimator
+// resolver may carry the manifest scope of an agentic: off Project.
+// The record then measures that scope (named_outside_scope fires,
+// registry mode is the manifest's, estimator version is raised),
+// while the planner gate resolver still answers nil, so a sub-task
+// outside the off manifest's scope is not rejected at planning (S8).
+func TestShadowEstimateUsesAgenticOffManifestScope(t *testing.T) {
+	f, model := readyEstimateFixture(t, "the crash is in other.go, please fix it")
+	model.output.SubTasks = []ghtriage.PlanSubTask{
+		{Objective: "Write the tests", DoneWhen: "code_test.go exists", AllowedPaths: []string{"code_test.go"}},
+	}
+	planner := ghtriage.NewPlanner(f.cases, f.execSvc, f.verifSvc, f.evidenceStore, model)
+	if err := planner.SetGrounding(groundingWithOtherFile(t)); err != nil {
+		t.Fatal(err)
+	}
+	planner.WithManifestResolver(manifestResolverForTest(nil, nil))
+	planner.WithEstimateManifestResolver(manifestResolverForTest(&ghtriage.AgenticConfig{
+		Mode: "off", AllowedPaths: []string{"code.go"},
+		Registry: &teb.RegistryConfig{DataClass: "public"},
+	}, nil))
+	result, err := planner.Tick(f.ctx, f.missionID)
+	if err != nil || result.Planned != 1 || len(result.Failures) != 0 {
+		t.Fatalf("tick: %+v %v, want the plan stored (gate resolver unchanged)", result, err)
+	}
+	records := estimateRecords(t, f)
+	if len(records) != 1 || records[0].Verdict != "large" || records[0].EstimatorVersion != "3" ||
+		records[0].Signals.ScopeFiles != 1 || records[0].Signals.RegistryMode != "lockfile" {
+		t.Fatalf("estimate records = %+v, want one large v3 record scoped to code.go with registry mode lockfile", records)
+	}
+	found := false
+	for _, reason := range records[0].Reasons {
+		found = found || reason.Signal == "named_outside_scope"
+	}
+	if !found {
+		t.Fatalf("reasons = %+v, want named_outside_scope", records[0].Reasons)
 	}
 }

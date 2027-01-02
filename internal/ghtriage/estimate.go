@@ -47,7 +47,9 @@ const EstimateSchema = "large_work.estimate.v1"
 // shadow data from different definitions is never mixed silently.
 // Version 2: signals 1 and 3 measure the manifest scope only, and the
 // greenfield scaffold measurement applies only inside the F27 bounds.
-const EstimatorVersion = "2"
+// Version 3: the manifest scope includes agentic: off Projects (F64),
+// so their records no longer read as "no manifest".
+const EstimatorVersion = "3"
 
 // EstimateInput is everything the estimator may look at. It is loaded by
 // the planner before any model call; nothing is fetched here. The

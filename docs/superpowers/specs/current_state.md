@@ -39,7 +39,9 @@ and `git fsck`. CI runs it end to end on a real Docker daemon with the real sand
 image and a scripted model provider (`F12`, `F53`); no run with a live model is
 recorded. A deterministic large-work estimator (`F58a` Part 1) runs before the
 first planning model call in shadow mode and holds nothing: it records
-a `small`/`large`/`unknown` verdict with its signals as evidence, and
+a `small`/`large`/`unknown` verdict with its signals as evidence,
+measured against the signed manifest scope even when the Project is
+`agentic: off` (`F64`; the gates still ignore that scope), and
 `summa42-box large-work-report --mission <id>` prints the estimates
 beside structured case facts, counting a case without a record as a
 gap. Greenfield grounding (`F27`) pins the whole tree of an empty or
