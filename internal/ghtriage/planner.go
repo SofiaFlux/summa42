@@ -110,9 +110,11 @@ func (f *planFailure) Unwrap() error { return f.err }
 
 // ManifestResolver returns the verified manifest scope for a repository
 // (F51): the AgenticConfig the implementation stage would enforce for it,
-// or nil when no verified agentic manifest binds the repository. An error
-// means a manifest was expected but could not be verified; callers fail
-// closed on it and never skip the sub-task scope check silently.
+// or nil when no verified agentic manifest binds the repository. The
+// estimator's resolver (F64) also answers for an agentic: off manifest.
+// An error means a manifest was expected but could not be verified;
+// callers fail closed on it and never skip the sub-task scope check
+// silently.
 type ManifestResolver func(ctx context.Context, repository string) (*AgenticConfig, error)
 
 type Planner struct {
@@ -126,12 +128,29 @@ type Planner struct {
 	// OwnerScope(plan, manifest) before the plan is stored (F51). Nil
 	// keeps the plan-contract-only check.
 	manifestResolver ManifestResolver
+	// estimateManifestResolver, when set, is the lookup the shadow
+	// estimator measures against (F64). It may also answer for a
+	// Project with agentic: off, whose manifest scope the estimator
+	// must record even though no gate enforces it. It is never used
+	// for the sub-task check or greenfield grounding. Nil falls back
+	// to manifestResolver.
+	estimateManifestResolver ManifestResolver
 }
 
 // WithManifestResolver attaches the verified-manifest lookup used by the
 // F51 sub-task scope check. It must not race a running Tick.
 func (p *Planner) WithManifestResolver(resolve ManifestResolver) *Planner {
 	p.manifestResolver = resolve
+	return p
+}
+
+// WithEstimateManifestResolver attaches the verified-manifest lookup
+// used only by the shadow estimator (F64). Unlike the gate resolver
+// it may return the scope of an agentic: off Project; that scope
+// changes the recorded signals and nothing else. It must not race a
+// running Tick.
+func (p *Planner) WithEstimateManifestResolver(resolve ManifestResolver) *Planner {
+	p.estimateManifestResolver = resolve
 	return p
 }
 
@@ -501,8 +520,12 @@ func (p *Planner) estimateCase(ctx context.Context, c workflowcase.Case, repo st
 	default:
 		var manifest *AgenticConfig
 		var err error
-		if p.manifestResolver != nil {
-			manifest, err = p.manifestResolver(estCtx, repo)
+		resolveEstimate := p.estimateManifestResolver
+		if resolveEstimate == nil {
+			resolveEstimate = p.manifestResolver
+		}
+		if resolveEstimate != nil {
+			manifest, err = resolveEstimate(estCtx, repo)
 		}
 		if err != nil {
 			record = unknown("manifest_scope", fmt.Errorf("resolve verified manifest for %s: %w", repo, err))
